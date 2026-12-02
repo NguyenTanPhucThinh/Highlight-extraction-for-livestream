@@ -1,0 +1,26 @@
+# Dữ liệu thật: không bao giờ đẩy lên GitHub (video, chat có user_id, tên thật)
+data/
+*.mp4
+*.flac
+*.wav
+*.jsonl
+
+# Ghi chú cá nhân cho Claude, chỉ một người dùng
+CLAUDE.md
+
+# Bài báo tải về: không phát tán lại trên repo
+docs/*.pdf
+
+# Bí mật và dữ liệu chạy của hạ tầng
+.env
+minio-data/
+pg-data/
+
+# Model và output
+*.pt
+outputs/
+
+# Python
+__pycache__/
+.venv/
+.ipynb_checkpoints/

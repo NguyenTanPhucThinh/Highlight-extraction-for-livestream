@@ -1,0 +1,839 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="light dark" />
+<link rel="icon" href="data:," />
+<title>Cào dữ liệu livestream TikTok</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet" />
+<style>
+  :root{
+    --bg:#f7f7f5; --surface:#ffffff; --surface2:#efefec; --ink:#131316; --ink2:#4c4c52; --ink3:#76767e;
+    --line:#e2e2dc; --red:#e81e45; --red-soft:#fdeef1; --cyan:#0b7d8c; --cyan-soft:#e6f5f7;
+    --amber:#9a6200; --amber-soft:#fdf3e0; --green:#14713c; --green-soft:#e8f5ec;
+    --code-bg:#141417; --code-ink:#e8e8ea;
+    --radius:14px;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#0d0d0f; --surface:#17171a; --surface2:#1f1f23; --ink:#f2f2f0; --ink2:#b9b9c0; --ink3:#8a8a93;
+      --line:#2b2b31; --red:#ff4d6d; --red-soft:#2b141b; --cyan:#3ec6d8; --cyan-soft:#10262a;
+      --amber:#e0a83e; --amber-soft:#2a2110; --green:#4cc97e; --green-soft:#12271a;
+      --code-bg:#0a0a0c; --code-ink:#e8e8ea;
+    }
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:auto}
+  body{margin:0;background:var(--bg);color:var(--ink);font-family:"Be Vietnam Pro",system-ui,-apple-system,"Segoe UI",sans-serif;font-size:16px;line-height:1.65;-webkit-font-smoothing:antialiased}
+  a{color:var(--cyan);text-decoration:none}
+  a:hover{text-decoration:underline}
+  .wrap{max-width:1080px;margin:0 auto;padding:0 20px}
+  code,.mono{font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace}
+
+  /* ---------- hero ---------- */
+  .hero{padding:52px 0 8px}
+  .hero h1{font-size:clamp(30px,5.4vw,46px);line-height:1.15;font-weight:900;letter-spacing:-.01em;margin:0 0 14px}
+  .hero h1 .hl{color:var(--red)}
+  .hero .lede{font-size:clamp(16px,2.4vw,19px);color:var(--ink2);max-width:760px;margin:0 0 22px}
+  .meta-line{font-size:13px;color:var(--ink3);margin-bottom:26px}
+  .verdict{background:var(--surface);border:1px solid var(--line);border-left:6px solid var(--red);border-radius:var(--radius);padding:20px 22px;margin-bottom:14px}
+  .verdict h2{margin:0 0 8px;font-size:19px;font-weight:800}
+  .verdict p{margin:0 0 8px;color:var(--ink2)}
+  .verdict p:last-child{margin-bottom:0}
+  .verdict strong{color:var(--ink)}
+
+  /* role picker */
+  .roles{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:22px 0 8px}
+  .role-card{display:block;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:18px 20px;color:var(--ink)}
+  .role-card:hover{text-decoration:none;border-color:var(--cyan)}
+  .role-card .tag{display:inline-block;font-size:12px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;padding:3px 10px;border-radius:999px;margin-bottom:10px}
+  .role-card.a .tag{background:var(--cyan-soft);color:var(--cyan)}
+  .role-card.b .tag{background:var(--red-soft);color:var(--red)}
+  .role-card h3{margin:0 0 6px;font-size:18px;font-weight:800}
+  .role-card p{margin:0;color:var(--ink2);font-size:14.5px}
+  .role-card .go{margin-top:12px;font-weight:700;font-size:14px;color:var(--cyan)}
+
+  /* ---------- nav ---------- */
+  nav.toc{position:sticky;top:0;z-index:20;background:var(--bg);border-bottom:1px solid var(--line);margin-top:26px}
+  nav.toc .wrap{display:flex;flex-wrap:wrap;gap:4px 18px;padding-top:10px;padding-bottom:10px}
+  nav.toc a{font-size:13.5px;font-weight:600;color:var(--ink2);white-space:nowrap}
+  nav.toc a:hover{color:var(--red);text-decoration:none}
+
+  /* ---------- sections ---------- */
+  section{padding:38px 0 6px}
+  section h2{font-size:clamp(23px,3.6vw,30px);font-weight:800;line-height:1.25;margin:0 0 8px;letter-spacing:-.01em}
+  section h2 .no{color:var(--red);margin-right:10px}
+  section h3{font-size:19px;font-weight:700;margin:26px 0 8px}
+  section h4{font-size:16px;font-weight:700;margin:20px 0 6px}
+  section p{color:var(--ink2);margin:0 0 12px}
+  section p strong, section li strong{color:var(--ink)}
+  .sub{color:var(--ink2);max-width:820px;margin-bottom:18px}
+  ul,ol{color:var(--ink2);padding-left:22px;margin:0 0 14px}
+  li{margin-bottom:6px}
+  li::marker{color:var(--red)}
+
+  .callout{border-radius:var(--radius);padding:16px 20px;margin:16px 0}
+  .callout h4{margin:0 0 6px;font-size:15.5px}
+  .callout p{margin:0;font-size:15px}
+  .callout.warn{background:var(--amber-soft);border:1px solid var(--amber)}
+  .callout.warn h4{color:var(--amber)}
+  .callout.key{background:var(--red-soft);border:1px solid var(--red)}
+  .callout.key h4{color:var(--red)}
+  .callout.good{background:var(--green-soft);border:1px solid var(--green)}
+  .callout.good h4{color:var(--green)}
+  .callout.info{background:var(--cyan-soft);border:1px solid var(--cyan)}
+  .callout.info h4{color:var(--cyan)}
+
+  .badge{display:inline-block;font-size:11.5px;font-weight:700;padding:2px 8px;border-radius:999px;vertical-align:middle;white-space:nowrap}
+  .b-yes{background:var(--green-soft);color:var(--green)}
+  .b-no{background:var(--red-soft);color:var(--red)}
+  .b-part{background:var(--amber-soft);color:var(--amber)}
+  .b-src{background:var(--surface2);color:var(--ink2);font-weight:600}
+
+  /* ---------- tables ---------- */
+  .tbl-wrap{margin:14px 0 22px}
+  table{width:100%;border-collapse:collapse;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;font-size:14.5px}
+  th,td{padding:11px 14px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+  th{background:var(--surface2);font-weight:700;font-size:13px;letter-spacing:.02em;color:var(--ink)}
+  tr:last-child td{border-bottom:none}
+  td{color:var(--ink2)}
+  td strong{color:var(--ink)}
+  td code{font-size:12.5px;background:var(--surface2);padding:1px 6px;border-radius:6px;color:var(--ink)}
+  .filter-row{display:flex;gap:10px;align-items:center;margin:6px 0 0;flex-wrap:wrap}
+  .filter-row input{flex:1;min-width:200px;padding:10px 14px;border:1px solid var(--line);border-radius:10px;background:var(--surface);color:var(--ink);font:inherit;font-size:14.5px}
+  .filter-row .count{font-size:13px;color:var(--ink3)}
+
+  /* ---------- code tabs ---------- */
+  .tabs{display:flex;gap:6px;flex-wrap:wrap;margin:14px 0 0}
+  .tabs button{font:inherit;font-size:14px;font-weight:600;padding:9px 16px;border:1px solid var(--line);background:var(--surface);color:var(--ink2);border-radius:10px 10px 0 0;border-bottom:none;cursor:pointer}
+  .tabs button[aria-selected="true"]{background:var(--code-bg);color:#fff;border-color:var(--code-bg)}
+  .codeblock{position:relative;background:var(--code-bg);border-radius:0 var(--radius) var(--radius) var(--radius);margin-bottom:20px}
+  .codeblock pre{margin:0;padding:18px 20px;overflow-x:auto;font-family:"JetBrains Mono",ui-monospace,monospace;font-size:13px;line-height:1.6;color:var(--code-ink)}
+  .copy-btn{position:absolute;top:10px;right:10px;font:inherit;font-size:12.5px;font-weight:600;padding:6px 12px;border-radius:8px;border:1px solid #3a3a40;background:#232328;color:#e8e8ea;cursor:pointer}
+  .copy-btn:hover{background:#2e2e35}
+  .copy-btn.done{background:var(--green);border-color:var(--green);color:#fff}
+  .tabpanel{display:none}
+  .tabpanel.active{display:block}
+
+  /* tool cards */
+  .tool-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:14px 0 20px}
+  .tool{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:18px 20px}
+  .tool h4{margin:0 0 4px;font-size:16.5px}
+  .tool .stats{font-size:13px;color:var(--ink3);margin-bottom:8px}
+  .tool p{font-size:14.5px;margin:0 0 8px}
+  .tool p:last-child{margin-bottom:0}
+
+  /* funnel */
+  .funnel{margin:16px 0 22px;display:flex;flex-direction:column;gap:6px}
+  .fstep{display:flex;align-items:center;gap:12px;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:12px 16px}
+  .fstep .n{flex:0 0 30px;height:30px;border-radius:50%;background:var(--red);color:#fff;font-weight:800;display:flex;align-items:center;justify-content:center;font-size:14px}
+  .fstep .t{font-weight:700;color:var(--ink)}
+  .fstep .d{color:var(--ink2);font-size:14px}
+  .farrow{text-align:center;color:var(--ink3);font-size:14px;line-height:1}
+
+  /* steps */
+  .steps{counter-reset:step;list-style:none;padding:0;margin:14px 0 20px}
+  .steps li{counter-increment:step;position:relative;padding:14px 16px 14px 58px;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);margin-bottom:10px;color:var(--ink2);font-size:15px}
+  .steps li::before{content:counter(step);position:absolute;left:16px;top:14px;width:28px;height:28px;border-radius:50%;background:var(--cyan);color:#fff;font-weight:800;display:flex;align-items:center;justify-content:center;font-size:14px}
+  .steps li strong{display:block;color:var(--ink);font-size:15.5px;margin-bottom:2px}
+  .steps.b li::before{background:var(--red)}
+
+  .two-col{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+  .two-col h3{margin-top:6px}
+
+  /* timeline */
+  .timeline{border-left:3px solid var(--line);margin:16px 0 20px;padding-left:22px}
+  .timeline .ev{position:relative;margin-bottom:16px}
+  .timeline .ev::before{content:"";position:absolute;left:-29px;top:7px;width:11px;height:11px;border-radius:50%;background:var(--red)}
+  .timeline .ev strong{color:var(--ink)}
+  .timeline .ev p{margin:2px 0 0;font-size:14.5px}
+
+  footer{border-top:1px solid var(--line);margin-top:44px;padding:26px 0 46px}
+  footer p{font-size:13.5px;color:var(--ink3)}
+  .src-list{font-size:14px}
+  .src-list li{margin-bottom:8px}
+
+  @media (max-width:760px){
+    .roles,.tool-grid,.two-col{grid-template-columns:1fr}
+    table,thead,tbody,tr,td{display:block}
+    thead{display:none}
+    tr{border-bottom:2px solid var(--line);padding:8px 0}
+    tr:last-child{border-bottom:none}
+    td{border-bottom:none;padding:5px 14px}
+    td::before{content:attr(data-label);display:block;font-size:11.5px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--ink3);margin-bottom:2px}
+    td:first-child{padding-top:10px}
+    td:last-child{padding-bottom:10px}
+  }
+  @media (prefers-reduced-motion: reduce){
+    html{scroll-behavior:auto}
+  }
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="wrap">
+    <h1>Cào dữ liệu livestream bán hàng trên <span class="hl">TikTok</span>: hai phía, hai thế giới dữ liệu</h1>
+    <p class="lede">Nghiên cứu đầy đủ cách thu thập dữ liệu livestream TikTok Shop cho cả hai vai: <strong>người xem bên thứ ba</strong> (cào live của shop khác) và <strong>chủ shop</strong> (dữ liệu chính chủ qua công cụ chính thức) — kèm công cụ, code mẫu, pipeline và giới hạn của từng phía.</p>
+    <p class="meta-line">Nghiên cứu ngày 06/11/2026 · Nguồn: tài liệu chính thức TikTok Shop, README các thư viện mã nguồn mở, tài liệu Euler Stream · Nhãn nguồn: <span class="badge b-src">đã mở đọc trực tiếp</span> <span class="badge b-src">nguồn thứ cấp</span> <span class="badge b-src">vendor — chưa kiểm chứng độc lập</span></p>
+
+    <div class="verdict">
+      <h2>Kết luận trung tâm</h2>
+      <p><strong>Đứng ở phía người xem, bạn không thể nhìn thấy doanh số.</strong> Luồng Webcast công khai chỉ cho chat, quà tặng, lượt thích, số người xem, lượt vào/theo dõi/chia sẻ và chính video — không có đơn hàng, GMV, lượt click sản phẩm hay thời điểm ghim sản phẩm.</p>
+      <p><strong>Đứng ở phía chủ shop, bạn thấy được doanh số</strong> — GMV theo phút, phễu chuyển đổi, hiệu quả từng sản phẩm — nhưng chỉ trong dashboard/API chính thức của TikTok, ở dạng tổng hợp, và phần lớn là sau khi live kết thúc.</p>
+      <p>Cái bẫy lớn nhất khi mới làm: sự kiện <code>ROOM_PIN</code> trong các thư viện cào là <strong>ghim bình luận chat</strong>, không phải ghim sản phẩm. Đã kiểm chứng trong README của cả hai thư viện chính.</p>
+    </div>
+
+    <div class="roles">
+      <a class="role-card a" href="#vai-a">
+        <span class="tag">Vai A · Bên thứ ba</span>
+        <h3>Cào live của shop khác</h3>
+        <p>Đọc luồng Webcast bằng TikTokLive (Python) hoặc TikTok-Live-Connector (Node.js), ghi hình bằng ffmpeg/recorder. Lấy được tín hiệu tương tác, không lấy được số bán.</p>
+        <div class="go">Xem chi tiết vai A ↓</div>
+      </a>
+      <a class="role-card b" href="#vai-b">
+        <span class="tag">Vai B · Chủ shop</span>
+        <h3>Dữ liệu live của chính mình</h3>
+        <p>LIVE Manager, LIVE Dashboard (Data Compass) và TikTok Shop Open Platform API: GMV theo phút, phễu ấn tượng → click → mua, hiệu quả từng SKU, nhân khẩu học.</p>
+        <div class="go">Xem chi tiết vai B ↓</div>
+      </a>
+    </div>
+  </div>
+</header>
+
+<nav class="toc">
+  <div class="wrap">
+    <a href="#so-sanh">So sánh hai vai</a>
+    <a href="#vai-a">Vai A: người xem</a>
+    <a href="#cong-cu">Công cụ &amp; code</a>
+    <a href="#ky-thuat">API nội bộ &amp; chữ ký</a>
+    <a href="#vai-b">Vai B: chủ shop</a>
+    <a href="#pipeline">Pipeline</a>
+    <a href="#schema">Schema dữ liệu</a>
+    <a href="#loi">Lỗi thường gặp</a>
+    <a href="#thay-doi">Thay đổi 2025–2026</a>
+    <a href="#tos">Điều khoản &amp; rủi ro</a>
+    <a href="#mo">Câu hỏi còn mở</a>
+    <a href="#nguon">Nguồn</a>
+  </div>
+</nav>
+
+<main class="wrap">
+
+<!-- ================= SO SÁNH ================= -->
+<section id="so-sanh">
+  <h2><span class="no">01</span>So sánh nhanh hai vai</h2>
+  <p class="sub">Cùng một buổi live, hai vai nhìn thấy hai tập dữ liệu gần như không giao nhau ở phần quan trọng nhất: tiền.</p>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th style="width:26%">Dữ liệu</th><th style="width:34%">Vai A — người xem</th><th style="width:40%">Vai B — chủ shop</th></tr></thead>
+      <tbody>
+        <tr><td data-label="Dữ liệu"><strong>Chat trực tiếp</strong></td><td data-label="Vai A"><span class="badge b-yes">Có</span> qua Webcast, từng tin nhắn kèm người gửi</td><td data-label="Vai B"><span class="badge b-yes">Có</span> trong LIVE console; xem lại/tải "session comments" ở Past Events (định dạng chưa xác minh)</td></tr>
+        <tr><td data-label="Dữ liệu"><strong>Quà tặng / kim cương</strong></td><td data-label="Vai A"><span class="badge b-yes">Có</span> từng sự kiện, có giá trị kim cương theo loại quà</td><td data-label="Vai B"><span class="badge b-yes">Có</span> tổng Diamonds trong TikTok Studio</td></tr>
+        <tr><td data-label="Dữ liệu"><strong>Số người xem</strong></td><td data-label="Vai A"><span class="badge b-yes">Có</span> số hiện tại theo thời gian thực; đỉnh phải tự tính</td><td data-label="Vai B"><span class="badge b-yes">Có</span> đỉnh, trung bình đồng thời, tổng lượt xem, người xem duy nhất</td></tr>
+        <tr><td data-label="Dữ liệu"><strong>Đơn hàng / GMV</strong></td><td data-label="Vai A"><span class="badge b-no">Không</span> — chỉ có số ước tính của bên thứ ba (Kalodata, FastMoss…)</td><td data-label="Vai B"><span class="badge b-yes">Có</span> GMV theo phút trong LIVE Dashboard và qua API</td></tr>
+        <tr><td data-label="Dữ liệu"><strong>Click sản phẩm / phễu chuyển đổi</strong></td><td data-label="Vai A"><span class="badge b-no">Không</span></td><td data-label="Vai B"><span class="badge b-yes">Có</span> phễu đầy đủ, tách organic/paid</td></tr>
+        <tr><td data-label="Dữ liệu"><strong>Thời điểm ghim sản phẩm</strong></td><td data-label="Vai A"><span class="badge b-no">Không có sự kiện nào ghi lại</span> — chỉ suy ra từ video (OCR/người xem ghi tay)</td><td data-label="Vai B"><span class="badge b-part">Một phần</span> Dashboard phân tích xu hướng khi ghim, nhưng không có bản xuất log ghim theo mốc thời gian được xác nhận</td></tr>
+        <tr><td data-label="Dữ liệu"><strong>Nhân khẩu học người xem</strong></td><td data-label="Vai A"><span class="badge b-no">Không</span></td><td data-label="Vai B"><span class="badge b-yes">Có</span> tuổi/giới tính/khu vực dạng tổng hợp — và theo Creator Academy là <em>suy ra từ mô hình dự đoán</em>, không phải dữ liệu người dùng xác nhận</td></tr>
+        <tr><td data-label="Dữ liệu"><strong>Video / replay</strong></td><td data-label="Vai A"><span class="badge b-part">Chỉ khi tự ghi lúc live</span> — hết live là hết cơ hội</td><td data-label="Vai B"><span class="badge b-yes">Có replay để tải</span> — thời hạn đang tranh cãi: 30 ngày hay 90 ngày (xem mục riêng)</td></tr>
+        <tr><td data-label="Dữ liệu"><strong>Thời gian xem của từng người</strong></td><td data-label="Vai A"><span class="badge b-no">Không</span></td><td data-label="Vai B"><span class="badge b-no">Không</span> — chỉ có trung bình/tổng hợp, kể cả với chủ shop</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- ================= VAI A ================= -->
+<section id="vai-a">
+  <h2><span class="no">02</span>Vai A — Người xem / bên thứ ba: lấy được gì khi live đang chạy?</h2>
+  <p class="sub">Kênh dữ liệu đáng tin duy nhất là luồng <strong>Webcast WebSocket nội bộ</strong> của TikTok — cùng dữ liệu mà bất kỳ người xem nào cũng nhận được — đọc qua hai thư viện mã nguồn mở không chính thức. TikTok không có API công khai nào cho sự kiện livestream: chính FAQ của TikTokLive ghi rõ điều này.</p>
+
+  <div class="filter-row">
+    <input id="eventFilter" type="search" placeholder="Lọc bảng sự kiện… ví dụ: quà, ghim, sản phẩm" aria-label="Lọc bảng sự kiện" />
+    <span class="count" id="eventCount"></span>
+  </div>
+  <div class="tbl-wrap">
+    <table id="eventTable">
+      <thead><tr><th style="width:24%">Dữ liệu</th><th style="width:14%">Lấy được?</th><th>Sự kiện / cách lấy</th></tr></thead>
+      <tbody>
+        <tr><td data-label="Dữ liệu"><strong>Tin nhắn chat trực tiếp</strong></td><td data-label="Lấy được?"><span class="badge b-yes">Có</span></td><td data-label="Sự kiện"><code>CommentEvent</code> (Python) / <code>WebcastEvent.CHAT</code> (Node). Gồm người dùng (uniqueId, userId, nickname, huy hiệu), nội dung, emote.</td></tr>
+        <tr><td data-label="Dữ liệu"><strong>Quà tặng / kim cương</strong></td><td data-label="Lấy được?"><span class="badge b-yes">Có</span></td><td data-label="Sự kiện"><code>GiftEvent</code> / <code>WebcastEvent.GIFT</code>. Tên quà, <code>repeat_count</code>; quà dạng streak bắn nhiều sự kiện, sự kiện cuối có <code>repeat_end == 1</code>. Bật <code>fetch_gift_info=True</code> để có <code>diamond_count</code> từng loại quà. Đổi kim cương ra tiền chỉ là ước tính — TikTok không công bố tỉ giá; TikMonitor tự dùng $0,005/kim cương <span class="badge b-src">vendor</span>.</td></tr>
+        <tr><td data-label="Dữ liệu"><strong>Lượt thích</strong></td><td data-label="Lấy được?"><span class="badge b-yes">Có, tổng hợp</span></td><td data-label="Sự kiện"><code>LikeEvent</code> / <code>WebcastEvent.LIKE</code> — số like tổng, không phải log like đáng tin theo từng người.</td></tr>
+        <tr><td data-label="Dữ liệu"><strong>Số người xem hiện tại</strong></td><td data-label="Lấy được?"><span class="badge b-yes">Có</span></td><td data-label="Sự kiện"><code>RoomUserSeqEvent</code> / <code>roomUserSeq</code> — số hiện tại + top người xem. Đỉnh đồng thời <em>không</em> được phát trực tiếp; tự tính bằng max của chuỗi.</td></tr>
+        <tr><td data-label="Dữ liệu"><strong>Vào phòng / theo dõi / chia sẻ</strong></td><td data-label="Lấy được?"><span class="badge b-yes">Có</span></td><td data-label="Sự kiện"><code>JoinEvent</code>/Member, <code>FollowEvent</code>, <code>ShareEvent</code>, <code>SocialEvent</code>.</td></tr>
+        <tr><td data-label="Dữ liệu"><strong>Ghim bình luận chat</strong></td><td data-label="Lấy được?"><span class="badge b-yes">Có</span></td><td data-label="Sự kiện"><code>RoomPinEvent</code> / <code>WebcastEvent.ROOM_PIN</code> — "một tin nhắn được ghim trong phòng chat". Payload gồm người ghim, nội dung chat được ghim. <strong>Đây không phải ghim sản phẩm.</strong></td></tr>
+        <tr><td data-label="Dữ liệu"><strong>Ghim sản phẩm theo thời gian</strong></td><td data-label="Lấy được?"><span class="badge b-no">Không có sự kiện đáng tin</span></td><td data-label="Sự kiện">Chủ shop ghim sản phẩm trong LIVE Manager, người xem thấy thẻ bấm được — nhưng không thư viện nào ghi nhận sự kiện ghim sản phẩm kèm product_id/thời điểm bắt đầu–kết thúc. Xem hộp cảnh báo bên dưới.</td></tr>
+        <tr><td data-label="Dữ liệu"><strong>Click sản phẩm / đơn hàng</strong></td><td data-label="Lấy được?"><span class="badge b-no">Không</span></td><td data-label="Sự kiện">Không nằm trong luồng Webcast. Chỉ chủ shop mới có. Tin chat kiểu "vừa chốt đơn" chỉ là tín hiệu thay thế, không phải đơn hàng.</td></tr>
+        <tr><td data-label="Dữ liệu"><strong>Danh sách sản phẩm / giá</strong></td><td data-label="Lấy được?"><span class="badge b-part">Một phần, ngoài Webcast</span></td><td data-label="Sự kiện">Túi mua sắm/trang sản phẩm người xem thấy được trong app/web. Bộ đếm "đã bán" trọn đời trên trang sản phẩm là công khai (theo TokConnect <span class="badge b-src">vendor</span>); việc poll bộ đếm này là kỹ thuật chưa được kiểm chứng — không nguồn nào trong đợt nghiên cứu ghi endpoint ổn định cho nó.</td></tr>
+        <tr><td data-label="Dữ liệu"><strong>Chính video live</strong></td><td data-label="Lấy được?"><span class="badge b-yes">Có</span></td><td data-label="Sự kiện"><code>room_info.stream_url.hls_pull_url</code> — phát/ghi bằng VLC, ffmpeg hoặc recorder chuyên dụng trong lúc live đang chạy.</td></tr>
+        <tr><td data-label="Dữ liệu"><strong>Tín hiệu mua sắm (OEC)</strong></td><td data-label="Lấy được?"><span class="badge b-part">Chưa rõ</span></td><td data-label="Sự kiện"><code>OecLiveShoppingEvent</code> / <code>WebcastEvent.OEC_LIVE_SHOPPING</code> tồn tại trong cả hai thư viện nhưng chỉ được mô tả là "tín hiệu live-shopping". Không tài liệu nào ghi trường dữ liệu, product_id hay ngữ nghĩa ghim. Đừng xây bộ theo dõi ghim sản phẩm trên sự kiện này khi chưa tự dump payload thô kiểm tra.</td></tr>
+        <tr><td data-label="Dữ liệu"><strong>PK/battle, bình chọn, phụ đề, câu hỏi, lì xì, super fan, đăng ký</strong></td><td data-label="Lấy được?"><span class="badge b-yes">Có</span></td><td data-label="Sự kiện"><code>LinkMicBattleEvent</code>, <code>PollEvent</code>, <code>CaptionEvent</code>, <code>QuestionNewEvent</code>, <code>EnvelopeEvent</code>, <code>SuperFanEvent</code>… — schema v3 của TikTokLive có hơn 50 loại sự kiện proto.</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="callout key">
+    <h4>⚠ Cái bẫy ROOM_PIN — đã kiểm chứng ở cả hai thư viện</h4>
+    <p>Phía chủ shop (tài liệu chính thức TikTok Shop US University): nút <strong>Pin</strong> trong LIVE Manager ghim <em>sản phẩm</em> cho người xem thấy; ghim <em>bình luận</em> là một thao tác khác hẳn. Phía người xem: <code>RoomPinEvent</code> = "một tin nhắn được ghim" (README TikTokLive), <code>WebcastEvent.ROOM_PIN</code> = "kích hoạt khi một tin nhắn được ghim trong phòng chat" (README Connector). <code>SubPinEvent</code> là thẻ ghim đăng ký — cũng không phải sản phẩm. <strong>Kết luận: không có sự kiện Webcast nào được tài liệu hóa để ghi lại thay đổi ghim sản phẩm kèm mốc thời gian.</strong> Cách vòng khả thi đều chưa được kiểm chứng: (a) OCR/nhận diện hình ảnh thẻ sản phẩm ghim ở cuối khung hình trong video đã ghi, (b) người ngồi xem ghi tay, (c) dump payload thô của <code>OecLiveShoppingEvent</code> rồi tự soi trường dữ liệu.</p>
+  </div>
+
+  <h3>Những gì người xem tuyệt đối không lấy được</h3>
+  <ul>
+    <li><strong>GMV / đơn hàng / click của shop khác:</strong> không có trong Webcast, không có trong API công khai nào. Chỉ có hai đường: dữ liệu chính chủ (vai B), hoặc <strong>số ước tính</strong> của các công cụ tình báo thị trường như Kalodata, FastMoss, EchoTik. Các công cụ này "mô hình hóa hiệu quả từ listing công khai, video và tín hiệu bán hàng — con số tuyệt đối là xấp xỉ, thứ hạng mới đáng tin" (Hubfluence); "mọi con số GMV trong các công cụ đó đều là đầu ra của mô hình, không phải bút toán sổ sách" (MediaLabs).</li>
+    <li><strong>Nhân khẩu học, thời gian xem từng người:</strong> không được phát ra. Bản tổng hợp chỉ chủ shop có.</li>
+    <li><strong>Lịch sử chat đầy đủ sau khi live kết thúc:</strong> không có API replay cho người xem. TikTok cũng không cấp cho công cụ bên ngoài quà/người tặng của các live đã qua (FAQ TikRadar <span class="badge b-src">vendor</span>). Muốn có là phải bắt trực tiếp lúc live; các SaaS giữ lại phần <em>chúng</em> đã bắt (TikRadar tìm bình luận ~7 ngày, TikMonitor giữ bản ghi 14 ngày — đều là tuyên bố vendor).</li>
+    <li><strong>Replay nếu không tự ghi lúc live:</strong> người xem không có replay, trừ khi chủ shop đăng lại.</li>
+  </ul>
+
+  <h3>Replay giữ bao lâu? Nguồn đang mâu thuẫn — ghi cả hai</h3>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th style="width:22%">Khẳng định</th><th>Chi tiết &amp; nguồn</th></tr></thead>
+      <tbody>
+        <tr><td data-label="Khẳng định"><strong>30 ngày, chỉ chủ live</strong></td><td data-label="Chi tiết">Profile &gt; Menu &gt; TikTok Studio &gt; LIVE &gt; LIVE recordings (hoặc LIVE Center): xem, tải, cắt hoặc xóa. Nhiều nguồn thứ cấp dẫn trang TikTok Help "TikTok LIVE replays", kiểm tra 15/10/2026: zolyp.com, tikmonitor.com, reelshift.app, lilachbullock.com, heymark.ai.</td></tr>
+        <tr><td data-label="Khẳng định"><strong>90 ngày</strong></td><td data-label="Chi tiết">"TikTok lưu replay 90 ngày trong lúc kiểm tra vi phạm… Settings and Privacy &gt; Live Replay" — metricool.com; nairobinews.co.ke.</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>Đánh giá: con số 30 ngày là con số gắn với trang Help hiện tại tính đến 10/2026; 90 ngày xuất hiện trong các hướng dẫn cũ hơn và có thể phản ánh chính sách cũ hoặc một bề mặt khác. <strong>Trang Help của TikTok không được mở trực tiếp trong đợt nghiên cứu này</strong> — hãy kiểm tra trong app trước khi dựa vào bất kỳ con số nào. Quy tắc thực dụng cho cả hai trường hợp: <strong>tải về ngay trong ngày</strong>.</p>
+</section>
+<!-- ================= CÔNG CỤ ================= -->
+<section id="cong-cu">
+  <h2><span class="no">03</span>Công cụ &amp; thư viện phía người xem</h2>
+  <p class="sub">Trạng thái repo kiểm tra ngày 06/11/2026. Cả hai thư viện chính đều tự ghi trong README: "đây không phải API sẵn sàng cho production — đây là dự án reverse engineering".</p>
+
+  <div class="tool-grid">
+    <div class="tool">
+      <h4>TikTokLive — Python</h4>
+      <div class="stats">isaackogan/TikTokLive · 1.633★ · 313 forks · 914 commits · AGPL-3.0 (sửa đổi) · tạo 24/02/2022 · chưa archive</div>
+      <p>Bản PyPI mới nhất thấy được: <strong>v7.0.1</strong>; Snyk chấm bảo trì "Healthy", bản phát hành gần nhất ~1 tháng trước lúc kiểm tra. v6 là đợt viết lại lớn (giữ import cũ <code>TikTokLiveLegacy</code> vài phiên bản). Yêu cầu Python ≥ 3.10. Ký kết nối mặc định qua Euler Stream; có key Euler thì tăng giới hạn.</p>
+      <p><strong>Làm được:</strong> đọc mọi thứ người xem thấy qua Webcast. <strong>Không làm được:</strong> đăng/tải nội dung, mô phỏng tương tác, tính là một người xem, dùng route cần đăng nhập (theo README).</p>
+      <p><a href="https://github.com/isaackogan/TikTokLive">github.com/isaackogan/TikTokLive</a></p>
+    </div>
+    <div class="tool">
+      <h4>TikTok-Live-Connector — Node.js / TypeScript</h4>
+      <div class="stats">zerodytrash/TikTok-Live-Connector · 2.281★ · 497 forks · 451 commits · AGPL-3.0 · tạo 04/02/2022 · nhánh mặc định <code>ts-rewrite</code></div>
+      <p>Bản phát hành tới v2.5.0. v2.3.0 thêm schema v3 (hơn 30 sự kiện mới), bỏ axios chuyển sang <code>got</code>, và <strong>tách Euler Stream hoàn toàn</strong> — chạy được không cần Euler bằng cách thay route qua <code>RouteConfig</code>. Có thêm <code>sendMessage()</code> (cần sign API key + phiên đăng nhập) và sự kiện dữ liệu thô <code>RAW_DATA</code>/<code>DECODED_DATA</code> — tiện để dump payload chưa có tài liệu như <code>OecLiveShoppingEvent</code>.</p>
+      <p><a href="https://github.com/zerodytrash/TikTok-Live-Connector">github.com/zerodytrash/TikTok-Live-Connector</a></p>
+    </div>
+    <div class="tool">
+      <h4>tiktok-live-recorder — Python</h4>
+      <div class="stats">Michele0303/tiktok-live-recorder · 931★ · 243 forks · MIT · 52 bản phát hành · chưa archive</div>
+      <p>Ghi <strong>chỉ âm thanh + hình ảnh</strong> — README không có ghi chat, quà hay sự kiện. Chế độ <code>automatic</code> tự poll và ghi mỗi khi user lên live; <code>followers</code> ghi tất cả người đang theo dõi. Dùng <em>cùng</em> TikTokLive/Connector, không thay thế chúng.</p>
+      <p><a href="https://github.com/Michele0303/tiktok-live-recorder">github.com/Michele0303/tiktok-live-recorder</a></p>
+    </div>
+    <div class="tool">
+      <h4>tk3u8 — Python (nhỏ/ngách)</h4>
+      <div class="stats">Scoofszlo/tk3u8 · ~13★ · PyPI 0.3.1 (06/2025)</div>
+      <p>Dựa trên recorder của Michele0303, dùng <strong>yt-dlp + ffmpeg</strong> để tải. File cấu hình hỗ trợ cookie <code>sessionid_ss</code> (32 ký tự, "để vượt một số giới hạn"), <code>wait_until_live</code>, proxy, stream HEVC. Cũng chỉ tải video. Cộng đồng nhỏ, hoạt động sau 06/2025 chưa xác lập được — ưu tiên Michele0303 trừ khi cần yt-dlp.</p>
+      <p><a href="https://scoofszlo.github.io/tk3u8/latest/configuration/">Tài liệu tk3u8</a></p>
+    </div>
+  </div>
+
+  <h3>Code mẫu tối thiểu — chép nguyên từ README (đã mở đọc trực tiếp)</h3>
+  <div class="tabs" role="tablist" aria-label="Code mẫu theo công cụ">
+    <button role="tab" aria-selected="true" data-tab="py">Python · TikTokLive</button>
+    <button role="tab" aria-selected="false" data-tab="node">Node.js · Connector</button>
+    <button role="tab" aria-selected="false" data-tab="rec">Ghi hình · recorder + ffmpeg</button>
+  </div>
+
+  <div class="tabpanel active" id="tab-py">
+    <div class="codeblock">
+      <button class="copy-btn" type="button">Copy</button>
+<pre>pip install TikTokLive</pre>
+    </div>
+    <div class="codeblock">
+      <button class="copy-btn" type="button">Copy</button>
+<pre>from TikTokLive import TikTokLiveClient
+from TikTokLive.events import ConnectEvent, CommentEvent
+
+client: TikTokLiveClient = TikTokLiveClient(unique_id="@isaackogz")
+
+@client.on(ConnectEvent)
+async def on_connect(event: ConnectEvent):
+    print(f"Connected to @{event.unique_id} (Room ID: {client.room_id})")
+
+async def on_comment(event: CommentEvent) -&gt; None:
+    print(f"{event.user.nickname} -&gt; {event.comment}")
+
+client.add_listener(CommentEvent, on_comment)
+
+if __name__ == '__main__':
+    client.run()   # blocks; use await client.start() for non-blocking</pre>
+    </div>
+    <p><strong>Xử lý quà tặng:</strong> truyền <code>fetch_gift_info=True</code> vào <code>client.run()</code>/<code>client.start()</code>; danh sách quà được cache ở <code>client.gift_info</code>. Quà streak bắn nhiều <code>GiftEvent</code> với <code>event.repeat_count</code> tăng dần; quà cuối có <code>event.repeat_end == 1</code> — dùng <code>event.streaking</code> để lọc sự kiện trung gian, tránh đếm trùng. Thuộc tính hữu ích: <code>client.room_id</code>, <code>client.room_info</code> (khi <code>fetch_room_info=True</code>), <code>client.connected</code>. Kiểm tra đang live bằng <code>await client.is_live()</code> — đừng kết nối chỉ để kiểm tra.</p>
+  </div>
+
+  <div class="tabpanel" id="tab-node">
+    <div class="codeblock">
+      <button class="copy-btn" type="button">Copy</button>
+<pre>npm i tiktok-live-connector</pre>
+    </div>
+    <div class="codeblock">
+      <button class="copy-btn" type="button">Copy</button>
+<pre>import { TikTokLiveConnection, WebcastEvent } from 'tiktok-live-connector';
+
+const connection = new TikTokLiveConnection('officialgeilegisela');
+
+connection.connect().then(state =&gt; {
+    console.info(`Connected to roomId ${state.roomId}`);
+}).catch(err =&gt; {
+    console.error('Failed to connect', err);
+});
+
+connection.on(WebcastEvent.CHAT, data =&gt; {
+    console.log(`${data.user.uniqueId} (userId:${data.user.uniqueId}) writes: ${data.comment}`);
+});
+
+connection.on(WebcastEvent.GIFT, data =&gt; {
+    console.log(`${data.user.uniqueId} (userId:${data.user.userId}) sends ${data.giftId}`);
+});</pre>
+    </div>
+    <div class="codeblock">
+      <button class="copy-btn" type="button">Copy</button>
+<pre>// Lấy thông tin phòng, URL HLS và danh sách quà
+connection.fetchRoomInfo().then(roomInfo =&gt; {
+    console.log(`Stream started timestamp: ${roomInfo.create_time}, Streamer bio: ${roomInfo.owner.bio_description}`);
+    console.log(`HLS URL: ${roomInfo.stream_url.hls_pull_url}`); // Can be played or recorded with e.g. VLC
+});
+connection.fetchAvailableGifts().then(giftList =&gt; {
+    giftList.forEach(gift =&gt; {
+        console.log(`id: ${gift.id}, name: ${gift.name}, cost: ${gift.diamond_count}`)
+    });
+});</pre>
+    </div>
+    <p><strong>Tùy chọn quan trọng khi thu thập:</strong> <code>signApiKey</code>; <code>processInitialData</code> (mặc định true — giải mã và phát cả lô tin nhắn ban đầu, tức một ít lịch sử chat gần nhất); <code>fetchRoomInfoOnConnect</code> (mặc định true; ném <code>UserOfflineError</code> nếu chưa live); <code>enableExtendedGiftInfo</code> (tên/giá/hình quà); <code>waitUntilLive(seconds, abortSignal)</code> (poll, tối thiểu 30 giây); proxy qua <code>webClientOptions</code>/<code>wsClientOptions</code> (<code>hpagent</code> là dependency đi kèm). Việc tra room_id thử lần lượt: scrape HTML → API web TikTok → Euler Stream dự phòng.</p>
+  </div>
+
+  <div class="tabpanel" id="tab-rec">
+    <div class="codeblock">
+      <button class="copy-btn" type="button">Copy</button>
+<pre># tiktok-live-recorder — cần Git, Python 3.11+, FFmpeg
+curl -LsSf https://astral.sh/uv/install.sh | sh
+git clone https://github.com/Michele0303/tiktok-live-recorder
+cd tiktok-live-recorder
+uv venv
+uv sync
+uv run python src/main.py -h
+
+# Docker
+sudo docker run -v ./output:/output michele0303/tiktok-live-recorder:latest -output /output -user &lt;username&gt;</pre>
+    </div>
+    <div class="codeblock">
+      <button class="copy-btn" type="button">Copy</button>
+<pre># Cách dùng
+uv run python src/main.py -user &lt;USERNAME&gt; [-mode manual|automatic|followers] \
+  [-automatic_interval &lt;MIN&gt;] [-output &lt;DIR&gt;] [-duration &lt;SECONDS&gt;] \
+  [-proxy &lt;URL&gt;] [-url &lt;URL&gt;] [-room_id &lt;ROOM_ID&gt;]
+
+# Hoặc ghi thẳng từ URL HLS lấy được qua Connector/TikTokLive
+ffmpeg -i "&lt;hls_pull_url&gt;" -c copy out.mp4</pre>
+    </div>
+    <p>Video là bản ghi duy nhất về thẻ sản phẩm được ghim (thẻ hiện ở cuối khung hình) — hãy bắt đầu ghi hình <em>trước</em> khi bắt sự kiện nếu có thể, và dùng cùng một <code>live_session_id</code> cho cả hai tiến trình.</p>
+  </div>
+
+  <h3>Phương án trả phí / SaaS — tuyên bố vendor, chưa kiểm chứng độc lập</h3>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th style="width:24%">Công cụ</th><th style="width:44%">Tuyên bố</th><th>Giá thấy được</th></tr></thead>
+      <tbody>
+        <tr><td data-label="Công cụ"><strong>Euler Stream — TikTok LIVE API</strong></td><td data-label="Tuyên bố">"Cập nhật cho 2026. Kết nối được quản lý, vẫn chạy khi TikTok thay đổi. Không phải parse protobuf, không reverse engineering." Một WebSocket quản lý cho chat/quà/like/follow/share/số người xem/thống kê phòng/PK. <strong>Đây chính là sign server mà hai thư viện mã nguồn mở dùng mặc định.</strong></td><td data-label="Giá">Community Free 2.500 req/ngày; Business $50/tháng, 10.000/ngày, 100 WebSocket cloud; Enterprise tùy chỉnh, 250.000+/ngày. Add-on CAPTCHA $25/tháng, 25 lượt free/ngày.</td></tr>
+        <tr><td data-label="Công cụ"><strong>TikTool — tiktok-live-api</strong></td><td data-label="Tuyên bố">"90+ loại sự kiện", "uptime 99,9% — không bao giờ gãy khi TikTok cập nhật", "zero maintenance". <strong>"Không bao giờ gãy" là marketing không kiểm chứng được.</strong> Sandbox 7 ngày, 20 req/phút, 5.000 req/ngày, 3 WebSocket đồng thời, 2 giờ mỗi WS.</td><td data-label="Giá">Sandbox free 7 ngày, sau đó trả phí (trang giá không được mở trong đợt này).</td></tr>
+        <tr><td data-label="Công cụ"><strong>TikTool — tiktok-live-recorder</strong></td><td data-label="Tuyên bố">"Ghi bất kỳ TikTok LIVE nào ra MP4 bằng một lệnh", HLS+FLV, ffmpeg bên dưới. <code>npm i -g tiktok-live-recorder</code> / <code>pip install tiktok-live-recorder</code>; tra URL stream qua dịch vụ của TikTool.</td><td data-label="Giá">Không ghi trong trích đoạn README.</td></tr>
+        <tr><td data-label="Công cụ"><strong>TikMonitor / TikRadar / TikLeap / ExportComments</strong> (SaaS)</td><td data-label="Tuyên bố">Giám sát dựng sẵn: ước tính tiền quà theo live, chat đầy đủ, xuất CSV/XLSX, tự ghi hình, cảnh báo lên live, tìm bình luận ~7 ngày (TikRadar). Lưu ý: bạn đang giao việc thu thập và lưu trữ cho bên thứ ba (bản ghi TikMonitor giữ 14 ngày).</td><td data-label="Giá">TikMonitor: Free 1 creator/10 giờ/tháng; Starter $7,99/tháng; Studio $24,99/tháng (ghi tối đa 10, xuất CSV).</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>Các bản port ngôn ngữ khác (từ README hai thư viện chính): Java <code>jwdeveloper/TikTok-Live-Java</code>; C#/Unity <code>frankvHoof93/TikTokLiveSharp</code>; Go <code>steampoweredtaco/gotiktoklive</code>, <code>Davincible/gotiktoklive</code>; Rust <code>jwdeveloper/TikTokLiveRust</code>. Tình trạng bảo trì từng fork chưa được kiểm tra riêng — coi là lựa chọn phụ.</p>
+</section>
+
+<!-- ================= KỸ THUẬT ================= -->
+<section id="ky-thuat">
+  <h2><span class="no">04</span>Bên dưới: API nội bộ, chữ ký và độ ổn định 2025–2026</h2>
+  <p class="sub">Theo tài liệu Euler Stream (đã mở đọc trực tiếp): các thư viện không dùng API công khai. Chúng xin một WebSocket đã ký từ dịch vụ Webcast của TikTok; bước ký gọi tới <code>https://webcast.tiktok.com/webcast/im/fetch/</code>.</p>
+  <ul>
+    <li><strong>Chữ ký bắt buộc:</strong> <code>X-Bogus</code>, <code>X-Gnarly</code>, <code>msToken</code> (và <code>_signature</code> trong URL ví dụ). Euler giải thích: đây là các tham số URL do JavaScript xáo trộn phức tạp của TikTok tạo ra từ thông tin trình duyệt — một phần của hệ thống "ByteDance Anti-Crawler".</li>
+    <li><strong>Phải khớp nhau:</strong> các tham số chữ ký mã hóa chi tiết trình duyệt, và chúng phải khớp với tham số truy vấn <code>browser_version</code>/<code>browser_name</code> cùng header <code>User-Agent</code>, nếu không TikTok từ chối request.</li>
+    <li><strong>Tham số trôi liên tục:</strong> tài liệu Euler bảo người dùng "vào TikTok, mở DevTools để tìm URL mới nhất" — tức bộ tham số thay đổi theo thời gian. Ví dụ tham số: <code>aid=1988&amp;app_name=tiktok_web&amp;device_platform=web&amp;resp_content_type=protobuf&amp;room_id=…&amp;device_id=&lt;19 chữ số ngẫu nhiên&gt;&amp;X-Bogus=…&amp;msToken=…</code></li>
+    <li><strong>Tra room_id</strong> (README Node): scrape HTML (trích <code>SIGI_STATE</code>) → API web TikTok → Euler dự phòng.</li>
+  </ul>
+
+  <div class="callout warn">
+    <h4>Gãy vỡ là chuyện thường kỳ — có tiền lệ cụ thể</h4>
+    <p>TikTokLive ghi: "Do một thay đổi phía TikTok, các phiên bản trước <strong>v4.3.8</strong> không còn hoạt động" (và v4.3.0 trong một ghi chú cũ hơn); Connector cũng ghi các bản trước <strong>v1.1.7</strong> đã chết. Mô hình này sẽ còn lặp lại. Sự kiện của TikTokLive được sinh tự động từ schema TikTokLiveProto <strong>v3</strong>: "chỉ sự kiện nào có proto message trong v3 mới được phát; nếu không thấy một sự kiện từng dùng, là vì TikTok đã gỡ nó khỏi schema".</p>
+  </div>
+
+  <h3>Phụ thuộc sign server &amp; giới hạn</h3>
+  <ul>
+    <li>Cả hai thư viện mặc định dùng Euler Stream. Gói community free có giới hạn; API key nâng hạn mức. Euler có thể sập, bị rate-limit hoặc gãy vì thay đổi phía TikTok (tài liệu Social Stream Ninja: "thường tự hết trong vài giờ").</li>
+    <li>Connector từ v2.3 cho phép thay route / tự chạy sign server (<code>RouteConfig</code>, <code>SignConfig.basePath</code>); phía Python <code>WebDefaults.tiktok_sign_url</code> cũng thay được. Euler có hướng dẫn dựng sign server tùy chỉnh nhưng nói rõ sẽ không hướng dẫn cách tạo chữ ký.</li>
+    <li><strong>Rate limit / chặn IP / CAPTCHA:</strong> gói free của Euler tính theo IP với trần giờ/ngày. IP datacenter bị rate-limit/thử thách nhanh khi cào TikTok nói chung (hướng dẫn ScrapeForge: IP residential/mobile sống lâu hơn; dấu vân tay TLS/JA3 cũng quan trọng). Chính schema Webcast có <code>AccessControlEvent</code> — "cập nhật kiểm soát truy cập của phòng (ví dụ CAPTCHA được đưa ra cho một người xem)". <strong>Không nguồn nào cho con số rate limit phía TikTok cho Webcast — đừng trích dẫn bất kỳ con số nào như vậy.</strong></li>
+    <li>Một repo nghiên cứu clean-room năm 2026 (3MH-Technologies/tiktok-internals, tạo 24/09/2026) tuyên bố cài đặt X-Gnarly/X-Bogus chỉ bằng thư viện chuẩn và đã kiểm chứng trực tiếp ngày 24/09/2026, kèm ghi chú một dự án headless-signer (nglmercer/tiktok-signer) báo <code>room/info</code>, <code>gift/list</code> và <code>/api/search/live/full/</code> không kiểm tra chữ ký trong các lần probe của họ, còn <code>/webcast/im/fetch/</code> là "nơi duy nhất kiểm tra". Cả hai đều là nguồn đơn lẻ, chưa kiểm chứng — chỉ nên coi là hướng thí nghiệm.</li>
+  </ul>
+</section>
+
+<!-- ================= VAI B ================= -->
+<section id="vai-b">
+  <h2><span class="no">05</span>Vai B — Chủ shop / chủ live: công cụ chính thức</h2>
+  <p class="sub">Đã kiểm chứng trực tiếp từ TikTok Shop US University (seller-us.tiktok.com). Đây là nguồn sự thật duy nhất về doanh số của chính bạn.</p>
+
+  <h3>1. LIVE Manager / LIVE Dashboard (PC)</h3>
+  <ul>
+    <li><strong>Truy cập:</strong> TikTok Shop for Creators (business.tiktokshop.com) → LIVE Manager; hoặc tiktok.com → Creator Tools → LIVE Shopping. Đăng nhập bằng tài khoản TikTok Shop.</li>
+    <li><strong>Trước &amp; trong live:</strong> lên lịch sự kiện (bản desktop: đặt trước hoặc lên live ngay; thời lượng 30 phút – 13 giờ; Practice Mode tập dượt không có người xem). Thêm sản phẩm vào túi mua sắm (bắt buộc ≥ 1, khuyến nghị ≥ 10, tối đa 100 tính cả set/showcase/link). Flash Sale, Giveaway, Billboard. OBS Virtual Camera làm nguồn video — <strong>không cần stream key</strong> cho virtual camera (FAQ chính thức). Khi đã live, nút <strong>Pin</strong> ghim sản phẩm cho người xem thấy; ghim bình luận là thao tác riêng.</li>
+    <li><strong>Live console (panel phải):</strong> Comments (đọc/trả lời, ghim bình luận), feed <strong>All activities</strong> (bình luận, đơn mới, follower mới, giveaway, quà), tab <strong>Analytics</strong> (GMV, người xem, tỉ lệ vào phòng; "More" mở LIVE Dashboard theo thời gian thực), tab <strong>Suggestions</strong> (cảnh báo tối ưu thời gian thực, ví dụ traffic giảm), tab chất lượng nội dung/vi phạm, mục <strong>Orders</strong> (đơn đến trong phiên). Panel trên: ngày, giờ bắt đầu, thời lượng, người xem, GMV tạo ra.</li>
+    <li><strong>Ảnh chụp nhanh live gần nhất (trang chủ):</strong> hoa hồng kiếm được, số món đã bán, tổng người mua, người mua lần đầu.</li>
+    <li><strong>LIVE Diagnosis:</strong> khuyến nghị hành động theo thời gian thực; bản cập nhật Compass tháng 10/2026 thêm insight khán giả theo người xem, người mua, sản phẩm đã mua (nguồn thứ cấp: ppc.land).</li>
+  </ul>
+
+  <h3>2. LIVE Dashboard / Livestream Analytics (Data Compass) — phân tích sau live</h3>
+  <p>Đường đi: LIVE Manager &gt; Analytics &gt; LIVE analytics, hoặc Data Compass &gt; Livestream Analytics &gt; Details &gt; View Dashboard (bản LIVE Recap, view Basic hoặc Advanced). Nguồn: "Analyzing your Livestream data", cập nhật 12/11/2025.</p>
+  <div class="funnel" aria-label="Phễu chuyển đổi trong LIVE Dashboard">
+    <div class="fstep"><span class="n">1</span><span><span class="t">Ấn tượng livestream</span> — <span class="d">số lần live được hiển thị</span></span></div>
+    <div class="farrow">↓</div>
+    <div class="fstep"><span class="n">2</span><span><span class="t">Vào xem livestream</span> — <span class="d">người dùng bấm vào phòng live</span></span></div>
+    <div class="farrow">↓</div>
+    <div class="fstep"><span class="n">3</span><span><span class="t">Ấn tượng sản phẩm</span> — <span class="d">sản phẩm được hiển thị trong live</span></span></div>
+    <div class="farrow">↓</div>
+    <div class="fstep"><span class="n">4</span><span><span class="t">Click sản phẩm</span> — <span class="d">người xem bấm vào thẻ sản phẩm</span></span></div>
+    <div class="farrow">↓</div>
+    <div class="fstep"><span class="n">5</span><span><span class="t">Mua hàng</span> — <span class="d">đơn hàng phát sinh; mỗi chặng của phễu đều tách traffic trả phí vs tự nhiên</span></span></div>
+  </div>
+  <ul>
+    <li><strong>Xu hướng theo phút</strong> cho doanh số, traffic, tương tác, follower; phát lại stream và đối chiếu số liệu với điều đã xảy ra/nói tại từng thời điểm.</li>
+    <li><strong>Tab Content:</strong> xu hướng khi từng sản phẩm được ghim, khi mở giảm giá/flash sale; khoan xuống bất kỳ mốc thời gian nào. Đây là nơi TikTok phân tích hồi cứu tác động của việc ghim lên doanh thu cho chủ shop.</li>
+    <li><strong>Tab Products:</strong> sản phẩm, số món bán, <strong>mốc thời gian bán được</strong>, chỉ số doanh số. Tải được dữ liệu ấn tượng, click, giao dịch và chuyển đổi theo từng sản phẩm.</li>
+    <li><strong>Tab User Profile:</strong> nhân khẩu học người xem và người mua (tuổi, giới tính, khu vực, sức mua, sở thích danh mục/sản phẩm).</li>
+    <li><strong>Tất cả LIVE:</strong> lọc tới <strong>một năm</strong> live đã qua; nút Metrics tùy biến cột; <strong>Export xuất cả tập ra Excel</strong>.</li>
+  </ul>
+  <div class="callout warn">
+    <h4>Lưu ý khi đọc số GMV</h4>
+    <p>GMV trong Seller Center <strong>bao gồm cả đơn đã hủy và đã hoàn tiền</strong> (tóm tắt Navos, nguồn thứ cấp) — đối chiếu doanh thu bằng dữ liệu Finance/đơn hàng, đừng chỉ dựa vào dashboard. Ngoài ra bài LIVE Board trên cùng domain ghi rõ số liệu trong ảnh chụp của họ là số giả lập ("mock values").</p>
+  </div>
+
+  <h3>3. TikTok Studio / LIVE Center — analytics cho creator (không nhất thiết là Shop)</h3>
+  <p class="sub" style="margin-bottom:10px">Nguồn thứ cấp dẫn TikTok Help / Creator Academy — không mở trực tiếp trong đợt này.</p>
+  <ul>
+    <li>Tab LIVE trong TikTok Studio: số buổi LIVE, tổng lượt xem LIVE, tổng thời gian LIVE, người xem mới, follower mới, người xem duy nhất, Diamonds (lọc 7–28 ngày).</li>
+    <li>LIVE Center: các tab Home / Analytics / LIVE content / Creator Camp; Analytics <strong>Overview</strong> (7–60 ngày) + <strong>Video analysis</strong> (từng live, lọc theo gần nhất / nhiều Diamonds nhất / nhiều view nhất). Chỉ số: lượt xem, người xem duy nhất, thời gian xem trung bình, <strong>người xem đồng thời đỉnh và trung bình</strong>, follower mới, người tặng quà, Diamonds, bình luận, like, share, thời lượng LIVE, số ngày hoạt động. "Know your viewers": nguồn traffic, quốc gia/khu vực, tuổi, giới tính.</li>
+    <li><strong>Cảnh báo nhân khẩu học:</strong> Creator Academy nói tuổi/giới tính/địa điểm người xem "dựa trên mô hình dự đoán chứ không phải dữ liệu người dùng đã xác nhận" (qua TrackMedia).</li>
+  </ul>
+
+  <h3>4. TikTok Shop Open Platform API (Partner API) — lấy dữ liệu bằng code, chỉ shop của mình</h3>
+  <div class="callout info">
+    <h4>Giới hạn nguồn — đọc trước khi tin</h4>
+    <p>Tài liệu Partner Center (partner.tiktokshop.com) bị chặn sau đăng nhập trong đợt nghiên cứu này (chỉ trả về khung điều hướng). Tên và phiên bản endpoint bên dưới lấy từ nguồn thứ cấp tuyên bố đã kiểm tra Partner Center ngày 29/10/2026 — xếp loại <strong>nguồn thứ cấp</strong>, chưa phải đã kiểm chứng trực tiếp. Danh sách trường dữ liệu, rate limit và phân trang cần xác minh lại trong Partner Center của bạn.</p>
+  </div>
+  <ul>
+    <li><strong>Định danh &amp; phân quyền:</strong> đăng ký tài khoản developer trong Partner Center (thông tin công ty, qua duyệt). Hai loại app: <strong>Public app</strong> (lên App Store) và <strong>Custom app</strong> (chỉ shop của mình); cả hai dùng OAuth 2.0. App key + app secret ký request (HMAC-SHA256 theo nguồn thứ cấp). Base URL <code>https://open-api.tiktokglobalshop.com/</code>; auth host <code>https://auth.tiktok-shops.com/</code>. Seller cấp quyền → auth code → access token + refresh token + <strong>shop cipher</strong>; header <code>x-tts-access-token</code>.</li>
+    <li><strong>Scope analytics:</strong> <code>data.shop_analytics.public.read</code> — "hiệu quả shop, sản phẩm, SKU, video và live, cộng sức khỏe shop" (hướng dẫn Mintive). Bật mọi scope ngay từ đầu; thêm scope sau này buộc mọi seller phải cấp quyền lại.</li>
+    <li>Có 12 nhóm API gồm Product, Order, Fulfillment, Return/Refund, Logistics, Promotion, Finance, Analytics.</li>
+  </ul>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th style="width:38%">Endpoint (phiên bản)</th><th>Trả về — theo Partner Center, qua TokConnect/Celigo</th></tr></thead>
+      <tbody>
+        <tr><td data-label="Endpoint"><code>Get Shop Performance</code> (202609)</td><td data-label="Trả về">GMV theo nguồn, AOV, khách trả tiền, hủy/hoàn, click &amp; ấn tượng sản phẩm</td></tr>
+        <tr><td data-label="Endpoint"><code>Get Shop Performance Per Hour</code> (202510)</td><td data-label="Trả về">Biến động bán hàng/traffic của shop theo giờ</td></tr>
+        <tr><td data-label="Endpoint"><code>Get Shop Video Performance Overview / List</code> (202605)</td><td data-label="Trả về">Video kèm GMV quy thuộc, tương tác, traffic sản phẩm</td></tr>
+        <tr><td data-label="Endpoint"><code>Get Shop LIVE Performance Overview / List</code> (202609)</td><td data-label="Trả về">Các phiên LIVE kèm creator, chỉ số bán hàng và tương tác</td></tr>
+        <tr><td data-label="Endpoint"><code>Get Shop LIVE Performance Per Minutes</code></td><td data-label="Trả về">Hiệu quả LIVE theo từng phút (danh sách Celigo)</td></tr>
+        <tr><td data-label="Endpoint"><code>Get Shop LIVE Products Performance List</code></td><td data-label="Trả về">Hiệu quả từng sản phẩm trong một phiên LIVE (danh sách Celigo)</td></tr>
+        <tr><td data-label="Endpoint"><code>Get Shop Product / SKU Performance</code></td><td data-label="Trả về">Hiệu quả sản phẩm &amp; SKU, gồm tách theo VIDEO/LIVE/PRODUCT_CARD</td></tr>
+        <tr><td data-label="Endpoint"><code>Get Bestselling LIVEs</code> (202511)</td><td data-label="Trả về">Top 100 LIVE theo GMV cho 1/7/30 ngày; <strong>GMV bị khử nhạy — trả về dạng khoảng kèm độ lệch ngẫu nhiên, không có GMV chính xác</strong>; OAuth của seller, giới hạn trong thị trường của seller</td></tr>
+        <tr><td data-label="Endpoint"><code>Get Bestselling Products / Videos / Creators</code> (202511)</td><td data-label="Trả về">Top 100 theo GMV, cùng cơ chế khử nhạy như trên</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p><strong>API không cho gì:</strong> không có luồng chat/quà/sự kiện live theo thời gian thực — "TikTok không có API công khai chính thức nào để đọc sự kiện livestream" (FAQ TikTokLive). Không có thời gian xem từng người, không tìm thấy endpoint xuất chat thô. API Order cho bản ghi cấp đơn hàng của shop bạn (dữ liệu người mua/giao hàng theo chi tiết đơn — phạm vi trường dữ liệu chưa được kiểm chứng trong đợt này; kiểm tra tài liệu Order API trong Partner Center).</p>
+
+  <h3>5. Tự ghi hình &amp; tự log khi live của mình đang chạy</h3>
+  <h4>RTMP / OBS (hướng dẫn thứ cấp — không phải tài liệu chính thức TikTok)</h4>
+  <ul>
+    <li>Điều kiện thường được trích: ≥ 1.000 follower, 18+, tài khoản trạng thái tốt; ngưỡng thay đổi theo khu vực và thay đổi thường xuyên.</li>
+    <li>Lấy Server URL + stream key từ: app mobile → thiết lập LIVE → "Cast to PC" / "Stream to PC"; hoặc TikTok LIVE Studio → Settings → Stream Settings; hoặc LIVE Center (livecenter.tiktok.com) với tài khoản được cấp.</li>
+    <li><strong>Key là theo phiên: "TikTok tạo stream key mới cho mỗi phiên… lưu key của phiên trước sẽ không dùng được."</strong> Hãy coi key như mật khẩu.</li>
+    <li>OBS: Settings → Stream → Service <strong>Custom</strong> → Server = RTMP URL, Stream Key = key. Định dạng server thường trích là <code>rtmp://push.rtmp.tiktok.com/live</code> (đối chiếu với URL TikTok hiển thị cho bạn — có thể là host theo khu vực). Khung dọc 1080×1920, 30 fps.</li>
+    <li>TikTok LIVE Studio là app desktop miễn phí của chính TikTok (Windows/macOS) — đường đơn giản nhất, không cần key nếu phát trực tiếp từ nó. Bật ghi hình cục bộ trong OBS (Record, không chỉ Stream) để có file video của riêng bạn, độc lập với cửa sổ replay của TikTok — đây là bản lưu trữ tự chủ đáng tin nhất.</li>
+  </ul>
+  <h4>Ghi log thay đổi ghim kèm mốc thời gian</h4>
+  <p>Không tìm thấy log/xuất bản thay đổi ghim chính thức nào. Cách thực tế (tổng hợp từ nghiên cứu): host hoặc một moderator ghi log trực tiếp — mỗi thao tác Pin/Unpin, product_id/SKU, mốc thời gian (UTC + giờ địa phương), trạng thái giá/flash-sale — vào sheet dùng chung hoặc một script nhỏ nối thêm dòng vào CSV. Tab Content của LIVE Dashboard cho xem <em>hồi cứu</em> xu hướng ghim, nhưng không nguồn nào cho thấy nó xuất được khoảng ghim kèm mốc thời gian. <strong>Nếu log ghim là yêu cầu cốt lõi, hãy kiểm tra trước xem tab Content / API LIVE Products Performance có phơi ra khoảng ghim không, trước khi cam kết ghi tay.</strong></p>
+  <h4>Xuất chat — có nút "export chat" chính thức không?</h4>
+  <ul>
+    <li><strong>Không tìm thấy</strong> nút "xuất chat ra CSV" độc lập nào trong analytics của Seller Center ở bất kỳ nguồn nào.</li>
+    <li><strong>Nhưng:</strong> LIVE Manager, mục Past Events &gt; View console — "bạn có thể xem giveaway và người thắng trước đây, và <strong>phát lại hoặc tải xuống phiên live cùng bình luận của phiên</strong>" (chính thức, đã kiểm chứng). Định dạng (loại file, trường dữ liệu, thời hạn giữ) <em>không</em> được ghi trong bài đó — chưa xác minh, hãy kiểm tra trong tài khoản của bạn.</li>
+    <li>Các công cụ bên thứ ba (TikMonitor Studio, TikRadar, ExportComments) bán tính năng xuất chat CSV/XLSX — tuyên bố vendor. Với live của chính mình, bạn cũng chạy song song bộ bắt Webcast của vai A được (nó đọc cùng luồng công khai).</li>
+  </ul>
+
+  <h3>6. Giới hạn: ngay cả chủ shop cũng không lấy được</h3>
+  <ul>
+    <li><strong>Xuất chat thô theo từng người xem:</strong> không có bản xuất chat CSV/JSON chính thức kèm người dùng + mốc thời gian từng tin nhắn trong tài liệu Seller Center analytics (chỉ có "tải bình luận phiên" ở View console nêu trên, định dạng chưa xác minh).</li>
+    <li><strong>Thời gian xem từng người:</strong> chỉ có số tổng hợp — thời gian xem trung bình, người xem đồng thời đỉnh/trung bình, tổng lượt xem, người xem duy nhất. Không nguồn nào có bảng thời gian xem theo từng user.</li>
+    <li><strong>Định danh người mua ngoài đơn hàng:</strong> nhân khẩu học là tổng hợp (tuổi/giới tính/khu vực/sức mua; bề mặt creator là suy ra từ mô hình). Định danh người mua chỉ có ở cấp đơn hàng qua Order API / bản ghi đơn (thông tin giao hàng/liên hệ để fulfillment) — không có phép nối "ai đã xem và xem bao lâu" nào được tài liệu hóa.</li>
+    <li><strong>Dữ liệu đối thủ:</strong> Seller Center / Partner API chỉ trả về <strong>shop bạn đã cấp quyền</strong>. GMV đối thủ chỉ là ước tính (Kalodata/FastMoss/EchoTik).</li>
+    <li><strong>GMV chính xác trong API Bestsellers:</strong> bị khử nhạy thành khoảng kèm độ lệch ngẫu nhiên theo thiết kế.</li>
+    <li><strong>Thời hạn dữ liệu:</strong> danh sách Livestream Analytics bao phủ tới một năm; tab LIVE của TikTok Studio 7–28 ngày, LIVE Center Overview 7–60 ngày (khác nhau theo bề mặt — kiểm tra bề mặt của bạn).</li>
+  </ul>
+</section>
+<!-- ================= PIPELINE ================= -->
+<section id="pipeline">
+  <h2><span class="no">06</span>Pipeline khuyến nghị cho từng vai</h2>
+  <p class="sub">Các pipeline dưới đây là tổng hợp từ hành vi công cụ đã kiểm chứng ở trên — không nguồn nào trong đợt này đăng sẵn một "pipeline bán hàng live TikTok" trọn gói để chép. Hãy thử từng bước trên một buổi live trước khi mở rộng quy mô.</p>
+
+  <div class="two-col">
+    <div>
+      <h3>Vai A — theo dõi nhiều live của người khác</h3>
+      <ol class="steps">
+        <li><strong>Danh sách mục tiêu</strong>Lưu <code>@unique_id</code> từng creator + lịch dự kiến, kèm <code>target_id, shop_name (nếu biết), product_ids quan tâm, múi giờ</code>.</li>
+        <li><strong>Phát hiện đang live</strong>Poll <code>client.is_live()</code> / <code>fetchIsLive()</code> / <code>waitUntilLive()</code> (poll tối thiểu 30 giây). Đừng giữ WebSocket mở cho phòng đang offline.</li>
+        <li><strong>Bắt dữ liệu — hai tiến trình, cùng <code>live_session_id</code></strong><em>Sự kiện:</em> TikTokLive hoặc Connector với <code>fetch_gift_info=True</code> / <code>enableExtendedGiftInfo=true</code>; nối mỗi sự kiện thành một dòng JSON (JSONL) kèm <code>captured_at_utc</code> của bạn, flush theo từng sự kiện. <em>Video:</em> <code>tiktok-live-recorder -mode automatic</code> hoặc ffmpeg từ <code>hls_pull_url</code> — video là bản ghi duy nhất về thẻ sản phẩm ghim. <em>Log ghim:</em> người xem ghi tay hoặc OCR sau trên video; luôn gắn nhãn <code>pin_source: human|ocr|unknown</code>, không bao giờ trình bày ghim OCR như sự thật Webcast.</li>
+        <li><strong>Lưu trữ</strong>Một file JSONL cho mỗi live (<code>events/&lt;live_session_id&gt;.jsonl</code>), một MP4, một dòng <code>sessions.csv</code> (bắt đầu/kết thúc, đỉnh người xem, tổng). Nạp JSONL vào SQLite/DuckDB/Parquet hằng đêm; đừng phân tích trực tiếp trên JSONL thô ở quy mô lớn.</li>
+        <li><strong>Độ tin cậy khi chạy nhiều live</strong>Một tiến trình cho mỗi live (sập một live không kéo theo tất cả); supervisor (systemd / Docker restart) với backoff lũy thừa; một API key Euler free riêng cho mỗi deployment; proxy residential/mobile nếu IP datacenter bị thử thách — xoay theo live, không xoay theo request; ghim phiên bản thư viện (<code>pip install TikTokLive==7.0.1</code>) và nâng cấp có chủ đích sau khi test; cảnh báo khi có <code>DisconnectEvent</code>/<code>LiveEndEvent</code> và khi khoảng trống &gt; 60 giây không có <code>RoomUserSeqEvent</code>.</li>
+        <li><strong>Tính toán sau live — và đừng gọi nó là doanh số</strong>Chuỗi theo phút: người xem/like/quà; kim cương quà theo phút (khử trùng streak bằng <code>repeat_end</code>); tốc độ chat và đếm từ khóa; tỉ lệ vào/theo dõi; đối chiếu với log ghim ghi tay. Báo cáo đúng tên: "giá trị quà (kim cương, quy đổi $ ước tính theo tỉ giá nêu rõ)", "tỉ lệ chat nhắc tới đặt hàng", và nếu có poll trang sản phẩm thì "thay đổi bộ đếm đã bán công khai (tín hiệu thay thế chưa kiểm chứng)".</li>
+      </ol>
+    </div>
+    <div>
+      <h3>Vai B — vận hành live của chính mình</h3>
+      <ol class="steps b">
+        <li><strong>Trước live</strong>Lên lịch trong LIVE Manager; thêm ≥ 10 sản phẩm với giá LIVE; chuẩn bị kịch bản ghim (product_id, thời điểm ghim dự kiến, nội dung nói, cửa sổ flash sale). Phân công một moderator ghi lại thời điểm ghim/bỏ ghim thực tế.</li>
+        <li><strong>Trong live</strong>Phát qua LIVE Manager (OBS Virtual Camera, không cần stream key) hoặc OBS/LIVE Studio (RTMP, key mới mỗi phiên). Bật ghi hình cục bộ trong OBS. Moderator log ghim + flash sale + giveaway kèm mốc thời gian. Mở LIVE Manager theo dõi GMV/người xem/tỉ lệ vào phòng và feed All activities.</li>
+        <li><strong>Trong live (song song, tùy chọn)</strong>Chạy bộ bắt Webcast của vai A lên chính live của mình — đó là cách duy nhất tìm được để có file chat/quà thô kèm mốc thời gian từng tin nhắn cho live của bạn, vì dashboard chính thức không xuất nó.</li>
+        <li><strong>Sau live — ngay trong ngày</strong>Tải replay (TikTok Studio &gt; LIVE &gt; LIVE recordings, hoặc LIVE Manager Past Events &gt; View console — tải cả phiên lẫn bình luận phiên). Xuất LIVE Dashboard ra Excel; xuất dữ liệu Products (ấn tượng/click/giao dịch/chuyển đổi). Kéo Partner API (Get Shop LIVE Performance List + Per Minutes + LIVE Products Performance List) vào kho dữ liệu cho cùng session id.</li>
+        <li><strong>Hằng tuần</strong>Nối dữ liệu trên khóa <code>live_session_id</code>: phễu chính thức (ấn tượng→click→đơn, theo SKU) + log ghim của bạn (khoảng ghim) + chuỗi chat/quà Webcast. Tính CTR, đơn, GMV, tốc độ chat theo từng khoảng ghim. Lưu trữ MP4 + JSONL + Excel cùng nhau.</li>
+        <li><strong>Nguyên tắc độ tin cậy</strong>Đường chính thức không cần sign server và là đường ổn định — dùng nó làm sổ cái (system of record); bộ bắt Webcast chỉ là lớp bổ sung, không phải sổ sách.</li>
+      </ol>
+    </div>
+  </div>
+</section>
+
+<!-- ================= SCHEMA ================= -->
+<section id="schema">
+  <h2><span class="no">07</span>Schema dữ liệu gợi ý</h2>
+  <p class="sub">Một dòng cho mỗi sự kiện Webcast/dashboard. Lưu UTC ISO-8601 ở mọi nơi, cộng múi giờ gốc của host. Bảng <code>live_sessions</code> — một dòng mỗi buổi live: <code>live_session_id</code> (UUID của bạn), <code>room_id</code>, <code>host_unique_id</code>, <code>host_user_id</code>, <code>title</code>, <code>started_at_utc</code>, <code>ended_at_utc</code>, <code>duration_s</code>, <code>peak_viewer_count</code> (tự tính), <code>total_viewers_unique</code> (chỉ chủ shop), <code>source</code> (webcast|seller_center|api), <code>recording_path</code>, <code>notes</code>.</p>
+
+  <h3>Bảng <code>events</code> — JSONL / bảng sự kiện</h3>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th style="width:26%">Trường</th><th style="width:16%">Kiểu</th><th>Ghi chú</th></tr></thead>
+      <tbody>
+        <tr><td data-label="Trường"><code>event_id</code></td><td data-label="Kiểu">string</td><td data-label="Ghi chú">UUID của bạn</td></tr>
+        <tr><td data-label="Trường"><code>live_session_id</code></td><td data-label="Kiểu">string</td><td data-label="Ghi chú">Khóa ngoại về phiên live</td></tr>
+        <tr><td data-label="Trường"><code>captured_at_utc</code></td><td data-label="Kiểu">timestamp</td><td data-label="Ghi chú">Đồng hồ của bạn, luôn phải có</td></tr>
+        <tr><td data-label="Trường"><code>event_ts_utc</code></td><td data-label="Kiểu">timestamp</td><td data-label="Ghi chú">Thời gian sự kiện của TikTok nếu có, không thì = captured_at</td></tr>
+        <tr><td data-label="Trường"><code>event_type</code></td><td data-label="Kiểu">string</td><td data-label="Ghi chú"><code>chat|gift|like|join|follow|share|viewer_count|room_pin|oec_shopping|live_start|live_end|pin_product|order|product_click</code> — giữ <code>pin_product</code> tách hẳn khỏi <code>room_pin</code></td></tr>
+        <tr><td data-label="Trường"><code>user_id</code> / <code>user_unique_id</code> / <code>user_nickname</code></td><td data-label="Kiểu">string/null</td><td data-label="Ghi chú">Định danh TikTok của người tương tác (có thể null)</td></tr>
+        <tr><td data-label="Trường"><code>comment_text</code></td><td data-label="Kiểu">string/null</td><td data-label="Ghi chú">Chỉ cho sự kiện chat</td></tr>
+        <tr><td data-label="Trường"><code>gift_id</code> / <code>gift_name</code></td><td data-label="Kiểu">string/null</td><td data-label="Ghi chú">Chỉ cho sự kiện quà</td></tr>
+        <tr><td data-label="Trường"><code>gift_diamond_count</code></td><td data-label="Kiểu">int/null</td><td data-label="Ghi chú">Giá trị kim cương mỗi đơn vị quà, từ danh sách quà</td></tr>
+        <tr><td data-label="Trường"><code>gift_repeat_count</code> / <code>gift_repeat_end</code></td><td data-label="Kiểu">int / bool</td><td data-label="Ghi chú">Số đếm streak / cờ sự kiện cuối streak — khử trùng dựa vào cờ này</td></tr>
+        <tr><td data-label="Trường"><code>gift_total_diamonds</code></td><td data-label="Kiểu">int/null</td><td data-label="Ghi chú"><code>diamond_count × repeat_count</code> (chỉ tính ở sự kiện cuối)</td></tr>
+        <tr><td data-label="Trường"><code>like_count</code> / <code>like_total</code></td><td data-label="Kiểu">int/null</td><td data-label="Ghi chú">Số like tổng hợp như được phát ra</td></tr>
+        <tr><td data-label="Trường"><code>viewer_count</code></td><td data-label="Kiểu">int/null</td><td data-label="Ghi chú">Số người xem hiện tại từ <code>RoomUserSeqEvent</code></td></tr>
+        <tr><td data-label="Trường"><code>product_id</code> / <code>sku_id</code></td><td data-label="Kiểu">string/null</td><td data-label="Ghi chú"><strong>Chỉ từ log ghim của chủ shop / dữ liệu sản phẩm chính thức</strong>; để null cho sự kiện Webcast trừ khi một trường trong payload OEC được chứng minh</td></tr>
+        <tr><td data-label="Trường"><code>product_name</code> / <code>price</code></td><td data-label="Kiểu">string / float</td><td data-label="Ghi chú">Chỉ dữ liệu chủ shop</td></tr>
+        <tr><td data-label="Trường"><code>pin_action</code> / <code>pin_source</code></td><td data-label="Kiểu">string/null</td><td data-label="Ghi chú"><code>pin|unpin</code> (chỉ log chủ shop) / <code>host_log|ocr|webcast_oec|official_dashboard</code></td></tr>
+        <tr><td data-label="Trường"><code>order_id</code> / <code>order_gmv</code></td><td data-label="Kiểu">string / float</td><td data-label="Ghi chú">Chỉ Order API của chủ shop; ghi chú rõ GMV có gồm đơn hủy/hoàn không</td></tr>
+        <tr><td data-label="Trường"><code>raw_json</code></td><td data-label="Kiểu">string</td><td data-label="Ghi chú">Payload gốc đầy đủ — để parse lại khi schema thay đổi</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p><strong>Bảng <code>pin_intervals</code></strong> (chủ shop, suy ra): <code>live_session_id, product_id, sku_id, pinned_at_utc, unpinned_at_utc, duration_s, clicks, orders, gmv, chat_messages, gifts_diamonds</code> — nối dữ liệu sản phẩm chính thức vào các khoảng này; không suy ra click/đơn từ Webcast. <strong>Trường riêng tư/lưu giữ:</strong> <code>retention_until</code>, <code>contains_personal_data</code> (bool). Xóa chat thô sau cửa sổ lưu giữ của bạn; giữ lại số tổng hợp.</p>
+</section>
+
+<!-- ================= LỖI ================= -->
+<section id="loi">
+  <h2><span class="no">08</span>Chế độ lỗi thường gặp &amp; cách xử lý</h2>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th style="width:24%">Lỗi</th><th style="width:32%">Triệu chứng</th><th>Cách xử lý</th></tr></thead>
+      <tbody>
+        <tr><td data-label="Lỗi"><strong>TikTok đổi chữ ký / giao thức Webcast</strong></td><td data-label="Triệu chứng">Thư viện kết nối rồi lỗi, hoặc mọi kết nối lỗi cùng lúc; các bản cũ ngừng chạy (tiền lệ v4.3.8, v1.1.7)</td><td data-label="Cách xử lý">Ghim phiên bản; theo dõi bản phát hành của thư viện; giữ một API quản lý dự phòng (Euler/TikTool) hoặc sign server tự chạy; không bao giờ deploy bản <code>latest</code> khi chưa test qua một live</td></tr>
+        <tr><td data-label="Lỗi"><strong>Sign server bị rate-limit / sập</strong></td><td data-label="Triệu chứng"><code>Failed to connect</code>, Euler 429 / "Sign Server Unavailable"</td><td data-label="Cách xử lý">Dùng API key Euler free của riêng bạn (quota riêng); backoff + thử lại; đổi <code>RouteConfig</code> của Connector sang sign server tùy chỉnh</td></tr>
+        <tr><td data-label="Lỗi"><strong>Chặn IP / CAPTCHA</strong></td><td data-label="Triệu chứng"><code>AccessControlEvent</code>, thử thách xác minh, scrape HTML không trả về state</td><td data-label="Cách xử lý">Proxy residential/mobile cho mỗi live; giảm tần suất poll (<code>waitUntilLive</code> tối thiểu 30 giây); đừng nã liên tục vào endpoint room-info</td></tr>
+        <tr><td data-label="Lỗi"><strong>Bỏ lỡ đoạn đầu live</strong></td><td data-label="Triệu chứng">Không có sự kiện trước lúc bạn kết nối; <code>processInitialData</code> chỉ cho một lô gần nhất nhỏ</td><td data-label="Cách xử lý">Chế độ recorder <code>automatic</code> + poll <code>waitUntilLive</code>; khởi động sớm theo lịch (kết nối trước 5 phút)</td></tr>
+        <tr><td data-label="Lỗi"><strong>Đếm trùng quà streak</strong></td><td data-label="Triệu chứng">Tổng quà bị phồng lên</td><td data-label="Cách xử lý">Chỉ đếm sự kiện cuối có <code>repeat_end == 1</code> (README TikTokLive)</td></tr>
+        <tr><td data-label="Lỗi"><strong>Đọc nhầm RoomPin thành ghim sản phẩm</strong></td><td data-label="Triệu chứng">Dòng "sản phẩm đã ghim" giả trong dữ liệu</td><td data-label="Cách xử lý">Giữ <code>room_pin</code> (chat) và <code>pin_product</code> (chủ shop/OCR) là hai loại sự kiện khác nhau; không bao giờ ánh xạ cái này sang cái kia</td></tr>
+        <tr><td data-label="Lỗi"><strong>Live kết thúc / rớt kết nối giữa chừng</strong></td><td data-label="Triệu chứng"><code>DisconnectEvent</code> / <code>LiveEndEvent</code>, file MP4 cụt</td><td data-label="Cách xử lý">Supervisor tự khởi động lại; ffmpeg <code>-c copy</code> có cắt đoạn (segmenting); log nhịp tim (sự kiện số người xem) để phát hiện khoảng lặng</td></tr>
+        <tr><td data-label="Lỗi"><strong>Không có replay / chat sau sự kiện</strong></td><td data-label="Triệu chứng">Không còn gì để tải lại</td><td data-label="Cách xử lý">Ghi hình + bắt sự kiện ngay lúc live; chủ shop tải replay trong ngày (cửa sổ 30 ngày đang tranh cãi)</td></tr>
+        <tr><td data-label="Lỗi"><strong>Lệch GMV</strong></td><td data-label="Triệu chứng">GMV dashboard ≠ số tài chính</td><td data-label="Cách xử lý">GMV dashboard gồm đơn hủy/hoàn — đối chiếu với Order/Finance API</td></tr>
+        <tr><td data-label="Lỗi"><strong>GMV Bestsellers trông sai</strong></td><td data-label="Triệu chứng">Số dạng khoảng, không phải số chính xác</td><td data-label="Cách xử lý">GMV của Partner API Bestsellers bị khử nhạy (khoảng + độ lệch ngẫu nhiên) theo thiết kế — đừng dùng làm sổ sách</td></tr>
+        <tr><td data-label="Lỗi"><strong>Coi ước tính bên thứ ba là sự thật</strong></td><td data-label="Triệu chứng">"Doanh số" đối thủ được trích như số thật</td><td data-label="Cách xử lý">Gắn nhãn số của Kalodata/FastMoss/EchoTik/TokConnect là <em>ước tính</em>, báo cáo thứ hạng, đối chiếu chéo hai công cụ</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- ================= THAY ĐỔI ================= -->
+<section id="thay-doi">
+  <h2><span class="no">09</span>Thay đổi đáng chú ý 2025–2026</h2>
+  <div class="timeline">
+    <div class="ev"><strong>TikTokLive (Python): viết lại lớn ở v6, nay v7.0.1</strong><p>Schema proto v3 (sự kiện sinh tự động; sự kiện bị gỡ sẽ biến mất lặng lẽ), giữ fallback <code>TikTokLiveLegacy</code>, Python ≥ 3.10. Phát hành nay chỉ trên PyPI — trang GitHub Releases ghi "sẽ không còn bản phát hành trên GitHub nữa" (nguồn thứ cấp).</p></div>
+    <div class="ev"><strong>TikTok-Live-Connector (Node): v2.3.0 → v2.5.0</strong><p>v2.3.0: schema v3, hơn 30 sự kiện, tách Euler qua <code>RouteConfig</code>, <code>got</code> thay axios. v2.4.x–v2.5.0: WebSocket có xác thực, <code>useMobile</code> bắt buộc kèm <code>authenticateWs</code>, proxy <code>hpagent</code>. Nhánh mặc định nay là <code>ts-rewrite</code>.</p></div>
+    <div class="ev"><strong>API quản lý (2026)</strong><p>Euler Stream quảng bá WebSocket quản lý "cập nhật cho 2026" + add-on giải CAPTCHA; TikTool ra mắt <code>tiktok-live-api</code> / <code>tiktok-live-recorder</code> bản 2026 với sandbox 7 ngày. Cả hai là chào hàng vendor — tuyên bố "không bao giờ gãy" là marketing.</p></div>
+    <div class="ev"><strong>TikTok Shop Partner API (2025–2026)</strong><p>Các phiên bản Analytics 202510/202511/202609 — Get Shop Performance (202609), Get Shop Performance Per Hour (202510), Bestsellers Analytics OpenAPI (202511, bốn endpoint, GMV khử nhạy). Changelog 28/09/2026 (qua TokConnect).</p></div>
+    <div class="ev"><strong>Seller Center / Compass (2025–2026)</strong><p>Hướng dẫn Livestream Analytics cập nhật 12/11/2025; nâng cấp Product Traffic Analysis 09/05/2026 (GMV, click sản phẩm, CTOR, Self LIVE → LIVE Diagnosis); tháng 10/2026: gom phiên LIVE theo giờ bắt đầu, LIVE Diagnosis thêm insight khán giả (người xem/người mua/sản phẩm đã mua).</p></div>
+    <div class="ev"><strong>TikTok Studio / LIVE Center</strong><p>Bài Help của LIVE Studio cập nhật 15/08/2025 (Overview 7–60 ngày, Video analysis). Creator Academy mô tả nhân khẩu học là dựa trên mô hình dự đoán.</p></div>
+    <div class="ev"><strong>Chính sách replay</strong><p>Chính mâu thuẫn 30 vs 90 ngày là một tín hiệu thay đổi 2025–2026: hướng dẫn cũ nói 90 ngày, TikTok Help như được trích tháng 10/2026 nói 30 ngày.</p></div>
+    <div class="ev"><strong>Vận hành tại Mỹ / Điều khoản</strong><p>Điều khoản Mỹ của TikTok được báo cáo là cập nhật 15/07/2026 (TikTok USDS Joint Venture là đơn vị vận hành); Developer Terms sửa đổi lần cuối 26/12/2025. Không có bằng chứng nào cho thấy điều cấm cào cốt lõi thay đổi — điều cấm vẫn còn.</p></div>
+    <div class="ev"><strong>Bị bỏ rơi / rủi ro</strong><p><code>steampoweredtaco/TikTokLive</code> là fork cũ — hãy dùng <code>isaackogan/TikTokLive</code>. <code>madigali/TikTok-Live-Recorder</code> là fork cũ của recorder Michele0303. tk3u8 nhỏ (13★), hoạt động PyPI chỉ tới 06/2025 — dùng thận trọng.</p></div>
+  </div>
+</section>
+
+<!-- ================= TOS ================= -->
+<section id="tos">
+  <h2><span class="no">10</span>Điều khoản, thực thi và dữ liệu cá nhân</h2>
+  <p class="sub">Tóm tắt từ nguồn thứ cấp — trang pháp lý của TikTok không được mở trực tiếp trong đợt nghiên cứu này; hãy kiểm chứng văn bản hiện hành tại tiktok.com/legal trước khi triển khai thương mại.</p>
+  <ul>
+    <li><strong>Điều khoản Mỹ</strong> (được báo cáo cập nhật 15/07/2026): cấm "cào, crawl, xuất hoặc trích xuất bất kỳ dữ liệu hay nội dung nào dưới bất kỳ hình thức nào, vì bất kỳ mục đích nào, khỏi Nền tảng bằng bất kỳ hệ thống hay phần mềm tự động nào, kể cả 'bot' tự động, <strong>trừ khi được TikTok USDS Joint Venture chấp thuận bằng văn bản</strong>".</li>
+    <li><strong>Điều khoản phần còn lại của thế giới:</strong> cấm "dùng script tự động để thu thập thông tin từ Dịch vụ hoặc tương tác với Dịch vụ bằng cách khác" (trích ToS như được đọc ngày 08/09/2026). Cùng nguồn ghi nhận điều khoản rộng hơn: dịch vụ "được cung cấp cho mục đích sử dụng riêng tư, phi thương mại" và dùng thương mại cần đồng ý rõ ràng bằng văn bản.</li>
+    <li><strong>Community Guidelines:</strong> "Chúng tôi nghiêm cấm các công cụ tự động hóa, script hoặc thủ thuật khác được thiết kế để vượt qua hệ thống của chúng tôi. Những thứ này có thể dẫn đến gỡ nội dung, cấm tài khoản hoặc thực thi khác."</li>
+    <li><strong>Developer Terms</strong> (sửa đổi lần cuối 26/12/2025): hạn chế thu thập dữ liệu cá nhân trái phép và thu thập tự động cho mục đích không được phép. TikTok Shop Developer Terms chi phối việc dùng API; TikTok có thể hạn chế/đình chỉ/chấm dứt quyền truy cập.</li>
+    <li><strong>Thực thi thực tế (bằng chứng):</strong> chặn IP / rate-limit, thử thách CAPTCHA (<code>AccessControlEvent</code>), sign server gãy sau thay đổi của TikTok, cấm tài khoản vì tự động hóa. Chính các thư viện cũng cảnh báo chúng là dự án reverse engineering, không phải API production. Ghi hình live của người khác khi chưa được phép cũng bị chính các dự án recorder cảnh báo (README fork LiveRecorder: "Trước khi ghi hình livestream của ai đó, hãy xin phép họ").</li>
+    <li><strong>Bình luận pháp lý (không phải tư vấn pháp lý):</strong> bình luận tại Mỹ cho rằng cào dữ liệu công khai nhìn chung không vi phạm CFAA sau vụ <em>hiQ v. LinkedIn</em> (Tòa phúc thẩm khu vực 9, 2022) và <em>Meta v. Bright Data</em> (N.D. Cal. 2024), nhưng vẫn là vi phạm Điều khoản = rủi ro về quyền truy cập (chấm dứt, chặn IP, khiếu kiện dân sự). Ở EU/UK, GDPR áp dụng cho dữ liệu cá nhân kể cả khi công khai. <strong>Hãy xin tư vấn đủ chuyên môn trước khi triển khai thương mại.</strong></li>
+  </ul>
+  <div class="callout info">
+    <h4>Xử lý dữ liệu cá nhân khi thu thập (thực hành)</h4>
+    <p>Sự kiện chat/quà/vào phòng vốn chứa tên người dùng, user ID, nickname, avatar, số follower và nội dung tin nhắn — đó là dữ liệu cá nhân. Hãy tối thiểu hóa: chỉ lưu <code>user_id</code>/<code>unique_id</code> ở nơi cần cho phân tích (ví dụ top người tặng quà, người bình luận lặp lại), tránh lưu avatar/tiểu sử, không công bố log chat thô, đặt cửa sổ lưu giữ (ví dụ 30–90 ngày) rồi xóa, không kết hợp với nguồn khác để định danh cá nhân, và không thu thập dữ liệu trẻ em. Không nguồn nào trong đợt này đưa ra thời hạn lưu giữ được TikTok phê chuẩn cho chat do người xem thu thập — đó là quyết định phán đoán của bạn, hãy ghi rõ là vậy. Nếu bạn là chủ live, cùng nguyên tắc tối thiểu hóa áp dụng, và dữ liệu cá nhân người mua từ đơn hàng chịu sự chi phối của Shop Developer Terms / chính sách riêng tư, không phải của việc thu thập Webcast.</p>
+  </div>
+</section>
+
+<!-- ================= CÂU HỎI MỞ ================= -->
+<section id="mo">
+  <h2><span class="no">11</span>Những điều chưa kiểm chứng được — câu hỏi còn mở</h2>
+  <p class="sub">Nghiên cứu ghi rõ các khoảng trống này thay vì đoán. Nếu một mục là yêu cầu cốt lõi của bạn, hãy tự kiểm tra mục đó trước khi xây dựng dựa trên nó.</p>
+  <ol>
+    <li><strong>Payload ghim sản phẩm qua Webcast:</strong> không nguồn nào cho thấy trường dữ liệu của <code>OecLiveShoppingEvent</code> hay bất kỳ sự kiện ghim sản phẩm nào. Việc thay đổi ghim có được phát ra hay không (và với trường gì) cần dump payload Webcast thô trong một live bán hàng thật — chưa làm trong đợt này.</li>
+    <li><strong>Định dạng xuất chat chính thức:</strong> "tải phiên live và bình luận phiên" trong LIVE Manager — loại file, trường dữ liệu và thời hạn giữ không được ghi trong nguồn. Cần kiểm tra trong tài khoản thật.</li>
+    <li><strong>Log thay đổi ghim chính thức:</strong> không nguồn nào cho thấy bản xuất khoảng ghim kèm mốc thời gian cho chủ shop. Tab Content cho xu hướng ghim; việc nó có xuất được khoảng ghim hay không chưa được thử.</li>
+    <li><strong>Phần thân endpoint Partner API:</strong> tài liệu Partner Center bị chặn sau đăng nhập; tên/phiên bản endpoint lấy từ nguồn thứ cấp dẫn Partner Center (29/10/2026). Danh sách trường, rate limit, phân trang cần xác minh trong Partner Center.</li>
+    <li><strong>Trang Help về replay của TikTok:</strong> con số 30 ngày qua nguồn thứ cấp dẫn TikTok Help (10/2026); trang Help không được mở trực tiếp. Con số 90 ngày có thể đã lỗi thời hoặc chỉ một bề mặt khác.</li>
+    <li><strong>Văn bản Điều khoản hiện hành:</strong> các trích dẫn ToS Mỹ/thế giới qua tóm tắt pháp lý/SEO thứ cấp, không phải trang pháp lý TikTok mở trực tiếp.</li>
+    <li><strong>Rate limit Webcast dạng số:</strong> không nguồn nào đưa con số phía TikTok. Mọi con số trích ở nơi khác đều là bịa hoặc của riêng vendor (chỉ giới hạn của Euler là con số được tìm thấy).</li>
+    <li><strong>Quy đổi kim cương quà → tiền mặt:</strong> TikTok không công bố tỉ giá. $0,005/kim cương là ước tính của TikMonitor (vendor).</li>
+    <li><strong>Poll bộ đếm đã bán trên trang sản phẩm:</strong> được một vendor (TokConnect) nhắc là tín hiệu công khai; không tìm thấy endpoint ổn định hay code nào trong đợt này.</li>
+    <li><strong>Định danh từng người mua qua Order API:</strong> trường dữ liệu chi tiết đơn chưa được kiểm chứng; đừng giả định có phép nối người xem → người mua.</li>
+  </ol>
+</section>
+
+<!-- ================= NGUỒN ================= -->
+<section id="nguon">
+  <h2><span class="no">12</span>Nguồn tham khảo</h2>
+  <p class="sub">Đã mở đọc trực tiếp = mở và đọc ngày 06/11/2026. Thứ cấp = văn bản kết quả tìm kiếm. Vendor = marketing, chưa kiểm chứng độc lập.</p>
+  <h3>Nguồn chính — thư viện &amp; ký (đã mở đọc trực tiếp)</h3>
+  <ul class="src-list">
+    <li>TikTokLive (Python) — <a href="https://github.com/isaackogan/TikTokLive">github.com/isaackogan/TikTokLive</a> — README + sự kiện, FAQ, xử lý quà/streak.</li>
+    <li>TikTok-Live-Connector (Node) — <a href="https://github.com/zerodytrash/TikTok-Live-Connector">github.com/zerodytrash/TikTok-Live-Connector</a> — README + route, cấu hình ký, roomPin, URL HLS, danh sách quà.</li>
+    <li>tiktok-live-recorder — <a href="https://github.com/Michele0303/tiktok-live-recorder">github.com/Michele0303/tiktok-live-recorder</a> — cài đặt/cách dùng/các chế độ.</li>
+    <li>Euler Stream, Custom Sign Servers — <a href="https://www.eulerstream.com/docs/sign-server/custom-sign-servers">eulerstream.com/docs/sign-server/custom-sign-servers</a> — X-Bogus/X-Gnarly/msToken, <code>webcast.tiktok.com/webcast/im/fetch/</code>, ByteDance Anti-Crawler.</li>
+  </ul>
+  <h3>Nguồn chính — tài liệu chính thức cho seller/creator (đã mở đọc trực tiếp)</h3>
+  <ul class="src-list">
+    <li>Analyzing your Livestream data (Seller University, cập nhật 12/11/2025) — <a href="https://seller-us.tiktok.com/university/essay?knowledge_id=6837825178388225&lang=en">seller-us.tiktok.com</a></li>
+    <li>LIVE Manager (Seller University) — <a href="https://seller-us.tiktok.com/university/essay?knowledge_id=3360165320984366">seller-us.tiktok.com</a></li>
+    <li>LIVE Events (Seller University) — <a href="https://seller-us.tiktok.com/university/essay?knowledge_id=6837836318344962">seller-us.tiktok.com</a></li>
+    <li>LIVE Manager Analytics / LIVE Board (Seller University) — <a href="https://seller-us.tiktok.com/university/essay?knowledge_id=7633608400013099&lang=en">seller-us.tiktok.com</a></li>
+    <li>TikTok Shop Partner Center, trang tài liệu Bestsellers (bị chặn sau đăng nhập; chỉ trả về khung điều hướng) — <a href="https://partner.tiktokshop.com/docv2/page/3dk9557y">partner.tiktokshop.com</a></li>
+  </ul>
+  <h3>Thứ cấp — Shop API, analytics, Điều khoản, replay, Studio</h3>
+  <ul class="src-list">
+    <li>TikTok Shop API: Partner API vs Market Data (TokConnect, kiểm tra 29/10/2026) — <a href="https://tokconnect.com/guides/tiktok-shop-api/">tokconnect.com/guides/tiktok-shop-api</a></li>
+    <li>TikTok Shop MCP setup, scopes (Mintive) — <a href="https://www.mintive.com/docs/tiktok-shop-mcp-setup">mintive.com/docs/tiktok-shop-mcp-setup</a></li>
+    <li>Available TikTok Shop APIs (Celigo) — <a href="https://docs.celigo.com/hc/en-us/articles/18704697472667-Available-TikTok-Shop-APIs">docs.celigo.com</a></li>
+    <li>TikTok Shop Compass, tổng hợp tháng 10/2026 (PPC Land) — <a href="https://ppc.land/tiktok-shop-us-sellers-gain-9-compass-analytics-tools-from-ad-data-to-churn/">ppc.land</a></li>
+    <li>Product Traffic Analysis (Seller University, 09/05/2026) — <a href="https://seller-us.tiktok.com/university/essay?knowledge_id=8090478953219854&lang=en">seller-us.tiktok.com</a></li>
+    <li>TikTok LIVE analytics (TrackMedia, dẫn TikTok Help 06/10/2026) — <a href="https://www.trackmedia.app/blog/tiktok-live-analytics">trackmedia.app/blog/tiktok-live-analytics</a></li>
+    <li>TikTok analytics 2026 (Sociality) — <a href="https://sociality.io/blog/tiktok-analytics/">sociality.io/blog/tiktok-analytics</a></li>
+    <li>TikTok automation / ToS (OpenHosst) — <a href="https://openhosst.com/blog/tiktok-automation">openhosst.com/blog/tiktok-automation</a></li>
+    <li>Điều khoản cào dữ liệu TikTok (AI Social Media Now, đọc 08/09/2026) — <a href="https://www.aisocialmedianow.com/blog/is-scraping-social-media-legal">aisocialmedianow.com</a></li>
+    <li>Replay 30 ngày — <a href="https://www.zolyp.com/blog/how-to-go-live-on-tiktok">zolyp.com</a> · <a href="https://tikmonitor.com/guides/rewatch-tiktok-live">tikmonitor.com</a> · <a href="https://reelshift.app/blog/how-to-watch-tiktok-live-replay">reelshift.app</a> · <a href="https://www.lilachbullock.com/tiktok-live-recordings/">lilachbullock.com</a></li>
+    <li>Replay 90 ngày — <a href="https://metricool.com/tiktok-live/">metricool.com/tiktok-live</a> · <a href="https://nairobinews.co.ke/can-you-rewatch-a-tiktok-live-from-someone-else/">nairobinews.co.ke</a></li>
+    <li>RTMP/OBS stream key (hướng dẫn thứ cấp) — <a href="https://www.hollyland.com/blog/topics/get-your-tiktok-stream-key">hollyland.com</a> · <a href="https://streamertoolkit.com/guides/how-to-stream-on-tiktok-live-with-obs/">streamertoolkit.com</a> · <a href="https://livepush.io/blog/tiktok-stream-key/">livepush.io</a></li>
+  </ul>
+  <h3>Thứ cấp / vendor — công cụ, tình báo thị trường, API quản lý</h3>
+  <ul class="src-list">
+    <li>TikTokLive trên PyPI &amp; changelog v7.0.1 — <a href="https://pypi.org/project/TikTokLive/6.5.0/">pypi.org/project/TikTokLive</a> · <a href="https://data.safetycli.com/packages/pypi/tiktoklive/changelog?page=3">data.safetycli.com</a> · bảo trì (Snyk) — <a href="https://security.snyk.io/package/pip/tiktoklive">security.snyk.io</a></li>
+    <li>TikTok-Live-Connector releases — <a href="https://github.com/zerodytrash/TikTok-Live-Connector/releases">github.com/zerodytrash/TikTok-Live-Connector/releases</a></li>
+    <li>tk3u8 — <a href="https://pypi.org/project/tk3u8/">pypi.org/project/tk3u8</a> · cấu hình — <a href="https://scoofszlo.github.io/tk3u8/latest/configuration/">scoofszlo.github.io/tk3u8</a></li>
+    <li>TikTool — <a href="https://pypi.org/project/tiktok-live-api/1.2.0/">pypi.org/project/tiktok-live-api</a> · <a href="https://tik.tools/tiktok-live-api">tik.tools/tiktok-live-api</a></li>
+    <li>Euler Stream TikTok LIVE API — <a href="https://github.com/EulerStream/TikTok-Live-Api/blob/HEAD/README.md">github.com/EulerStream/TikTok-Live-Api</a></li>
+    <li>Ký TikTok &amp; rate limit (Social Stream Ninja) — <a href="https://socialstream.ninja/docs/tiktok-signing.html">socialstream.ninja/docs/tiktok-signing</a></li>
+    <li>Kalodata vs FastMoss vs EchoTik (MediaLabs) — <a href="https://medialabs-co.com/blog/kalodata-vs-fastmoss-vs-echotik">medialabs-co.com</a> · công cụ analytics TikTok Shop (Hubfluence) — <a href="https://www.hubfluence.io/blog/best-tiktok-shop-analytics-tools">hubfluence.io</a></li>
+    <li>Công cụ giám sát live TikTok 2026, gồm giá Euler (TikMonitor, vendor) — <a href="https://tikmonitor.com/best/tiktok-live-monitoring-tools">tikmonitor.com</a></li>
+    <li>Nghiên cứu chữ ký TikTok — <a href="https://github.com/3MH-Technologies/tiktok-internals">github.com/3MH-Technologies/tiktok-internals</a> · <a href="https://github.com/nglmercer/tiktok-signer/blob/HEAD/scripts/headless/README.md">github.com/nglmercer/tiktok-signer</a></li>
+  </ul>
+</section>
+
+</main>
+
+<footer>
+  <div class="wrap">
+    <p>Tổng hợp từ báo cáo nghiên cứu ngày 06/11/2026. Mọi con số, phiên bản và khẳng định đều kèm nguồn ở mục 12; các mục ghi "chưa kiểm chứng" hoặc "câu hỏi còn mở" là khoảng trống có thật của nguồn, không phải kết luận. Trang này chỉ trình bày nghiên cứu — việc triển khai thu thập cần đối chiếu Điều khoản hiện hành của TikTok và tư vấn pháp lý khi dùng thương mại.</p>
+  </div>
+</footer>
+
+<script>
+  // Tabs for code samples
+  (function(){
+    var tabs = document.querySelectorAll('.tabs [role="tab"]');
+    tabs.forEach(function(btn){
+      btn.addEventListener('click', function(){
+        tabs.forEach(function(b){ b.setAttribute('aria-selected','false'); });
+        btn.setAttribute('aria-selected','true');
+        document.querySelectorAll('.tabpanel').forEach(function(p){ p.classList.remove('active'); });
+        var panel = document.getElementById('tab-' + btn.getAttribute('data-tab'));
+        if (panel) panel.classList.add('active');
+      });
+    });
+  })();
+
+  // Copy buttons
+  (function(){
+    document.querySelectorAll('.copy-btn').forEach(function(btn){
+      btn.addEventListener('click', function(){
+        var pre = btn.parentElement.querySelector('pre');
+        if (!pre) return;
+        var text = pre.innerText;
+        function done(){
+          btn.textContent = 'Đã copy ✓';
+          btn.classList.add('done');
+          setTimeout(function(){ btn.textContent = 'Copy'; btn.classList.remove('done'); }, 1800);
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText){
+          navigator.clipboard.writeText(text).then(done).catch(function(){ fallback(); });
+        } else { fallback(); }
+        function fallback(){
+          var ta = document.createElement('textarea');
+          ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+          document.body.appendChild(ta); ta.select();
+          try { document.execCommand('copy'); done(); } catch(e){}
+          document.body.removeChild(ta);
+        }
+      });
+    });
+  })();
+
+  // Filter for the Role A event table
+  (function(){
+    var input = document.getElementById('eventFilter');
+    var table = document.getElementById('eventTable');
+    var count = document.getElementById('eventCount');
+    if (!input || !table) return;
+    var rows = Array.prototype.slice.call(table.querySelectorAll('tbody tr'));
+    function apply(){
+      var q = input.value.trim().toLowerCase();
+      var shown = 0;
+      rows.forEach(function(r){
+        var hit = !q || r.textContent.toLowerCase().indexOf(q) !== -1;
+        r.style.display = hit ? '' : 'none';
+        if (hit) shown++;
+      });
+      count.textContent = q ? ('Hiện ' + shown + ' / ' + rows.length + ' dòng') : (rows.length + ' loại dữ liệu');
+    }
+    input.addEventListener('input', apply);
+    apply();
+  })();
+</script>
+</body>
+</html>
