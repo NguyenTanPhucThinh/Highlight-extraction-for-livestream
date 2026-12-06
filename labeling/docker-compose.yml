@@ -1,0 +1,11 @@
+services:
+  label-studio:
+    image: heartexlabs/label-studio:latest
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./ls-data:/label-studio/data   # DB và file người dùng; đã chặn trong .gitignore
+    environment:
+      - LABEL_STUDIO_USERNAME=${LS_USER:-admin@local.test}
+      - LABEL_STUDIO_PASSWORD=${LS_PASSWORD:?đặt LS_PASSWORD trong labeling/.env}
+      - LABEL_STUDIO_DISABLE_SIGNUP_WITHOUT_LINK=true

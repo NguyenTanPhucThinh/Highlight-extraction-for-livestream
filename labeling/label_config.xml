@@ -1,0 +1,20 @@
+<View>
+  <Header value="Live: $video_id"/>
+
+  <!-- Gán theo cả câu (segment ASR): bôi chọn từ câu đầu tới câu cuối của đoạn, rồi chọn nhãn -->
+  <ParagraphLabels name="label" toName="transcript">
+    <Label value="product" background="#3498DB"/>
+    <Label value="highlight" background="#E67E22"/>
+  </ParagraphLabels>
+  <Paragraphs name="transcript" value="$transcript" layout="dialogue"
+              nameKey="author" textKey="text" granularity="paragraph"/>
+
+  <!-- Chỉ điền cho đoạn product: id trong danh sách bên dưới (p1, p2...) hoặc unknown. Highlight để trống -->
+  <TextArea name="product_id" toName="transcript" perRegion="true" maxSubmissions="1"
+            placeholder="p1 | unknown (chỉ cho đoạn product)"/>
+
+  <!-- Danh sách sản phẩm tự lập, mỗi dòng: p1 | Tên sản phẩm -->
+  <Header value="Danh sách sản phẩm (mỗi dòng: p1 | Tên sản phẩm)"/>
+  <TextArea name="products" toName="transcript" rows="6" editable="true"
+            placeholder="p1 | Son kem lì màu đỏ gạch"/>
+</View>

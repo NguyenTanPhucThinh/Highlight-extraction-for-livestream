@@ -1,20 +1,46 @@
-# labeling/ (người A: Data)
+# labeling/ 
+Quy ước nhãn (đầu ra): [docs/GIAO_UOC_DU_LIEU.md](../docs/GIAO_UOC_DU_LIEU.md). Hướng dẫn gán: [docs/HUONG_DAN_GAN_NHAN.md](../docs/HUONG_DAN_GAN_NHAN.md).
 
-Hướng dẫn gán nhãn: [docs/HUONG_DAN_GAN_NHAN.md](../docs/HUONG_DAN_GAN_NHAN.md). Định dạng đầu ra: [docs/GIAO_UOC_DU_LIEU.md](../docs/GIAO_UOC_DU_LIEU.md).
+Luồng: `transcript.jsonl` → `transcript_to_tasks.py` → Label Studio → export JSON → `export_to_json.py` → `data/labels/<live_id>.json`.
 
-## Việc cần làm (theo thứ tự)
+## 1. Chạy Label Studio
 
-1. Đổi tên 7 live trong `data/` sang `data/raw/live_001/` … Bảng ánh xạ mã ↔ tên thật chỉ lưu trên Drive private.
-2. Lập `data/index.csv` (cột ở `docs/KE_HOACH_THU_THAP_VA_LUU_TRU.md` mục 2.4).
-3. Upload Drive private; upload Kaggle dataset private (chỉ `video.mp4` + `labels/`).
-4. Cấu hình Label Studio (`label_config.xml`), gán 1–2 live đầu, ghi giờ công thực tế.
-5. Script chuyển export Label Studio sang `labels/<live_id>.json` và kiểm tra các ràng buộc ở quy ước nhãn.
-
-## Dự kiến
-
+```powershell
+cd labeling
+"LS_PASSWORD=<mật-khẩu-của-bạn>" | Set-Content .env -Encoding ascii   # .env đã bị .gitignore chặn
+docker compose up -d
 ```
-labeling/
-├── label_config.xml
-├── rename_lives.py      # bước 1
-└── export_to_json.py    # bước 5
+
+Mở http://localhost:8080, đăng nhập `admin@local.test` + mật khẩu trong `.env` (đổi email bằng biến `LS_USER`). Dữ liệu nằm ở `labeling/ls-data/`.
+
+## 2. Tạo project và nạp transcript
+
+Transcript mỗi live là file jsonl, mỗi dòng một câu ASR: `{"start": 12.4, "end": 15.9, "text": "..."}` (giây).
+
+```powershell
+python transcript_to_tasks.py live_001=..\data\transcripts\live_001.jsonl live_002=..\data\transcripts\live_002.jsonl -o tasks.json
 ```
+
+Trong Label Studio: **Create Project** → *Labeling Setup* → **Custom template** → dán nội dung `label_config.xml` → *Data Import* → upload `tasks.json`.
+
+## 3. Cách gán (mỗi task = một live)
+
+1. Gõ danh sách sản phẩm vào ô dưới cùng, mỗi dòng `p1 | Tên sản phẩm`.
+2. Chọn nhãn `product`, bôi chọn từ câu đầu tới câu cuối của đoạn bán sản phẩm đó; điền `product_id` (`p1`, hoặc `unknown`) vào ô của đoạn.
+3. Chọn nhãn `highlight`, bôi chọn đoạn nói về công dụng nằm trong đoạn product. **Không** điền `product_id`.
+4. Submit.
+
+Ranh giới nhãn là ranh giới câu ASR (không cắt giữa câu).
+
+## 4. Xuất nhãn
+
+Trong project: **Export** → **JSON** (không dùng JSON-MIN) → lưu thành `export.json`.
+
+```powershell
+python export_to_json.py export.json -o ..\data\labels --annotator an
+```
+
+Script đổi chỉ số câu thành giây và kiểm tra các ràng buộc của quy ước nhãn. Live nào có lỗi thì in `LỖI: ...` và **không ghi file**; sửa trong Label Studio rồi export lại. Thoát với mã 1 nếu có lỗi.
+
+Kiểm tra script (không cần Label Studio): `python export_to_json.py --selftest` → in `selftest OK`.
+

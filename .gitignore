@@ -13,6 +13,7 @@ docs/*.pdf
 
 # Bí mật và dữ liệu chạy của hạ tầng
 .env
+ls-data/
 minio-data/
 pg-data/
 
@@ -24,3 +25,6 @@ outputs/
 __pycache__/
 .venv/
 .ipynb_checkpoints/
+
+# script gán nhãn nháp, chỉ người A dùng
+labeling/prelabel_to_tasks.py
