@@ -1,0 +1,117 @@
+# System Architecture
+
+> **Layer:** Layer 1 - Foundations
+> **Applies to:** `serving/` runtime Big Data pipeline and boundary interfaces with `crawler/`, `labeling/`, and `training/`
+
+---
+
+## 1. Executive Summary & System Goals
+
+This system automatically extracts highlight short clips from long recorded Vietnamese e-commerce livestream videos without visual or audio post-editing.
+Users can upload multiple long recorded livestream videos in parallel through a single-workspace Web UI or REST API.
+The platform stores incoming video files in S3-compatible object storage, partitions audio into overlapping chunks streamed via Apache Kafka, processes chunks concurrently in Apache Spark Structured Streaming, transcribes speech through a pluggable third-party commercial STT service, classifies highlight timelines using a dedicated Served AI microservice backed by a self-trained model, and cuts raw highlight shorts via FFmpeg.
+
+To satisfy SE363 (Application Development on Big Data Platforms), the runtime pipeline treats every uploaded video as a partitioned chunk stream rather than a single monolithic batch job.
+Model training (`training/`) stays external and offline on GPU notebooks; the deployed Big Data system strictly executes scalable ingest, stream processing, AI serving, clip cutting, and observability.
+
+---
+
+## 2. Repository Module Boundaries
+
+The repository keeps a strict 4-module separation aligned with team responsibilities:
+
+| Folder | Role | Runtime Boundary |
+| :--- | :--- | :--- |
+| `crawler/` | TikTok Live video and event recorder | Offline dataset collection only; never imported by `serving/` |
+| `labeling/` | Label Studio Docker config and JSON export validation | Offline annotation tooling (`data/labels/<live_id>.json`); never imported by `serving/` |
+| `training/` | Offline ASR prep, PySpark dataset builder, and model training | Runs externally (Kaggle/GPU) to produce `model.pt` + metadata; `serving/` interacts only through `model-inference-contract.md` |
+| `serving/` | Runtime Big Data streaming and highlight-cutting platform | Self-contained containerized stack (FastAPI, React/Vite UI, Kafka, Spark, MinIO, Postgres, STT/Model adapters, FFmpeg cutter) |
+
+---
+
+## 3. End-to-End Architecture Diagram
+
+```mermaid
+flowchart TB
+    subgraph Client ["Browser Workspace (Open Single-Workspace)"]
+        UI["React 19 + Vite + Tailwind + shadcn/ui<br/>Multi-Video Upload | Timeline & Shorts | SE363 Telemetry"]
+    end
+
+    subgraph ControlPlane ["API & Persistence (Docker CPU)"]
+        API["FastAPI Backend<br/>REST + SSE Job Progress"]
+        PG[("PostgreSQL 16<br/>jobs, chunks, transcripts,<br/>highlights, clips, metrics")]
+        MN[("MinIO Object Storage (S3)<br/>uploads/ | chunks/ | transcripts/<br/>analytics/ | clips/ | models/")]
+    end
+
+    subgraph StreamingCore ["Big Data Streaming Pipeline (Docker CPU)"]
+        SPLIT["Ingest Splitter Worker<br/>FFmpeg 16 kHz Mono Overlapping Chunks"]
+        KF{{"Apache Kafka (KRaft)<br/>video.uploaded | audio.chunks<br/>highlights.ready | clips.ready | dlq"}}
+        SPARK["Apache Spark Structured Streaming<br/>Micro-batch | Watermarks | Cross-Chunk Windowing"]
+        CUT["FFmpeg Clip Cutter Worker<br/>Stream-Copy (-c copy) / Accurate Fallback"]
+    end
+
+    subgraph AIServices ["Served AI & External Providers"]
+        STT["Commercial STT Provider<br/>Deepgram (vi) / Google / Azure / Mock"]
+        MDL["Served AI Model Microservice<br/>FastAPI + Self-Trained Highlight Model"]
+    end
+
+    EXT["External Offline Training (training/)<br/>Kaggle GPU -> model.pt + config"] -.->|"Deploy artifact to models/"| MN
+    MN -.->|"Load weights"| MDL
+
+    UI -->|"Parallel multipart upload"| API
+    API -->|"Store raw video.mp4"| MN
+    API -->|"Create job row"| PG
+    API -->|"Publish video.uploaded"| KF
+
+    KF -->|"Consume video.uploaded"| SPLIT
+    SPLIT -->|"Read video.mp4 / Write chunk_*.flac"| MN
+    SPLIT -->|"Publish N chunk claim-checks"| KF
+
+    KF -->|"Stream audio.chunks"| SPARK
+    SPARK <-->|"Batched HTTP /v1/transcribe"| STT
+    SPARK <-->|"Batched HTTP /v1/predict"| MDL
+    SPARK -->|"Write transcripts & analytics Parquet"| MN
+    SPARK -->|"Upsert highlights & stream telemetry"| PG
+    SPARK -->|"Publish highlights.ready"| KF
+
+    KF -->|"Consume highlights.ready"| CUT
+    CUT -->|"Read video.mp4 / Write clip_*.mp4"| MN
+    CUT -->|"Persist clip metadata & READY status"| PG
+    CUT -->|"Publish clips.ready"| KF
+
+    PG -->|"Query jobs, timelines & metrics"| API
+    MN -->|"Presigned / proxied stream URL"| API
+    API -->|"SSE updates & video stream"| UI
+```
+
+---
+
+## 4. Runtime Technology Stack (`serving/`)
+
+| Layer | Technology | Role in Architecture |
+| :--- | :--- | :--- |
+| **Frontend UI** | React 19 + Vite + TypeScript + Tailwind CSS + shadcn/ui + Recharts | Multi-video parallel upload UI, clip preview/download, and real-time SE363 system telemetry charts |
+| **Backend API** | FastAPI + Uvicorn + Pydantic v2 + SQLAlchemy/psycopg | Upload orchestration, SSE progress stream, clip delivery, and telemetry aggregation |
+| **Object Storage** | MinIO (S3 API) | Claim-check blob store for original videos, audio chunks, transcripts, Parquet analytics, model weights, and cut clips |
+| **Message Broker** | Apache Kafka (KRaft mode, no ZooKeeper) | Partitioned streaming bus decoupling ingestion, Spark processing, clip cutting, and DLQ handling |
+| **Stream Processor** | Apache Spark 3.5+ Structured Streaming (PySpark) | Micro-batch Kafka consumption, stateful cross-chunk context windows, batched Served AI calls, and telemetry logging |
+| **STT Layer** | Pluggable `STTProvider` (Deepgram `vi` primary, Google/Azure optional, Mock for CI) | Converts 16 kHz mono audio chunks into timestamped Vietnamese transcript segments |
+| **Model Serving** | Dedicated FastAPI Inference Service (`serving/model_service/`) | Loads one shared copy of `model.pt` (CPU PyTorch/ONNX or deterministic mock) and serves `/v1/predict` |
+| **Video Cutter** | FFmpeg Worker (`serving/cutter/`) | Extracts pure highlight clips via `-c copy` stream copy (with accurate-seek re-encode fallback, zero visual filters) |
+| **Metadata DB** | PostgreSQL 16 | Relational source of truth for jobs, chunks, segments, highlights, clips, and latency/throughput metrics |
+
+---
+
+## 5. Deployment Profiles: Laptop Baseline vs. VPS Scale-Out
+
+The reference local baseline targets a **4-core CPU, 15 GiB RAM laptop with no NVIDIA GPU**, while keeping the topology horizontally scalable on a multi-node VPS or cloud cluster.
+
+| Parameter | Local Laptop Profile (`compose.yaml`) | VPS / Scale-Out Profile (`compose.vps.yaml`) |
+| :--- | :--- | :--- |
+| **Kafka** | 1 broker (KRaft), 6 chunk partitions | 3 brokers (KRaft), 18-36 chunk partitions |
+| **Spark Cluster** | 1 Master + 1 Worker (`2 cores`, `2g` RAM) | 1 Master + N Workers (`4+ cores`, `4-8g` RAM each) |
+| **Ingest Splitter** | 1 worker container (2 FFmpeg threads max) | N scaled worker replicas behind consumer group |
+| **Model Service** | 1 CPU container (`model-service`, ~1-1.5 GiB RAM) | N stateless replicas behind HTTP load balancer (or GPU node) |
+| **FFmpeg Cutter** | 1 worker container (`-c copy` primary) | N scaled worker replicas behind `clips` consumer group |
+| **Total Expected RAM** | ~6.5 - 8.5 GiB active | Configurable per node |
+| **Airflow** | Omitted from runtime stack (training is external) | Not required for inference-only deployment |

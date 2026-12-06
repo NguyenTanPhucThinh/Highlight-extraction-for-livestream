@@ -1,5 +1,8 @@
 # Nhật ký quyết định thiết kế
 
+> **Lưu ý cập nhật (2026-12-06):** Tài liệu này lưu lịch sử quyết định giai đoạn đầu của nhóm.
+> Kiến trúc hệ thống xử lý dữ liệu lớn SE363 hiện hành (Kafka + Spark Structured Streaming + Commercial STT + Served AI + FFmpeg Cutter) được chuẩn hóa tại [docs/README.md](README.md) và chuỗi ADR trong [docs/decisions/](decisions/README.md).
+
 | Ngày | Quyết định | Lý do | Người quyết |
 |------|-----------|-------|-------------|
 | 2026-10-30 | Lấy ý tưởng từ TaoHighlight, chỉnh cho livestream, dataset tiếng Việt | Bài báo làm short video tiếng Trung, không áp dụng nguyên được | Nhóm |

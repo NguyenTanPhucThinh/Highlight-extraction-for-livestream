@@ -1,5 +1,7 @@
 # Kế hoạch giai đoạn 1: Khảo sát, thiết kế, thu thập dữ liệu
 
+> **Cập nhật 2026-12-06:** Các đặc tả kiến trúc runtime SE363 (Kafka + Spark Structured Streaming + Served AI + Web Dashboard) đã được tách và chuẩn hóa theo cấu trúc phân tầng tại [docs/README.md](README.md).
+> Phần thu thập và gán nhãn dữ liệu (`crawler/`, `labeling/`, `docs/GIAO_UOC_DU_LIEU.md`) vẫn giữ nguyên hiệu lực cho luồng chuẩn bị dữ liệu huấn luyện.
 > Dựa trên `PROMPT_TEMPLATE.md` đã điền (ngày 2026-10-30).
 > **Cập nhật 2026-11-19:** model chạy **offline** trên video đã ghi; danh sách sản phẩm lấy tự động từ transcript; bỏ mốc ghim, bỏ thiết kế streaming (Kafka replay). Lý do ở [DECISIONS.md](DECISIONS.md).
 > Những chỗ đánh dấu **[CẦN CHỐT]** là đề xuất của Claude, nhóm xác nhận xong thì ghi vào `docs/DECISIONS.md`.
