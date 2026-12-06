@@ -75,16 +75,3 @@ Mỗi phiên thu thập tại `data/<unique_id>_<room_id>_<timestamp>/` sẽ t�
   - `comments_count`, `sales_keywords_count`, `likes_count`, `gift_diamonds`, `shares_count`, `follows_count`, `joins_count`, `shopping_events_count`, `viewer_count`, `active_product_id`, `active_product_title`, `sample_comments`.
 - `session_summary.json`: Báo cáo tổng hợp toàn phiên (tổng thời lượng, dung lượng video, tổng từng loại sự kiện, danh sách sản phẩm đã ghim).
 
----
-
-### Bước 3: Phát hiện Highlight Candidates & Cắt Video Clip
-
-Sử dụng `extract_highlights.py` để chấm điểm các phân đoạn cao trào bằng cửa sổ trượt (kết hợp mật độ chat, từ khóa mua hàng, sự kiện ghim sản phẩm TikTok Shop, quà tặng, chia sẻ và thả tim):
-
-```bash
-.venv/bin/python extract_highlights.py data/<tên_thư_mục_phiên> --window 30 --stride 10 --top-k 5 --cut-video
-```
-
-Kết quả:
-- File `highlights_detected.json` chứa danh sách các đoạn highlight được xếp hạng kèm điểm số và lý do.
-- Thư mục `highlight_clips/` chứa các đoạn video `.mp4` đã được cắt tự động tương ứng với từng highlight.
