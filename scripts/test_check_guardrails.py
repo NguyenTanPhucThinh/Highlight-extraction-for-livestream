@@ -81,6 +81,15 @@ class GuardrailsTestCase(unittest.TestCase):
             violations = run_all_checks(root)
             self.assertTrue(any("HARDCODED_SECRET_DETECTED" in v for v in violations))
 
+    def test_hardcoded_secret_in_tests_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_clean_repo(tmp)
+            test_file = root / "tests" / "test_leak.py"
+            test_file.parent.mkdir(parents=True)
+            test_file.write_text('AWS_KEY = "AKIA1234567890ABCDEF"\n', encoding="utf-8")
+            violations = run_all_checks(root)
+            self.assertTrue(any("HARDCODED_SECRET_DETECTED" in v and "tests/test_leak.py" in v for v in violations))
+
 
 if __name__ == "__main__":
     unittest.main()
