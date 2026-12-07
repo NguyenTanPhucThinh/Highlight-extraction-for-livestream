@@ -1,26 +1,53 @@
-# Dữ liệu thật: không bao giờ đẩy lên GitHub (video, chat có user_id, tên thật)
+# Real livestream data and media artifacts (never commit)
 data/
 *.mp4
+*.ts
 *.flac
 *.wav
+*.ogg
 *.jsonl
 
-# Ghi chú cá nhân cho Claude, chỉ một người dùng
+# Personal local agent notes and runtime directories
 CLAUDE.md
+.claude/
+.pipeline/
+.superpowers/
+.test-build/
 
-# Bài báo tải về: không phát tán lại trên repo
+# Papers and large binary references
 docs/*.pdf
 
-# Bí mật và dữ liệu chạy của hạ tầng
+# Secrets and local infrastructure volumes
 .env
+.env.local
+.env.*.local
+**/.env
 minio-data/
 pg-data/
+kafka-data/
+spark-checkpoints/
+labelstudio-data/
+ls-data/
 
-# Model và output
+# Models and pipeline outputs
 *.pt
+*.onnx
+*.safetensors
 outputs/
 
 # Python
 __pycache__/
+*.py[cod]
 .venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .ipynb_checkpoints/
+
+# Node / Web UI
+node_modules/
+serving/web/dist/
+*.tsbuildinfo
+playwright-report/
+test-results/

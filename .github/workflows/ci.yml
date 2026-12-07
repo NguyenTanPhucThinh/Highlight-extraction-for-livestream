@@ -1,0 +1,70 @@
+name: CI Verification
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, "docs/**", "feat/**"]
+
+jobs:
+  guardrails-and-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run guardrail unit tests
+        run: python3 -m unittest scripts/test_check_guardrails.py
+
+      - name: Run repository architectural guardrails
+        run: python3 scripts/check_guardrails.py
+
+      - name: Run Python test suite when tests exist
+        run: |
+          if [ -d "serving" ] && find serving -name "test_*.py" -o -name "*_test.py" | grep -q .; then
+            python3 -m pip install --upgrade pip
+            if [ -f "serving/requirements-dev.txt" ]; then
+              pip install -r serving/requirements-dev.txt
+            else
+              pip install pytest
+            fi
+            pytest
+          else
+            echo "No serving Python tests present yet; skipping pytest."
+          fi
+
+  web-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check if web workspace exists
+        id: check_web
+        run: |
+          if [ -f "serving/web/package.json" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Node.js
+        if: steps.check_web.outputs.exists == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: serving/web/package-lock.json
+
+      - name: Install and verify web workspace
+        if: steps.check_web.outputs.exists == 'true'
+        run: |
+          npm --prefix serving/web ci
+          npm --prefix serving/web run typecheck
+          npm --prefix serving/web run lint
+          npm --prefix serving/web run test

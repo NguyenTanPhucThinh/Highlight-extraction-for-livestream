@@ -1,0 +1,86 @@
+"""Unit tests for repository guardrail checks."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from scripts.check_guardrails import run_all_checks
+
+
+class GuardrailsTestCase(unittest.TestCase):
+    def _make_clean_repo(self, tmp: str) -> Path:
+        root = Path(tmp)
+        (root / "docs" / "foundations").mkdir(parents=True)
+        (root / "docs" / "README.md").write_text("# Docs\n[Arch](foundations/architecture.md)\n", encoding="utf-8")
+        (root / "docs" / "foundations" / "architecture.md").write_text("# Architecture\nClean.\n", encoding="utf-8")
+        (root / "AGENTS.md").write_text("# Agents\n[Map](docs/README.md)\n", encoding="utf-8")
+        (root / ".env.example").write_text("STT_PROVIDER=mock\n", encoding="utf-8")
+        return root
+
+    def test_clean_repo_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_clean_repo(tmp)
+            self.assertEqual(run_all_checks(root), [])
+
+    def test_em_dash_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_clean_repo(tmp)
+            (root / "docs" / "foundations" / "architecture.md").write_text("Bad \u2014 dash.\n", encoding="utf-8")
+            violations = run_all_checks(root)
+            self.assertTrue(any("FORBIDDEN_EM_DASH" in v for v in violations))
+
+    def test_broken_doc_link_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_clean_repo(tmp)
+            (root / "AGENTS.md").write_text("[Missing](docs/does-not-exist.md)\n", encoding="utf-8")
+            violations = run_all_checks(root)
+            self.assertTrue(any("BROKEN_DOC_LINK" in v for v in violations))
+
+    def test_raw_media_in_kafka_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_clean_repo(tmp)
+            producer = root / "serving" / "ingest" / "kafka_producer.py"
+            producer.parent.mkdir(parents=True)
+            producer.write_text('payload = {"job_id": "1", "audio_bytes": b"123"}\n', encoding="utf-8")
+            violations = run_all_checks(root)
+            self.assertTrue(any("FORBIDDEN_RAW_MEDIA_IN_KAFKA" in v for v in violations))
+
+    def test_zero_edit_cutter_rejects_ffmpeg_filters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_clean_repo(tmp)
+            cutter = root / "serving" / "cutter" / "cut.py"
+            cutter.parent.mkdir(parents=True)
+            cutter.write_text('CMD = ["ffmpeg", "-vf", "drawtext=text=hi"]\n', encoding="utf-8")
+            violations = run_all_checks(root)
+            self.assertTrue(any("FORBIDDEN_VIDEO_EDIT_FILTER" in v for v in violations))
+
+    def test_cross_boundary_and_stt_sdk_imports_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_clean_repo(tmp)
+            spark_job = root / "serving" / "spark" / "job.py"
+            spark_job.parent.mkdir(parents=True)
+            spark_job.write_text("import training.model\nimport deepgram\n", encoding="utf-8")
+
+            provider = root / "serving" / "stt" / "providers" / "dg.py"
+            provider.parent.mkdir(parents=True)
+            provider.write_text("import deepgram\n", encoding="utf-8")
+
+            violations = run_all_checks(root)
+            self.assertTrue(any("FORBIDDEN_CROSS_BOUNDARY_IMPORT" in v for v in violations))
+            self.assertTrue(any("DIRECT_STT_SDK_IMPORT" in v and "serving/spark/job.py" in v for v in violations))
+            self.assertFalse(any("serving/stt/providers/dg.py" in v for v in violations))
+
+    def test_hardcoded_secret_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_clean_repo(tmp)
+            cfg = root / "serving" / "api" / "config.py"
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text('API_KEY = "sk-abcdefghijklmnopqrstuvwxyz123456"\n', encoding="utf-8")
+            violations = run_all_checks(root)
+            self.assertTrue(any("HARDCODED_SECRET_DETECTED" in v for v in violations))
+
+
+if __name__ == "__main__":
+    unittest.main()
