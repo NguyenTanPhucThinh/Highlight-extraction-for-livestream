@@ -1,0 +1,46 @@
+[tool.pytest.ini_options]
+pythonpath = ["."]
+norecursedirs = [
+    ".git",
+    ".venv",
+    "venv",
+    "node_modules",
+    "data",
+    "minio-data",
+    "pg-data",
+    "kafka-data",
+    "spark-checkpoints",
+    "labelstudio-data",
+    "ls-data",
+    "outputs",
+    "dist",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+]
+addopts = ["-ra", "--strict-config"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+extend-exclude = [
+    ".venv",
+    "venv",
+    "node_modules",
+    "data",
+    "minio-data",
+    "pg-data",
+    "kafka-data",
+    "spark-checkpoints",
+    "labelstudio-data",
+    "ls-data",
+    "outputs",
+    "dist",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+"crawler/*.py" = ["E501", "F401", "I001", "UP035", "UP045"]

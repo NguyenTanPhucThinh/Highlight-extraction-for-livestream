@@ -141,8 +141,8 @@ def check_broken_doc_links(root: Path) -> list[str]:
 def check_hardcoded_secrets(root: Path) -> list[str]:
     """Detect accidental credentials in tracked code, workflows, or config files."""
     violations: list[str] = []
-    scan_dirs = [root / "serving", root / "scripts", root / ".github"]
-    scan_files = [root / ".env.example"]
+    scan_dirs = [root / "serving", root / "scripts", root / "tests", root / ".github"]
+    scan_files = [root / ".env.example", root / "pyproject.toml", root / "requirements-dev.txt"]
     for directory in scan_dirs:
         scan_files.extend(_iter_files(directory))
 
@@ -168,7 +168,13 @@ def check_kafka_claim_check(root: Path) -> list[str]:
         lower_rel = rel.lower()
         is_kafka_file = any(
             token in lower_rel or token in text.lower()
-            for token in ("kafka", "confluent_kafka", "aiokafka", "livestream.audio.chunks", "livestream.video.uploaded")
+            for token in (
+                "kafka",
+                "confluent_kafka",
+                "aiokafka",
+                "livestream.audio.chunks",
+                "livestream.video.uploaded",
+            )
         )
         if not is_kafka_file:
             continue

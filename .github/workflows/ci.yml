@@ -4,10 +4,19 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main, "docs/**", "feat/**"]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   guardrails-and-tests:
+    name: Guardrails & Python Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -17,28 +26,115 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install Python CI dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+          if [ -f "serving/requirements.txt" ]; then
+            pip install -r serving/requirements.txt
+          fi
+          if [ -f "serving/requirements-dev.txt" ]; then
+            pip install -r serving/requirements-dev.txt
+          fi
+
+      - name: Verify Python syntax compilation
+        run: |
+          targets=(scripts tests crawler)
+          for dir in serving labeling training; do
+            if [ -d "$dir" ]; then
+              targets+=("$dir")
+            fi
+          done
+          python3 -m compileall -q "${targets[@]}"
+
+      - name: Run Ruff Python lint checks
+        run: |
+          ruff check --select E9,F63,F7,F82 .
+          lint_targets=(scripts tests)
+          if [ -d "serving" ] && find serving -type f -name "*.py" -print -quit | grep -q .; then
+            lint_targets+=(serving)
+          fi
+          ruff check "${lint_targets[@]}"
 
       - name: Run guardrail unit tests
-        run: python3 -m unittest scripts/test_check_guardrails.py
+        run: python3 -m unittest -v scripts/test_check_guardrails.py
 
       - name: Run repository architectural guardrails
         run: python3 scripts/check_guardrails.py
 
-      - name: Run Python test suite when tests exist
+      - name: Run pytest test suite
+        run: pytest -v
+
+  workflow-and-infra-checks:
+    name: Workflow & Infra Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install YAML linting tools
         run: |
-          if [ -d "serving" ] && find serving -name "test_*.py" -o -name "*_test.py" | grep -q .; then
-            python3 -m pip install --upgrade pip
-            if [ -f "serving/requirements-dev.txt" ]; then
-              pip install -r serving/requirements-dev.txt
-            else
-              pip install pytest
+          python3 -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Lint YAML files
+        run: yamllint .
+
+      - name: Validate GitHub Actions workflows with actionlint
+        run: |
+          ACTIONLINT_VERSION="1.7.12"
+          ACTIONLINT_SHA256="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          TMP_DIR="$(mktemp -d)"
+          ACTIONLINT_URL="https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}"
+          curl -sSfL \
+            "${ACTIONLINT_URL}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+            -o "${TMP_DIR}/actionlint.tar.gz"
+          echo "${ACTIONLINT_SHA256}  ${TMP_DIR}/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "${TMP_DIR}/actionlint.tar.gz" -C "${TMP_DIR}" actionlint
+          "${TMP_DIR}/actionlint" -color
+          rm -rf "${TMP_DIR}"
+
+      - name: Validate Docker Compose configurations when present
+        run: |
+          compose_candidates=(
+            "docker-compose.yml"
+            "compose.yml"
+            "compose.yaml"
+            "serving/docker-compose.yml"
+            "serving/compose.yml"
+            "serving/compose.yaml"
+            "labeling/docker-compose.yml"
+          )
+          validated=0
+          for compose_file in "${compose_candidates[@]}"; do
+            if [ -f "$compose_file" ]; then
+              compose_dir="$(dirname "$compose_file")"
+              if [ -f "${compose_dir}/.env.example" ]; then
+                env_file="${compose_dir}/.env.example"
+              else
+                env_file=".env.example"
+              fi
+              echo "Validating ${compose_file} with ${env_file}"
+              docker compose --env-file "$env_file" -f "$compose_file" config --quiet
+              validated=$((validated + 1))
             fi
-            pytest
-          else
-            echo "No serving Python tests present yet; skipping pytest."
+          done
+          if [ "$validated" -eq 0 ]; then
+            echo "No Docker Compose files present yet; skipping compose config validation." >> "$GITHUB_STEP_SUMMARY"
           fi
 
   web-checks:
+    name: Web Workspace Checks
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -52,19 +148,58 @@ jobs:
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
+          if [ -f "serving/web/package-lock.json" ]; then
+            echo "has_lockfile=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_lockfile=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -f "serving/web/package.json" ] && python3 -c '
+          import json, pathlib
+          pkg = json.loads(pathlib.Path("serving/web/package.json").read_text(encoding="utf-8"))
+          scripts = pkg.get("scripts") or {}
+          raise SystemExit(0 if isinstance(scripts, dict) and "build" in scripts else 1)
+          '; then
+            echo "has_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_build=false" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Set up Node.js
-        if: steps.check_web.outputs.exists == 'true'
+      - name: Set up Node.js (with npm cache)
+        if: steps.check_web.outputs.exists == 'true' && steps.check_web.outputs.has_lockfile == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: "npm"
           cache-dependency-path: serving/web/package-lock.json
 
-      - name: Install and verify web workspace
+      - name: Set up Node.js (without lockfile cache)
+        if: steps.check_web.outputs.exists == 'true' && steps.check_web.outputs.has_lockfile != 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install web workspace dependencies
+        if: steps.check_web.outputs.exists == 'true'
+        env:
+          HAS_LOCKFILE: ${{ steps.check_web.outputs.has_lockfile }}
+        run: |
+          if [ "$HAS_LOCKFILE" = "true" ]; then
+            npm --prefix serving/web ci
+          else
+            npm --prefix serving/web install --no-audit --no-fund
+          fi
+
+      - name: Run web typecheck, lint, and tests
         if: steps.check_web.outputs.exists == 'true'
         run: |
-          npm --prefix serving/web ci
           npm --prefix serving/web run typecheck
           npm --prefix serving/web run lint
           npm --prefix serving/web run test
+
+      - name: Run web production build
+        if: steps.check_web.outputs.exists == 'true' && steps.check_web.outputs.has_build == 'true'
+        run: npm --prefix serving/web run build
+
+      - name: Report web workspace status
+        if: steps.check_web.outputs.exists != 'true'
+        run: echo "serving/web/package.json not present yet; web checks skipped." >> "$GITHUB_STEP_SUMMARY"
