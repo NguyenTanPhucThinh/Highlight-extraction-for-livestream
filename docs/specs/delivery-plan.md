@@ -11,9 +11,9 @@
 - [ ] Review and merge preparation branch into `main`.
 
 ## Phase 1: Infrastructure Stack & Data Schemas
-- [ ] Author `serving/docker-compose.yml` (Kafka KRaft, Spark Master/Worker, MinIO, PostgreSQL 16) sized for 15 GiB laptop.
-- [ ] Implement `serving/db/schema.sql` / SQLAlchemy migrations matching `database-schema-contract.md`.
-- [ ] Implement shared Pydantic contract package (`serving/common/`) covering Kafka events, storage keys, STT DTOs, and Model Inference DTOs.
+- [x] Author `serving/docker-compose.yml` (Kafka KRaft, Spark Master/Worker, MinIO, PostgreSQL 16) sized for 15 GiB laptop.
+- [x] Implement `serving/db/schema.sql` / SQLAlchemy migrations matching `database-schema-contract.md`.
+- [x] Implement shared Pydantic contract package (`serving/common/`) covering Kafka events, storage keys, STT DTOs, and Model Inference DTOs.
 
 ## Phase 2: Ingest & Audio Chunking Pipeline
 - [ ] Implement FastAPI presigned upload control-plane endpoints (`POST /api/v1/uploads/init`, `POST /api/v1/uploads/{job_id}/complete`, `GET /api/v1/jobs`) plus MinIO bucket CORS / `MINIO_PUBLIC_ENDPOINT` configuration.
