@@ -194,7 +194,8 @@ def test_chunk_planning_rejects_invalid_numbers(args):
 
 @pytest.mark.parametrize(("overrides", "status", "code"), [
     ({"source_filename": ""}, 400, "INVALID_VIDEO_FORMAT"),
-    ({"source_filename": "../private.mp4"}, 400, "INVALID_VIDEO_FORMAT"),
+    ({"source_filename": "private..recording.mp4"}, 400, "INVALID_VIDEO_FORMAT"),
+    ({"source_filename": "nested/recording.mp4"}, 400, "INVALID_VIDEO_FORMAT"),
     ({"source_filename": "nested\\recording.mp4"}, 400, "INVALID_VIDEO_FORMAT"),
     ({"source_filename": "recording.mov"}, 400, "INVALID_VIDEO_FORMAT"),
     ({"content_type": "application/octet-stream"}, 400, "INVALID_VIDEO_FORMAT"),
@@ -312,7 +313,7 @@ def test_completion_rejects_invalid_request_with_existing_object(upload_stack, i
     job_id = "bad-id" if invalid_field == "job_id" else upload["job_id"]
     key = f"uploads/{job_id}/video.mp4"
     store.put(key, upload["required_headers"], b"non-empty")
-    filename = "../private.mp4" if invalid_field == "source_filename" else "recording.mp4"
+    filename = "nested/recording.mp4" if invalid_field == "source_filename" else "recording.mp4"
     assert_problem(complete_upload(client, job_id, filename), 400, code)
     assert client.get("/api/v1/jobs").json() == []
     assert producer.messages == []
@@ -577,7 +578,7 @@ def test_committed_upload_is_recovered_after_api_stops_before_publish(engine, se
                                  kafka_producer=initial_producer)
         with TestClient(initial_app) as client, monkeypatch.context() as patched:
             job_id = stage_recording(client, store, tmp_path)
-            patched.setattr("serving.api.routes.uploads.publish_event", stop_before_publish)
+            patched.setattr(initial_producer, "produce", stop_before_publish)
             with pytest.raises(RuntimeError, match="API stopped before publishing"):
                 complete_upload(client, job_id)
         assert initial_producer.messages == []
@@ -595,6 +596,29 @@ def test_committed_upload_is_recovered_after_api_stops_before_publish(engine, se
             assert not worker.recover_stale_uploads()
             assert_ingested_once(client, engine, producer, settings, worker, job_id)
 
+
+def test_recovery_claims_one_stale_job_per_tick_and_ignores_fresh_jobs(upload_stack, engine, settings, tmp_path):
+    client, store, producer = upload_stack
+    job_ids = [stage_recording(client, store, tmp_path) for _ in range(3)]
+    producer.unavailable = True
+    for job_id in job_ids:
+        assert_problem(complete_upload(client, job_id), 503, "UPLOAD_PUBLISH_FAILED")
+    producer.unavailable = False
+    stale_ids = set(job_ids[:2])
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE jobs SET updated_at = CURRENT_TIMESTAMP"))
+    for job_id in stale_ids:
+        age_dispatch_intent(engine, job_id)
+
+    worker = IngestWorker(settings, db_engine=engine, s3_client=store, producer=producer,
+                          upload_recovery_grace_sec=60)
+    for expected_count in (1, 2):
+        assert worker.recover_stale_uploads()
+        assert len(producer.messages) == expected_count
+    assert not worker.recover_stale_uploads()
+    assert len(producer.messages) == 2
+    assert {key for _, key, _ in producer.messages} == {job_id.encode() for job_id in stale_ids}
+    assert {topic for topic, _, _ in producer.messages} == {settings.kafka_topic_video_uploaded}
 
 def test_concurrent_completion_keeps_job_after_definitive_failure(upload_stack, engine, settings, tmp_path,
                                                                   monkeypatch):
