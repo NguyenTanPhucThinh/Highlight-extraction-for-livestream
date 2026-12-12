@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import os
+import shutil
 import subprocess
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -582,7 +584,20 @@ def test_delayed_delivery_after_timeout_keeps_job_without_republishing(upload_st
     ]
 
 
-@pytest.mark.parametrize("path", ["/api/v1/uploads/init", "/api/v1/uploads/example/complete"])
+@pytest.fixture(params=["init", "complete"])
+def valid_upload_metadata(upload_stack, request):
+    client, store, _ = upload_stack
+    if request.param == "init":
+        return "/api/v1/uploads/init", {
+            "source_filename": "recording.mp4", "content_type": "video/mp4", "file_size_bytes": 6,
+        }, 200
+    response = init_upload(client)
+    assert response.status_code == 200
+    upload = response.json()
+    store.put(upload["object_key"], upload["required_headers"], b"sample")
+    return f'/api/v1/uploads/{upload["job_id"]}/complete', {"source_filename": "recording.mp4"}, 202
+
+
 @pytest.mark.parametrize(("content_type", "declared", "frames_read", "status", "code"), [
     (b"video/mp4", None, 0, 415, "UNSUPPORTED_MEDIA_TYPE"),
     (None, None, 0, 415, "UNSUPPORTED_MEDIA_TYPE"),
@@ -590,8 +605,11 @@ def test_delayed_delivery_after_timeout_keeps_job_without_republishing(upload_st
     (b"application/json", None, 2, 413, "REQUEST_BODY_TOO_LARGE"),
     (b"application/json", b"16000", 2, 413, "REQUEST_BODY_TOO_LARGE"),
 ])
-def test_upload_metadata_guard_in_real_asgi_app(upload_stack, path, content_type, declared, frames_read, status, code):
+def test_upload_metadata_guard_in_real_asgi_app(
+    upload_stack, valid_upload_metadata, content_type, declared, frames_read, status, code,
+):
     client, _, producer = upload_stack
+    path, payload, _ = valid_upload_metadata
     headers = [(b"origin", b"http://localhost:5173")]
     if content_type is not None:
         headers.append((b"content-type", content_type))
@@ -600,14 +618,17 @@ def test_upload_metadata_guard_in_real_asgi_app(upload_stack, path, content_type
     scope = {
         "type": "http", "method": "POST", "path": path, "headers": headers, "scheme": "http", "query_string": b"",
     }
-    body_parts = iter((b"a" * MAX_METADATA_BODY_BYTES, b"b"))
+    body = json.dumps(payload).encode()
+    if status == 413:
+        body = body.ljust(MAX_METADATA_BODY_BYTES + 1)
+    body_parts = iter((body[:MAX_METADATA_BODY_BYTES], body[MAX_METADATA_BODY_BYTES:]))
     sent = []
     reads = 0
 
     async def receive():
         nonlocal reads
         reads += 1
-        return {"type": "http.request", "body": next(body_parts), "more_body": True}
+        return {"type": "http.request", "body": next(body_parts), "more_body": reads == 1 and status == 413}
 
     async def send(message):
         sent.append(message)
@@ -621,17 +642,25 @@ def test_upload_metadata_guard_in_real_asgi_app(upload_stack, path, content_type
     assert response_headers[b"access-control-allow-origin"] == b"http://localhost:5173"
     assert json.loads(response_body["body"])["error_code"] == code
     assert producer.messages == []
+    assert client.get("/api/v1/jobs").json() == []
 
 
-def test_upload_metadata_guard_accepts_exact_limit_with_json_parameters(upload_stack):
+def test_upload_metadata_guard_accepts_exact_limit_with_json_parameters(upload_stack, valid_upload_metadata):
     client, _, _ = upload_stack
-    data = b'{"source_filename":"recording.mp4","content_type":"video/mp4","file_size_bytes":1}'
-    response = client.post("/api/v1/uploads/init", content=data.ljust(MAX_METADATA_BODY_BYTES),
+    path, payload, expected_status = valid_upload_metadata
+    data = json.dumps(payload).encode().ljust(MAX_METADATA_BODY_BYTES)
+    response = client.post(path, content=data,
                            headers={"Content-Type": "application/json; charset=UTF-8"})
-    assert response.status_code == 200
+    assert response.status_code == expected_status
+    result = response.json()
+    if expected_status == 202:
+        assert result["job_id"] == path.split("/")[-2]
+        assert result["status"] == "UPLOADED"
+    else:
+        assert result["object_key"] == f'uploads/{result["job_id"]}/video.mp4'
 
 
-def run_to_consumer_commit(worker, event):
+def run_to_consumer_commit(worker, event, *, timeout_sec=5.0):
     consumer = worker.consumer
     partition = TopicPartition(worker.settings.kafka_topic_video_uploaded, 0)
     consumer.assignment.return_value = [partition]
@@ -641,7 +670,7 @@ def run_to_consumer_commit(worker, event):
     message.partition.return_value = partition.partition
     message.value.return_value = event.model_dump_json().encode()
     pending = [message]
-    deadline = monotonic() + 5.0
+    deadline = monotonic() + timeout_sec
 
     def poll(timeout):
         assert monotonic() < deadline, "consumer did not finish processing the message"
@@ -717,18 +746,32 @@ def test_worker_pads_partial_and_wholly_missing_audio_with_timed_silence(upload_
     ("nb_read_frames", "0"), ("duration", "0.5"), ("codec_name", "aac"), ("sample_rate", "8000"), ("channels", 2),
 ])
 def test_splitter_rejects_invalid_probe_result(tmp_path, monkeypatch, field, bad_value):
-    metadata = {"format": {"duration": "1.0", "format_name": "flac"}, "streams": [
-        {"codec_name": "flac", "sample_rate": "16000", "channels": 1, "nb_read_frames": "1"},
-    ]}
-    record = metadata["format"] if field == "duration" else metadata["streams"][0]
-    record[field] = bad_value
+    make_video(tmp_path / "video.mp4", audio=True)
+    ffprobe = shutil.which("ffprobe")
+    assert ffprobe is not None
+    install_media_shim(tmp_path, monkeypatch, "ffprobe", f"""\
+import json
+import subprocess
+import sys
 
-    def fake_run(command, **_kwargs):
-        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(metadata).encode(), stderr=b"")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
+result = subprocess.run([{ffprobe!r}, *sys.argv[1:]], check=True, capture_output=True)
+if "-count_frames" not in sys.argv:
+    sys.stdout.buffer.write(result.stdout)
+else:
+    metadata = json.loads(result.stdout)
+    record = metadata["format"] if {field!r} == "duration" else metadata["streams"][0]
+    record[{field!r}] = {bad_value!r}
+    print(json.dumps(metadata))
+""")
     with pytest.raises(MediaError, match="non-empty mono FLAC"):
         extract_audio_chunk(tmp_path / "video.mp4", tmp_path / "chunk.flac", 0, 1)
+
+
+def install_media_shim(tmp_path, monkeypatch, executable, code):
+    shim = tmp_path / executable
+    shim.write_text(f"#!/usr/bin/env python3\n{code}", encoding="utf-8")
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
 
 
 @pytest.mark.parametrize(("phase", "expected_chunk"), [("probe", None), ("extract", 0), ("validation", 0)])
@@ -741,27 +784,33 @@ def test_media_subprocess_deadlines_fail_job_and_commit_offset(upload_stack, eng
     store.put(upload["object_key"], upload["required_headers"], video.read_bytes())
     assert complete_upload(client, upload["job_id"]).status_code == 202
     event = VideoUploadedEvent.model_validate_json(producer.messages[0][2])
-    run = subprocess.run
-    attempts = []
+    attempts_log = tmp_path / "attempts.log"
     policy = MediaSubprocessPolicy(probe_timeout_sec=1.5, extract_timeout_sec=2.5, timeout_retries=1)
+    executable = "ffmpeg" if phase == "extract" else "ffprobe"
+    real_executable = shutil.which(executable)
+    assert real_executable is not None
+    install_media_shim(tmp_path, monkeypatch, executable, f"""\
+import os
+import sys
+from pathlib import Path
+from time import sleep
 
-    def expire_subprocess(command, **kwargs):
-        operation = {"ffmpeg": "extract", "ffprobe": "validation" if "-count_frames" in command else "probe"}
-        if operation[command[0]] != phase:
-            return run(command, **kwargs)
-        path = Path(command[-1])
-        if phase == "extract":
-            path.write_bytes(b"partial extraction")
-        attempts.append((path, kwargs["timeout"]))
-        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
-
-    monkeypatch.setattr(subprocess, "run", expire_subprocess)
+validation = "-count_frames" in sys.argv
+if {phase!r} != "extract" and validation != ({phase!r} == "validation"):
+    os.execv({real_executable!r}, [{real_executable!r}, *sys.argv[1:]])
+path = Path(sys.argv[-1])
+if {phase!r} == "extract":
+    path.write_bytes(b"partial extraction")
+with Path({str(attempts_log)!r}).open("a", encoding="utf-8") as log:
+    print(path, file=log)
+sleep(30)
+""")
     worker = IngestWorker(settings, db_engine=engine, s3_client=store, producer=producer,
                           consumer=Mock(spec=Consumer), media_policy=policy)
-    run_to_consumer_commit(worker, event)
-    expected_timeout = policy.extract_timeout_sec if phase == "extract" else policy.probe_timeout_sec
-    assert [timeout for _, timeout in attempts] == [expected_timeout] * 2
-    assert all(not path.parent.exists() for path, _ in attempts)
+    run_to_consumer_commit(worker, event, timeout_sec=12.0)
+    attempts = [Path(line) for line in attempts_log.read_text(encoding="utf-8").splitlines()]
+    assert len(attempts) == 2
+    assert all(not path.parent.exists() for path in attempts)
     assert store.scratch_files and all(not path.parent.exists() for path in store.scratch_files)
     assert list(store.objects) == [upload["object_key"]]
     job = client.get("/api/v1/jobs").json()[0]
