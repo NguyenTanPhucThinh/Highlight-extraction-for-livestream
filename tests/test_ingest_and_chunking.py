@@ -1,8 +1,7 @@
 """Exercise the upload control plane and ingest pipeline without external services."""
 
-import shutil
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 from dataclasses import dataclass, field
@@ -53,6 +52,7 @@ class LocalStore:
     tags: dict[str, dict[str, str]] = field(default_factory=dict)
     scratch_files: list[Path] = field(default_factory=list)
     deny_confirmation: bool = False
+    before_audio_upload: Callable[[], None] | None = None
 
     def put(self, key: str, headers: dict[str, str], body: bytes) -> None:
         assert headers["If-None-Match"] == "*" and key not in self.objects
@@ -82,6 +82,8 @@ class LocalStore:
         path.write_bytes(self.objects[key])
 
     def upload_file(self, filename, bucket, key, *, ExtraArgs):
+        if self.before_audio_upload is not None:
+            self.before_audio_upload()
         path = Path(filename)
         self.scratch_files.append(path)
         assert ExtraArgs == {"ContentType": "audio/flac"}
@@ -159,6 +161,7 @@ def assert_problem(response, expected_status, code):
     [
         (68.0, 5.0, [(0, 30), (25, 55), (50, 68)]),
         (12.5, 5.0, [(0, 12.5)]),
+        (30.0, 5.0, [(0, 30)]),
         (55.4, 5.0, [(0, 30), (25, 55.4)]),
         (60.4, 0.0, [(0, 30), (30, 60.4)]),
         (60.0, 0.0, [(0, 30), (30, 60)]),
@@ -177,7 +180,7 @@ def test_chunk_planning(duration, overlap, bounds):
 
 @pytest.mark.parametrize("args", [
     (0,), (-1,), (float("nan"),), (1, 0, 0), (1, float("inf"), 0), (1, 3, -1), (1, 3, 3),
-    (1, 3, float("inf")), (1, 3, 0, -1), (1, 3, 0, float("nan")),
+    (1, 3, float("nan")), (1, 3, 0, -1), (1, 3, 0, float("nan")),
 ])
 def test_chunk_planning_rejects_invalid_numbers(args):
     with pytest.raises(ValueError):
@@ -201,10 +204,26 @@ def test_init_rejects_invalid_metadata(upload_stack, overrides, status, code):
     assert producer.messages == []
 
 
+@pytest.mark.parametrize("path", ["/health", "/api/v1/health"])
+def test_health_routes_return_ok_json(upload_stack, path):
+    client, _, _ = upload_stack
+    response = client.get(path)
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/json"
+    assert response.json() == {"status": "ok"}
+
+
+@pytest.mark.parametrize("size_bound", ["minimum", "maximum"])
+def test_init_accepts_inclusive_size_bounds(upload_stack, settings, size_bound):
+    client, _, producer = upload_stack
+    size = 1 if size_bound == "minimum" else settings.upload_max_size_bytes
+    assert init_upload(client, file_size_bytes=size).status_code == 200
+    assert client.get("/api/v1/jobs").json() == []
+    assert producer.messages == []
+
+
 def test_presigns_direct_upload_and_lists_job_after_idempotent_completion(upload_stack, engine, settings):
     client, store, producer = upload_stack
-    for path in ("/health", "/api/v1/health"):
-        assert client.get(path).json() == {"status": "ok"}
     response = init_upload(client)
     assert response.status_code == 200
     upload = response.json()
@@ -227,7 +246,9 @@ def test_presigns_direct_upload_and_lists_job_after_idempotent_completion(upload
     assert completed.status_code == 202
     row = completed.json()
     assert row["file_size_bytes"] == len(store.objects[key]) and row["status"] == "UPLOADED"
-    assert complete_upload(client, job_id, "different.mp4").json() == row
+    repeated = complete_upload(client, job_id, "different.mp4")
+    assert repeated.status_code == 202
+    assert repeated.json() == row
     assert store.tags[key] == {"retained": "yes"}
     [(topic, message_key, value)] = producer.messages
     event = VideoUploadedEvent.model_validate_json(value)
@@ -249,24 +270,55 @@ def test_presigns_direct_upload_and_lists_job_after_idempotent_completion(upload
                              "completed_at": None}
 
 
-def test_completion_failure_paths_and_kafka_rollback(upload_stack, settings):
+@pytest.mark.parametrize(("object_state", "status", "code"), [
+    ("missing", 404, "UPLOAD_OBJECT_NOT_FOUND"),
+    ("empty", 400, "EMPTY_UPLOAD"),
+    ("oversized", 413, "UPLOAD_TOO_LARGE"),
+    ("confirmation_denied", 503, "UPLOAD_STORAGE_UNAVAILABLE"),
+])
+def test_completion_rejects_unconfirmable_object(upload_stack, settings, object_state, status, code):
     client, store, producer = upload_stack
     upload = init_upload(client).json()
     job_id, key = upload["job_id"], upload["object_key"]
-    assert_problem(complete_upload(client, "bad-id"), 400, "INVALID_JOB_ID")
-    assert_problem(complete_upload(client, job_id, "../private.mp4"), 400, "INVALID_VIDEO_FORMAT")
-    assert_problem(complete_upload(client, job_id), 404, "UPLOAD_OBJECT_NOT_FOUND")
-    store.put(key, upload["required_headers"], b"")
-    assert_problem(complete_upload(client, job_id), 400, "EMPTY_UPLOAD")
-    store.objects[key] = bytes(settings.upload_max_size_bytes + 1)
-    assert_problem(complete_upload(client, job_id), 413, "UPLOAD_TOO_LARGE")
-    assert store.tags[key]["upload_state"] == "unconfirmed"
-    store.objects[key] = b"non-empty"
-    store.deny_confirmation = True
+    if object_state != "missing":
+        payloads = {
+            "empty": b"",
+            "oversized": bytes(settings.upload_max_size_bytes + 1),
+            "confirmation_denied": b"non-empty",
+        }
+        store.put(key, upload["required_headers"], payloads[object_state])
+    store.deny_confirmation = object_state == "confirmation_denied"
     response = complete_upload(client, job_id)
-    assert_problem(response, 503, "UPLOAD_STORAGE_UNAVAILABLE")
+    assert_problem(response, status, code)
     assert "private" not in response.text
-    store.deny_confirmation = False
+    assert client.get("/api/v1/jobs").json() == []
+    assert producer.messages == []
+    if object_state != "missing":
+        assert store.tags[key] == {"upload_state": "unconfirmed"}
+
+
+@pytest.mark.parametrize(("invalid_field", "code"), [
+    ("job_id", "INVALID_JOB_ID"),
+    ("source_filename", "INVALID_VIDEO_FORMAT"),
+])
+def test_completion_rejects_invalid_request_with_existing_object(upload_stack, invalid_field, code):
+    client, store, producer = upload_stack
+    upload = init_upload(client).json()
+    job_id = "bad-id" if invalid_field == "job_id" else upload["job_id"]
+    key = f"uploads/{job_id}/video.mp4"
+    store.put(key, upload["required_headers"], b"non-empty")
+    filename = "../private.mp4" if invalid_field == "source_filename" else "recording.mp4"
+    assert_problem(complete_upload(client, job_id, filename), 400, code)
+    assert client.get("/api/v1/jobs").json() == []
+    assert producer.messages == []
+    assert store.tags[key] == {"upload_state": "unconfirmed"}
+
+
+def test_completion_kafka_failure_rolls_back_and_can_retry(upload_stack):
+    client, store, producer = upload_stack
+    upload = init_upload(client).json()
+    job_id, key = upload["job_id"], upload["object_key"]
+    store.put(key, upload["required_headers"], b"non-empty")
     producer.unavailable = True
     response = complete_upload(client, job_id)
     assert_problem(response, 503, "UPLOAD_PUBLISH_FAILED")
@@ -294,8 +346,6 @@ def test_parallel_completion_publishes_once(upload_stack):
 
 
 def make_video(path: Path, *, audio: bool) -> None:
-    if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
-        pytest.skip("FFmpeg and ffprobe are required for synthetic media tests")
     inputs = ["-f", "lavfi", "-i", "color=c=black:s=64x64:r=10"]
     audio_input = ["-f", "lavfi", "-i", "sine=frequency=400:sample_rate=44100", "-c:a", "aac", "-ac", "2"]
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *inputs, *(audio_input if audio else []),
@@ -310,18 +360,25 @@ def test_worker_emits_real_flac_and_cleans_scratch(upload_stack, engine, setting
     job_id = upload["job_id"]
     store.put(upload["object_key"], upload["required_headers"], video.read_bytes())
     assert complete_upload(client, job_id).status_code == 202
+    def assert_chunking_status():
+        response = client.get("/api/v1/jobs")
+        assert response.status_code == 200
+        [job] = response.json()
+        assert (job["job_id"], job["status"]) == (job_id, "CHUNKING")
+
+    store.before_audio_upload = assert_chunking_status
     raw_upload = producer.messages[0][2]
-    worker = IngestWorker(settings, db_engine=engine, s3_client=store, producer=producer, max_workers=1)
+    worker_settings = settings.model_copy(update={"kafka_chunk_partitions": 2})
+    worker = IngestWorker(worker_settings, db_engine=engine, s3_client=store, producer=producer, max_workers=1)
     assert worker.process_message(raw_upload)
     assert not worker.process_message(raw_upload)
-    assert not worker.process_message(b"invalid JSON")
     assert len(producer.messages) == 4
     jobs = client.get("/api/v1/jobs").json()
     assert (jobs[0]["status"], jobs[0]["total_chunks"]) == ("STREAMING", 3)
     assert jobs[0]["duration_sec"] == pytest.approx(4.6)
     for index, (topic, key, value) in enumerate(producer.messages[1:]):
         payload = AudioChunkEvent.model_validate_json(value)
-        assert topic == settings.kafka_topic_audio_chunks and key == f"{job_id}:{index}".encode()
+        assert topic == settings.kafka_topic_audio_chunks and key == f"{job_id}:{index % 2}".encode()
         object_key = f"chunks/{job_id}/chunk_{index:05d}.flac"
         assert payload.audio_minio_uri == f"s3://{settings.minio_bucket}/{object_key}"
         assert payload.total_chunks == 3 and payload.chunk_index == index and payload.is_last_chunk == (index == 2)
@@ -342,10 +399,21 @@ def test_worker_emits_real_flac_and_cleans_scratch(upload_stack, engine, setting
     assert len(store.scratch_files) == 4 and all(not path.parent.exists() for path in store.scratch_files)
 
 
+def test_worker_rejects_malformed_message_without_side_effects(upload_stack, engine, settings):
+    client, store, producer = upload_stack
+    upload = init_upload(client).json()
+    store.put(upload["object_key"], upload["required_headers"], b"non-empty")
+    assert complete_upload(client, upload["job_id"]).status_code == 202
+    worker = IngestWorker(settings, db_engine=engine, s3_client=store, producer=producer)
+    raw_upload = producer.messages[0][2]
+    assert not worker.process_message(raw_upload[:-1])
+    assert client.get("/api/v1/jobs").json()[0]["status"] == "UPLOADED"
+    assert len(producer.messages) == 1
+    assert store.scratch_files == []
+
+
 @pytest.mark.parametrize("corrupt", [False, True])
 def test_worker_dead_letters_unreadable_or_audio_less_media(upload_stack, engine, settings, tmp_path, corrupt):
-    if not shutil.which("ffprobe"):
-        pytest.skip("ffprobe is required for the media failure cases")
     client, store, producer = upload_stack
     video_content = b"corrupt input"
     if not corrupt:
@@ -372,10 +440,16 @@ def test_worker_dead_letters_unreadable_or_audio_less_media(upload_stack, engine
 
 
 @pytest.mark.parametrize("retriable_error", [False, True])
-def test_consumer_commits_only_when_processing_finishes(engine, settings, monkeypatch, retriable_error):
+def test_consumer_commits_only_when_processing_finishes(upload_stack, engine, settings, tmp_path, retriable_error):
+    client, store, producer = upload_stack
+    video = tmp_path / "with-audio.mp4"
+    make_video(video, audio=True)
+    upload = init_upload(client, file_size_bytes=video.stat().st_size).json()
+    store.put(upload["object_key"], upload["required_headers"], video.read_bytes())
+    assert complete_upload(client, upload["job_id"]).status_code == 202
+    producer.unavailable = retriable_error
     consumer = Mock(spec=Consumer)
-    worker = IngestWorker(settings, db_engine=engine, s3_client=LocalStore(), producer=RecordingProducer(),
-                          consumer=consumer)
+    worker = IngestWorker(settings, db_engine=engine, s3_client=store, producer=producer, consumer=consumer)
     topic = settings.kafka_topic_video_uploaded
     partition = TopicPartition(topic, 0)
     consumer.assignment.return_value = [partition]
@@ -383,11 +457,15 @@ def test_consumer_commits_only_when_processing_finishes(engine, settings, monkey
     message.error.return_value = None
     message.topic.return_value = topic
     message.partition.return_value = partition.partition
-    message.value.return_value = b"message"
+    message.value.return_value = producer.messages[0][2]
     received = Event()
     deadline = monotonic() + 5.0
 
     def commit(**_kwargs):
+        output_events = [AudioChunkEvent.model_validate_json(value) for _, _, value in producer.messages[1:]]
+        assert [item.chunk_index for item in output_events] == [0, 1, 2]
+        assert output_events[-1].is_last_chunk
+        assert client.get("/api/v1/jobs").json()[0]["status"] == "STREAMING"
         worker.stop()
         return [partition]
 
@@ -401,16 +479,13 @@ def test_consumer_commits_only_when_processing_finishes(engine, settings, monkey
 
     consumer.commit.side_effect = commit
     consumer.poll.side_effect = poll
-    process = Mock(return_value=True, side_effect=TimeoutError("broker unavailable") if retriable_error else None)
-    monkeypatch.setattr(worker, "process_message", process)
     if retriable_error:
-        with pytest.raises(TimeoutError, match="broker unavailable"):
+        with pytest.raises(BufferError, match="private broker info"):
             worker.run_forever()
         consumer.commit.assert_not_called()
     else:
         worker.run_forever()
         consumer.commit.assert_called_once_with(message=message, asynchronous=False)
-    process.assert_called_once_with(b"message")
     assert consumer.subscribe.call_args.args == ([topic],)
     consumer.pause.assert_any_call([partition])
     consumer.close.assert_called_once_with()
