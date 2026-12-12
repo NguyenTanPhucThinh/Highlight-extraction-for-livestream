@@ -1,0 +1,13 @@
+# Lightweight serving runtime shared by api, ingest, cutter, and model-service.
+# Heavy ML (torch, onnxruntime) and pyspark are pinned per-service Dockerfile, never here.
+fastapi==0.168.0
+uvicorn[standard]==0.56.0
+pydantic==2.14.4
+pydantic-settings==2.16.4
+sqlalchemy==2.1.10
+psycopg[binary]==3.3.10
+boto3==1.44.23
+confluent-kafka==2.16.2
+httpx==0.29.0
+tenacity==9.2.1
+python-multipart==0.0.34
