@@ -228,6 +228,8 @@ services:
     restart: on-failure
     environment:
       INGEST_MAX_WORKERS: ${INGEST_MAX_WORKERS:-2}
+      INGEST_UPLOAD_RECOVERY_INTERVAL_SEC: ${INGEST_UPLOAD_RECOVERY_INTERVAL_SEC:-5}
+      INGEST_UPLOAD_RECOVERY_GRACE_SEC: ${INGEST_UPLOAD_RECOVERY_GRACE_SEC:-15}
     build:
       context: ..
       dockerfile: serving/ingest/Dockerfile

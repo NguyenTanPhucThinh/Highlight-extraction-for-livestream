@@ -64,9 +64,12 @@ Verifies `uploads/{job_id}/video.mp4` via MinIO `HEAD` (`stat_object`), returnin
 Returns `413` (`UPLOAD_TOO_LARGE`) if the stored size exceeds `UPLOAD_MAX_SIZE_BYTES`.
 After verifying the object, removes its unconfirmed tag before acknowledging the upload.
 Uses MinIO `Content-Length` as the authoritative `file_size_bytes` and commits the idempotent `jobs (status='UPLOADED')` insert before publishing `livestream.video.uploaded` on first creation.
-On definitive Kafka non-delivery, removes the newly inserted job if it is still `UPLOADED` and returns `503` (`UPLOAD_PUBLISH_FAILED`) so completion can be retried.
-On uncertain delivery, keeps the committed job and returns `503` (`UPLOAD_PUBLISH_TIMEOUT`) so delayed delivery can proceed without a duplicate publish on retry.
-Repeat calls return `202 Accepted` with the existing job record without emitting duplicate Kafka events.
+The committed `UPLOADED` row records the dispatch intent and is never deleted on publish failure.
+The first call returns `503` (`UPLOAD_PUBLISH_FAILED`) on definitive Kafka non-delivery or `503` (`UPLOAD_PUBLISH_TIMEOUT`) on uncertain delivery, while retaining the job in both cases.
+Repeat calls return `202 Accepted` with the existing job record without publishing again, including after an API restart or while the first publication is pending.
+The ingest worker retries one stale `UPLOADED` job per sweep, locking the row during publication and updating its timestamp only after Kafka acknowledgement.
+`INGEST_UPLOAD_RECOVERY_INTERVAL_SEC` defaults to 5 seconds and `INGEST_UPLOAD_RECOVERY_GRACE_SEC` defaults to 15 seconds.
+Delayed delivery and recovery can produce multiple events with the same job key, but replay does not create duplicate chunks or metrics for a completed ingest.
 
 - **Request (`application/json`):**
 ```json

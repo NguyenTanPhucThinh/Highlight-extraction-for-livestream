@@ -33,7 +33,6 @@ _INSERT_JOB = text("""
     ON CONFLICT (id) DO NOTHING
     RETURNING id AS job_id, source_filename, status, file_size_bytes, created_at
 """)
-_DELETE_UNPUBLISHED_JOB = text("DELETE FROM jobs WHERE id = :job_id AND status = 'UPLOADED'")
 _SELECT_JOB = text("""
     SELECT id AS job_id, source_filename, status, file_size_bytes, created_at
     FROM jobs WHERE id = :job_id
@@ -79,7 +78,7 @@ def init_upload(request: UploadInitRequest, resources: Resources) -> UploadInitR
 
 @router.post("/{job_id}/complete", status_code=202)
 def complete_upload(job_id: str, request: UploadCompleteRequest, resources: Resources) -> UploadCompleteResponse:
-    """Verify storage and publish only when inserting a new job."""
+    """Commit the dispatch intent and attempt fast-path publication on first confirmation."""
     try:
         job_id = validate_uuid_str(job_id, "job_id")
     except ValueError as exc:
@@ -126,7 +125,5 @@ def complete_upload(job_id: str, request: UploadCompleteRequest, resources: Reso
             503, "UPLOAD_PUBLISH_TIMEOUT", "The upload is registered, but queue delivery is unconfirmed."
         ) from exc
     except (KafkaException, BufferError) as exc:
-        with resources.db_engine.begin() as connection:
-            connection.execute(_DELETE_UNPUBLISHED_JOB, {"job_id": job_id})
-        raise ApiError(503, "UPLOAD_PUBLISH_FAILED", "The upload could not be queued. Retry completion.") from exc
+        raise ApiError(503, "UPLOAD_PUBLISH_FAILED", "The upload is registered, but could not be queued yet.") from exc
     return response

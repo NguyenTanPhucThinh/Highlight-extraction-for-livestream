@@ -15,10 +15,18 @@ from typing import Any, Literal
 from confluent_kafka import Consumer, KafkaException, Message, TopicPartition
 from pydantic import ValidationError
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from serving.common.config import Settings, get_settings
 from serving.common.db import create_db_engine, insert_pipeline_metric, upsert_video_chunk
-from serving.common.events import AudioChunkEvent, PipelineDlqEvent, VideoUploadedEvent, audio_chunk_key, dlq_key
+from serving.common.events import (
+    AudioChunkEvent,
+    PipelineDlqEvent,
+    VideoUploadedEvent,
+    audio_chunk_key,
+    dlq_key,
+    video_uploaded_key,
+)
 from serving.common.kafka import create_consumer, create_producer, publish_event
 from serving.common.storage import audio_chunk_object_key, build_s3_uri, create_s3_client, parse_s3_uri
 from serving.ingest.chunk_planner import AudioChunkPlan, plan_audio_chunks
@@ -53,6 +61,22 @@ _SET_FAILED = text("""
     WHERE id = :job_id AND status = 'CHUNKING'
 """)
 _CHUNK_EXISTS = text("SELECT 1 FROM video_chunks WHERE job_id = :job_id AND chunk_index = :chunk_index")
+_CLAIM_STALE_UPLOAD = text("""
+    SELECT id AS job_id, source_filename, video_minio_uri, file_size_bytes
+    FROM jobs
+    WHERE status = 'UPLOADED' AND updated_at <= CURRENT_TIMESTAMP - make_interval(secs => :grace_sec)
+    ORDER BY updated_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
+""")
+_CLAIM_STALE_UPLOAD_SQLITE = text("""
+    UPDATE jobs SET updated_at = updated_at
+    WHERE id = (
+        SELECT id FROM jobs
+        WHERE status = 'UPLOADED' AND julianday(updated_at) <= julianday('now') - :grace_sec / 86400.0
+        ORDER BY updated_at, id LIMIT 1
+    )
+    RETURNING id AS job_id, source_filename, video_minio_uri, file_size_bytes
+""")
+_TOUCH_UPLOAD = text("UPDATE jobs SET updated_at = CURRENT_TIMESTAMP WHERE id = :job_id")
 
 
 def _max_workers(override: int | None) -> int:
@@ -63,6 +87,18 @@ def _max_workers(override: int | None) -> int:
     if workers < 1:
         raise ValueError("INGEST_MAX_WORKERS must be a positive integer")
     return workers
+
+
+def _recovery_seconds(name: str, default: str, override: float | None, *, allow_zero: bool = False) -> float:
+    requirement = "non-negative" if allow_zero else "positive"
+    error = f"{name} must be finite and {requirement}"
+    try:
+        seconds = float(os.environ.get(name, default)) if override is None else override
+    except ValueError as exc:
+        raise ValueError(error) from exc
+    if not isfinite(seconds) or seconds < 0 or (seconds == 0 and not allow_zero):
+        raise ValueError(error)
+    return seconds
 
 
 class IngestWorker:
@@ -79,6 +115,8 @@ class IngestWorker:
         max_workers: int | None = None,
         job_lookup_timeout_sec: float = 5.0,
         media_policy: MediaSubprocessPolicy = DEFAULT_MEDIA_POLICY,
+        upload_recovery_interval_sec: float | None = None,
+        upload_recovery_grace_sec: float | None = None,
     ) -> None:
         if not isfinite(job_lookup_timeout_sec) or job_lookup_timeout_sec < 0:
             raise ValueError("job lookup timeout must be finite and non-negative")
@@ -90,7 +128,32 @@ class IngestWorker:
         self.max_workers = _max_workers(max_workers)
         self.job_lookup_timeout_sec = job_lookup_timeout_sec
         self.media_policy = media_policy
+        self.upload_recovery_interval_sec = _recovery_seconds(
+            "INGEST_UPLOAD_RECOVERY_INTERVAL_SEC", "5", upload_recovery_interval_sec,
+        )
+        self.upload_recovery_grace_sec = _recovery_seconds(
+            "INGEST_UPLOAD_RECOVERY_GRACE_SEC", "15", upload_recovery_grace_sec, allow_zero=True,
+        )
         self._stopping = Event()
+
+    def recover_stale_uploads(self) -> bool:
+        """Try one stale dispatch under a database lock, bounding each tick to one Kafka flush."""
+        try:
+            with self.db_engine.begin() as connection:
+                claim = _CLAIM_STALE_UPLOAD_SQLITE if connection.dialect.name == "sqlite" else _CLAIM_STALE_UPLOAD
+                row = connection.execute(claim, {"grace_sec": self.upload_recovery_grace_sec}).mappings().one_or_none()
+                if row is None:
+                    return False
+                event = VideoUploadedEvent.model_validate({**row, "job_id": str(row["job_id"])})
+                publish_event(
+                    self.producer, self.settings.kafka_topic_video_uploaded,
+                    video_uploaded_key(event.job_id), event, flush=True,
+                )
+                connection.execute(_TOUCH_UPLOAD, {"job_id": event.job_id})
+            return True
+        except (SQLAlchemyError, KafkaException, BufferError, TimeoutError):
+            logger.warning("Upload recovery sweep failed; will retry on the next tick", exc_info=True)
+            return False
 
     def _start_job(self, job_id: str) -> Literal["claimed", "settled", "missing"]:
         """Claim an active job or distinguish an orphan from a duplicate delivery."""
@@ -229,8 +292,12 @@ class IngestWorker:
 
         try:
             consumer.subscribe([self.settings.kafka_topic_video_uploaded], on_revoke=revoke, on_lost=revoke)
+            next_recovery = monotonic() + self.upload_recovery_interval_sec
             with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
                 while not self._stopping.is_set() or active:
+                    if not self._stopping.is_set() and monotonic() >= next_recovery:
+                        self.recover_stale_uploads()
+                        next_recovery = monotonic() + self.upload_recovery_interval_sec
                     if self._stopping.is_set():
                         partitions = consumer.assignment()
                         if partitions:

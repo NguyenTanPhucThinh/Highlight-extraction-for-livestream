@@ -319,7 +319,7 @@ def test_completion_rejects_invalid_request_with_existing_object(upload_stack, i
     assert store.tags[key] == {"upload_state": "unconfirmed"}
 
 
-def test_completion_kafka_failure_rolls_back_and_can_retry(upload_stack):
+def test_completion_queue_full_keeps_dispatch_intent(upload_stack):
     client, store, producer = upload_stack
     upload = init_upload(client).json()
     job_id, key = upload["job_id"], upload["object_key"]
@@ -328,12 +328,13 @@ def test_completion_kafka_failure_rolls_back_and_can_retry(upload_stack):
     response = complete_upload(client, job_id)
     assert_problem(response, 503, "UPLOAD_PUBLISH_FAILED")
     assert "private" not in response.text
-    assert client.get("/api/v1/jobs").json() == []
+    [job] = client.get("/api/v1/jobs").json()
+    assert (job["job_id"], job["status"]) == (job_id, "UPLOADED")
     assert not producer.messages
     assert store.tags[key] == {}
     producer.unavailable = False
     assert complete_upload(client, job_id).status_code == 202
-    assert len(producer.messages) == 1
+    assert producer.messages == []
 
 
 def test_parallel_completion_publishes_once(upload_stack):
@@ -534,22 +535,154 @@ def test_sql_commit_failure_prevents_kafka_delivery(upload_stack, engine):
     assert client.get("/api/v1/jobs").json() == []
 
 
-def test_delivery_report_failure_compensates_committed_upload(upload_stack, engine, monkeypatch):
+def stage_recording(client, store, tmp_path):
+    video = tmp_path / "recovery.mp4"
+    make_video(video, audio=True)
+    upload = init_upload(client, file_size_bytes=video.stat().st_size).json()
+    store.put(upload["object_key"], upload["required_headers"], video.read_bytes())
+    return upload["job_id"]
+
+
+def age_dispatch_intent(engine, job_id):
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE jobs SET updated_at = '2000-01-01 00:00:00' WHERE id = :job_id"),
+                           {"job_id": job_id})
+
+
+def assert_ingested_once(client, engine, producer, settings, worker, job_id):
+    [(topic, key, payload)] = producer.messages
+    assert (topic, key) == (settings.kafka_topic_video_uploaded, job_id.encode())
+    assert VideoUploadedEvent.model_validate_json(payload).job_id == job_id
+    assert worker.process_message(payload)
+    [job] = client.get("/api/v1/jobs").json()
+    assert (job["job_id"], job["status"], job["total_chunks"]) == (job_id, "STREAMING", 3)
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT COUNT(*) FROM video_chunks")).scalar_one() == 3
+        assert connection.execute(text("SELECT COUNT(*) FROM pipeline_metrics")).scalar_one() == 3
+    assert [topic for topic, _, _ in producer.messages[1:]] == [settings.kafka_topic_audio_chunks] * 3
+    return payload
+
+
+def test_committed_upload_is_recovered_after_api_stops_before_publish(engine, settings, tmp_path, monkeypatch):
+    store = LocalStore()
+    initial_producer = RecordingProducer()
+
+    def stop_before_publish(*_args, **_kwargs):
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT status FROM jobs")).scalar_one() == "UPLOADED"
+        raise RuntimeError("API stopped before publishing")
+
+    with closing(create_s3_client(settings, public=True)) as signer:
+        initial_app = create_app(settings, db_engine=engine, s3_client=store, public_s3_client=signer,
+                                 kafka_producer=initial_producer)
+        with TestClient(initial_app) as client, monkeypatch.context() as patched:
+            job_id = stage_recording(client, store, tmp_path)
+            patched.setattr("serving.api.routes.uploads.publish_event", stop_before_publish)
+            with pytest.raises(RuntimeError, match="API stopped before publishing"):
+                complete_upload(client, job_id)
+        assert initial_producer.messages == []
+
+        producer = RecordingProducer()
+        restarted_app = create_app(settings, db_engine=engine, s3_client=store, public_s3_client=signer,
+                                   kafka_producer=producer)
+        with TestClient(restarted_app) as client:
+            retried = complete_upload(client, job_id)
+            assert retried.status_code == 202 and retried.json()["status"] == "UPLOADED"
+            assert producer.messages == []
+            age_dispatch_intent(engine, job_id)
+            worker = IngestWorker(settings, db_engine=engine, s3_client=store, producer=producer)
+            assert worker.recover_stale_uploads()
+            assert not worker.recover_stale_uploads()
+            assert_ingested_once(client, engine, producer, settings, worker, job_id)
+
+
+def test_concurrent_completion_keeps_job_after_definitive_failure(upload_stack, engine, settings, tmp_path,
+                                                                  monkeypatch):
     client, store, producer = upload_stack
-    upload = init_upload(client).json()
-    store.put(upload["object_key"], upload["required_headers"], b"recording")
+    job_id = stage_recording(client, store, tmp_path)
+    publishing = Event()
+    release = Event()
 
     def reject_delivery(_topic, *, key, value, on_delivery):
         with engine.connect() as connection:
             assert connection.execute(text("SELECT status FROM jobs")).scalar_one() == "UPLOADED"
+        publishing.set()
+        assert release.wait(10), "concurrent completion did not finish while publish was pending"
         on_delivery(KafkaError(KafkaError.MSG_SIZE_TOO_LARGE), None)
 
-    with monkeypatch.context() as patched:
+    with monkeypatch.context() as patched, ThreadPoolExecutor(max_workers=2) as pool:
         patched.setattr(producer, "produce", reject_delivery)
-        assert_problem(complete_upload(client, upload["job_id"]), 503, "UPLOAD_PUBLISH_FAILED")
-    assert client.get("/api/v1/jobs").json() == []
-    assert complete_upload(client, upload["job_id"]).status_code == 202
-    assert len(producer.messages) == 1
+        first = pool.submit(complete_upload, client, job_id)
+        try:
+            assert publishing.wait(5)
+            concurrent = pool.submit(complete_upload, client, job_id).result(timeout=5)
+            assert concurrent.status_code == 202
+        finally:
+            release.set()
+        assert_problem(first.result(timeout=5), 503, "UPLOAD_PUBLISH_FAILED")
+
+    assert [job["job_id"] for job in client.get("/api/v1/jobs").json()] == [job_id]
+    assert producer.messages == []
+    age_dispatch_intent(engine, job_id)
+    worker = IngestWorker(settings, db_engine=engine, s3_client=store, producer=producer)
+    assert worker.recover_stale_uploads()
+    assert_ingested_once(client, engine, producer, settings, worker, job_id)
+
+
+def test_duplicate_upload_after_recovery_does_not_repeat_ingest(upload_stack, engine, settings, tmp_path):
+    client, store, producer = upload_stack
+    job_id = stage_recording(client, store, tmp_path)
+    producer.unavailable = True
+    assert_problem(complete_upload(client, job_id), 503, "UPLOAD_PUBLISH_FAILED")
+    producer.unavailable = False
+    age_dispatch_intent(engine, job_id)
+    worker = IngestWorker(settings, db_engine=engine, s3_client=store, producer=producer, consumer=Mock(spec=Consumer))
+    assert worker.recover_stale_uploads()
+    payload = assert_ingested_once(client, engine, producer, settings, worker, job_id)
+    duplicate = VideoUploadedEvent.model_validate_json(payload).model_copy(update={"event_id": str(UUID(int=1))})
+    run_to_consumer_commit(worker, duplicate)
+
+    assert len(producer.messages) == 4
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT COUNT(*) FROM video_chunks")).scalar_one() == 3
+        assert connection.execute(text("SELECT COUNT(*) FROM pipeline_metrics")).scalar_one() == 3
+    age_dispatch_intent(engine, job_id)
+    assert not worker.recover_stale_uploads()
+
+
+def test_consumer_ticks_retry_recovery_after_transient_kafka_failure(upload_stack, engine, settings, caplog):
+    client, store, producer = upload_stack
+    upload = init_upload(client).json()
+    job_id = upload["job_id"]
+    store.put(upload["object_key"], upload["required_headers"], b"recording")
+    producer.unavailable = True
+    assert_problem(complete_upload(client, job_id), 503, "UPLOAD_PUBLISH_FAILED")
+    age_dispatch_intent(engine, job_id)
+    consumer = Mock(spec=Consumer)
+    worker = IngestWorker(settings, db_engine=engine, s3_client=store, producer=producer, consumer=consumer,
+                          upload_recovery_interval_sec=0.02, upload_recovery_grace_sec=10)
+    deadline = monotonic() + 2
+
+    def poll(_timeout):
+        assert monotonic() < deadline, "stale job was not recovered by the consumer's periodic sweep"
+        if producer.messages:
+            worker.stop()
+        elif producer.unavailable and "Upload recovery sweep failed" in caplog.text:
+            with engine.connect() as connection:
+                assert connection.execute(text("SELECT updated_at FROM jobs")).scalar_one() == "2000-01-01 00:00:00"
+            producer.unavailable = False
+        else:
+            Event().wait(0.005)
+        return None
+
+    consumer.poll.side_effect = poll
+    worker.run_forever()
+    [(topic, key, _)] = producer.messages
+    assert (topic, key) == (settings.kafka_topic_video_uploaded, job_id.encode())
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT updated_at FROM jobs")).scalar_one() != "2000-01-01 00:00:00"
+    assert not worker.recover_stale_uploads()
+    consumer.close.assert_called_once_with()
 
 
 def test_delayed_delivery_after_timeout_keeps_job_without_republishing(upload_stack, engine, settings, tmp_path,
