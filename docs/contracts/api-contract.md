@@ -10,7 +10,7 @@
 
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
-| `GET` | `/api/v1/health` | Liveness and dependency readiness (`postgres`, `minio`, `kafka`, `model_service`) |
+| `GET` | `/health`, `/api/v1/health` | API process liveness; dependency readiness is not reported in Phase 2 |
 | `POST` | `/api/v1/uploads/init` | Validate `.mp4` metadata and return a `job_id` + short-lived presigned MinIO `PUT` URL (`MINIO_PUBLIC_ENDPOINT`) |
 | `POST` | `/api/v1/uploads/{job_id}/complete` | Verify uploaded object via MinIO `HEAD`, create `UPLOADED` job row, and emit `livestream.video.uploaded` |
 | `GET` | `/api/v1/jobs` | List jobs with status, chunk progress (`processed_chunks / total_chunks`), and clip counts |
@@ -29,6 +29,8 @@
 Validates `.mp4` upload metadata and issues a short-lived single-PUT presigned URL signed against `MINIO_PUBLIC_ENDPOINT`.
 Does not insert a PostgreSQL `jobs` row on `init` to avoid orphaned records on abandoned uploads.
 Rejects invalid extensions, unsupported content types, or `file_size_bytes <= 0` / `> UPLOAD_MAX_SIZE_BYTES` (default 5 GiB) with `400` / `413` `ProblemDetails` (`INVALID_VIDEO_FORMAT`, `UPLOAD_TOO_LARGE`).
+The filename must be an MP4 basename with at most 255 characters and no path separators, `..`, or control characters.
+The browser must send all `required_headers` on the PUT request.
 
 - **Request (`application/json`):**
 ```json
@@ -46,7 +48,9 @@ Rejects invalid extensions, unsupported content types, or `file_size_bytes <= 0`
   "upload_url": "http://localhost:9000/highlight-lake/uploads/9f11a4f4-31be-450b-8c7e-1234567890ab/video.mp4?X-Amz-Algorithm=...",
   "method": "PUT",
   "required_headers": {
-    "Content-Type": "video/mp4"
+    "Content-Type": "video/mp4",
+    "x-amz-tagging": "upload_state=unconfirmed",
+    "If-None-Match": "*"
   },
   "expires_in_sec": 3600
 }
@@ -54,7 +58,10 @@ Rejects invalid extensions, unsupported content types, or `file_size_bytes <= 0`
 
 ### 2.2. `POST /api/v1/uploads/{job_id}/complete`
 Verifies `uploads/{job_id}/video.mp4` via MinIO `HEAD` (`stat_object`), returning `404` (`UPLOAD_OBJECT_NOT_FOUND`) if missing or `400` (`EMPTY_UPLOAD`) if `Content-Length == 0`.
+Returns `413` (`UPLOAD_TOO_LARGE`) if the stored size exceeds `UPLOAD_MAX_SIZE_BYTES`.
+After verifying the object, removes its unconfirmed tag before acknowledging the upload.
 Uses MinIO `Content-Length` as the authoritative `file_size_bytes`, inserts `jobs (status='UPLOADED')` idempotently (`ON CONFLICT (id) DO NOTHING`), and emits `livestream.video.uploaded` only on first creation.
+If Kafka delivery fails, returns `503` (`UPLOAD_PUBLISH_FAILED`) and rolls back the insert so completion can be retried.
 Repeat calls return `202 Accepted` with the existing job record without emitting duplicate Kafka events.
 
 - **Request (`application/json`):**
@@ -74,7 +81,11 @@ Repeat calls return `202 Accepted` with the existing job record without emitting
 }
 ```
 
-### 2.3. `GET /api/v1/jobs/{job_id}`
+### 2.3. `GET /api/v1/jobs`
+Returns a JSON array of jobs ordered newest first by `created_at`.
+Each item includes the completion response fields plus `duration_sec`, `total_chunks`, `processed_chunks`, `clip_count`, `highlights_finalized`, `error_message`, `updated_at`, and `completed_at`.
+
+### 2.4. `GET /api/v1/jobs/{job_id}`
 While `status` is `'STREAMING'` or `'CUTTING'`, `highlights` already lists finalized intervals discovered so far, ordered by `confidence DESC, start_sec ASC` with dynamically computed `rank` (provisional until `status = 'READY'`).
 Each highlight includes `clip` as soon as its short has been cut, or `"clip": null` while cutting is still in flight.
 ```json
@@ -106,7 +117,7 @@ Each highlight includes `clip` as soon as its short has been cut, or `"clip": nu
 }
 ```
 
-### 2.4. `GET /api/v1/telemetry/summary`
+### 2.5. `GET /api/v1/telemetry/summary`
 ```json
 {
   "window_minutes": 60,
@@ -124,7 +135,7 @@ Each highlight includes `clip` as soon as its short has been cut, or `"clip": nu
 }
 ```
 
-### 2.5. `GET /api/v1/jobs/stream` (SSE)
+### 2.6. `GET /api/v1/jobs/stream` (SSE)
 Server-Sent Events endpoint pushing live chunk progress, mid-video clip availability, and terminal job states from `livestream.clips.ready` plus PostgreSQL delta polling.
 - **`job.progress`**: emitted as `processed_chunks` or `status` advances.
 ```json

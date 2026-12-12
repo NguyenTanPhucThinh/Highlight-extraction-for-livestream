@@ -17,7 +17,8 @@ For chunk index `i = 0, 1, 2, ...`:
 - `chunk_start_sec(i) = i * S`
 - `chunk_end_sec(i) = min(chunk_start_sec(i) + C, D)`
 - Stop after emitting chunk `i` where `chunk_end_sec(i) >= D` (mark `is_last_chunk = true`).
-- If the final trailing chunk remainder is shorter than `1.0` second (`D - i * S < 1.0`) and `i > 0`, extend chunk `i - 1` up to `D` instead of creating a tiny degenerate chunk.
+- If the uncovered remainder after chunk `i` is shorter than `1.0` second (`0 < D - chunk_end_sec(i) < 1.0`), extend chunk `i` to `D` and mark it final.
+- The first chunk reports `overlap_sec = 0`; later chunks report the overlap with the preceding chunk.
 
 Example (`D = 68s`, `C = 30s`, `O = 5s`, `S = 25s`):
 - `chunk 0`: `[0.0, 30.0]`

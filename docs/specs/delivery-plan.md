@@ -16,9 +16,9 @@
 - [x] Implement shared Pydantic contract package (`serving/common/`) covering Kafka events, storage keys, STT DTOs, and Model Inference DTOs.
 
 ## Phase 2: Ingest & Audio Chunking Pipeline
-- [ ] Implement FastAPI presigned upload control-plane endpoints (`POST /api/v1/uploads/init`, `POST /api/v1/uploads/{job_id}/complete`, `GET /api/v1/jobs`) plus MinIO bucket CORS / `MINIO_PUBLIC_ENDPOINT` configuration.
-- [ ] Implement `serving/ingest/` worker: download raw `video.mp4` from MinIO, extract 16 kHz mono overlapping FLAC chunks, upload to `chunks/`, and publish `livestream.audio.chunks`.
-- [ ] Add unit + integration tests verifying chunk math, `is_last_chunk` sentinel, and claim-check enforcement.
+- [x] Implement FastAPI presigned upload control-plane endpoints (`POST /api/v1/uploads/init`, `POST /api/v1/uploads/{job_id}/complete`, `GET /api/v1/jobs`) plus MinIO bucket CORS / `MINIO_PUBLIC_ENDPOINT` configuration.
+- [x] Implement `serving/ingest/` worker: download raw `video.mp4` from MinIO, extract 16 kHz mono overlapping FLAC chunks, upload to `chunks/`, and publish `livestream.audio.chunks`.
+- [x] Add unit + integration tests verifying chunk math, `is_last_chunk` sentinel, and claim-check enforcement.
 
 ## Phase 3: STT Adapters & Served AI Model Service
 - [ ] Implement `STTProvider` abstraction (`serving/stt/`) with `MockSTTProvider`, `DeepgramSTTProvider`, and optional Google/Azure adapters.
