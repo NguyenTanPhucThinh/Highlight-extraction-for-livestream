@@ -90,14 +90,18 @@ def _iter_files(base: Path, suffix_filter: tuple[str, ...] | None = None) -> lis
     return files
 
 
+def _managed_doc_paths(root: Path) -> list[Path]:
+    """Return managed Markdown files enforced for hygiene and link resolution."""
+    candidates = [root / "AGENTS.md", root / "VISION.md", root / "docs" / "README.md"]
+    for sub in MANAGED_DOC_ROOTS:
+        candidates.extend(_iter_files(root / "docs" / sub, (".md",)))
+    return candidates
+
+
 def check_em_dash(root: Path) -> list[str]:
     """Ensure managed Markdown files use plain hyphens rather than em dashes."""
     violations: list[str] = []
-    candidates = [root / "AGENTS.md", root / "docs" / "README.md"]
-    for sub in MANAGED_DOC_ROOTS:
-        candidates.extend(_iter_files(root / "docs" / sub, (".md",)))
-
-    for path in candidates:
+    for path in _managed_doc_paths(root):
         if not path.is_file():
             continue
         rel = path.relative_to(root).as_posix()
@@ -110,11 +114,7 @@ def check_em_dash(root: Path) -> list[str]:
 def check_broken_doc_links(root: Path) -> list[str]:
     """Verify local relative links inside managed Markdown files resolve."""
     violations: list[str] = []
-    candidates = [root / "AGENTS.md", root / "docs" / "README.md"]
-    for sub in MANAGED_DOC_ROOTS:
-        candidates.extend(_iter_files(root / "docs" / sub, (".md",)))
-
-    for doc_path in candidates:
+    for doc_path in _managed_doc_paths(root):
         if not doc_path.is_file():
             continue
         doc_rel = doc_path.relative_to(root).as_posix()

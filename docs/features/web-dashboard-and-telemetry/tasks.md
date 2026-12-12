@@ -7,7 +7,7 @@
 
 ## Phase 1: FastAPI Read, Stream & Telemetry Routes (`serving/api/`)
 - [ ] Implement `GET /api/v1/jobs`, `GET /api/v1/jobs/{job_id}`, `DELETE /api/v1/jobs/{job_id}` with typed Pydantic schemas.
-- [ ] Implement `GET /api/v1/jobs/stream` SSE relay driven by `livestream.clips.ready` + periodic DB delta poll.
+- [ ] Implement `GET /api/v1/jobs/stream` SSE relay pushing `job.progress`, `job.clips_updated`, `job.completed`, and `job.failed` driven by `livestream.clips.ready` + periodic DB delta poll.
 - [ ] Implement HTTP `206 Partial Content` range-capable clip streaming (`GET /api/v1/clips/{clip_id}/stream`) and download route.
 - [ ] Implement `GET /api/v1/telemetry/summary` aggregating `pipeline_metrics` percentiles and Kafka consumer lag.
 

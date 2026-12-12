@@ -51,19 +51,25 @@ Commercial STT providers return timestamps relative to the chunk file `[0.0, chu
 
 1. Spark groups deduplicated global transcript segments by `job_id` ordered by `global_start`.
 2. Segments are packed into sliding context windows of `W = MODEL_WINDOW_SEGMENTS` (default `64`) with stride `MODEL_WINDOW_STRIDE` (default `32`).
-3. If segment `s` appears in multiple overlapping windows, compute the arithmetic mean of predicted highlight probabilities `p_mean(s)`.
-4. **Threshold & Interval Merging:**
-   - Mark segment `s` positive when `p_mean(s) >= MODEL_CONFIDENCE_THRESHOLD` (default `0.50`).
+3. A segment `s` at global index `idx` has finalized `p_mean(s)` once all sliding windows covering `idx` have been scored (`idx < next_unscored_win_start`), computed as the arithmetic mean of predicted highlight probabilities across those windows.
+4. Let `F` (`finalized_until_sec`) denote the `global_end_sec` of the last finalized segment before `next_unscored_win_start` (or total video duration `D` once all chunks `0..total_chunks-1` are accounted for).
+5. **Safe-to-Emit Mid-Video Frontier & Interval Merging:**
+   - Mark finalized segment `s` positive when `p_mean(s) >= MODEL_CONFIDENCE_THRESHOLD` (default `0.50`).
    - Merge consecutive positive segments into candidate intervals `[start_sec, end_sec]`.
    - Merge two adjacent intervals `[a_start, a_end]` and `[b_start, b_end]` whenever `b_start - a_end <= CLIP_MERGE_GAP_SEC` (default `10.0s`, optional same-label constraint when `label` is present).
-   - Discard candidate intervals shorter than `CLIP_MIN_DURATION_SEC` (default `5.0s`).
-   - Compute final interval `confidence = mean(p_mean(s))` over member segments and sort descending by `confidence` (and start time tie-breaker) for top-k ranking.
+   - A candidate interval `[start_sec, end_sec]` with duration `>= CLIP_MIN_DURATION_SEC` (default `5.0s`) is **safe to emit mid-video** immediately once `F - end_sec > CLIP_MERGE_GAP_SEC` (strictly greater, guaranteeing no subsequent chunk can merge into it).
+   - Trailing intervals within `CLIP_MERGE_GAP_SEC` of `F` stay in Spark state until `F` advances past `end_sec + CLIP_MERGE_GAP_SEC` or all chunks `0..total_chunks-1` (including `is_last_chunk = true`) complete, at which point Spark scores any partial tail window and flushes remaining intervals (`is_final_batch = true`).
+   - Compute interval `confidence = mean(p_mean(s))` over member segments, derive deterministic lowercase UUIDv5 `highlight_id` from `(job_id, start_ms, end_ms)`, and compute display `rank` dynamically at query time (`confidence DESC, start_sec ASC`) rather than blocking clip cutting.
 
 ---
 
 ## 4. Zero-Edit FFmpeg Clip Cutting Rules
 
 The output must contain raw extracted video/audio cuts with **zero post-processing edits**.
+
+### Input Access Across Incremental Mid-Video Batches
+- **Primary Input (`HTTP Range` Presigned URL):** Pass a short-lived MinIO presigned URL as `<input_video_mp4>` so FFmpeg fetches only the needed byte ranges around `<start_sec>`..`<end_sec>` rather than re-downloading a multi-GB `video.mp4` on every mid-video batch.
+- **Fallback Input (Per-Job Local Temp Cache):** When a non-faststart MP4 or accurate-seek re-encode requires local file access, cache `video.mp4` under `/tmp/cutter/<job_id>/video.mp4`, reuse it across batches for that `job_id`, and remove it on `is_final_batch = true` (backed by a container TTL/LRU sweeper for crash recovery).
 
 ### Primary Mode (`CLIP_CUT_MODE=stream_copy`, Default)
 ```bash

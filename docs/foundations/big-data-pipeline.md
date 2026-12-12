@@ -24,7 +24,8 @@ Kafka messages are restricted to lightweight JSON metadata (under 4 KB per messa
 Raw `.mp4` videos and `.flac`/`.wav` audio chunks reside exclusively in MinIO (`highlight-lake` bucket).
 
 ```text
-Upload API ──(put video.mp4)──> MinIO ──(claim-check URI)──> Kafka (video.uploaded)
+Browser --(presigned PUT video.mp4)--> MinIO
+Upload API --(HEAD verify + claim-check URI)--> Kafka (video.uploaded)
 Ingest Worker ──(read video, put chunk_i.flac)──> MinIO ──(chunk URI + offsets)──> Kafka (audio.chunks)
 Spark Streaming ──(read chunk_i.flac)──> STT + Model Service ──> Postgres + MinIO + Kafka (highlights.ready)
 Cutter Worker ──(read video.mp4, put clip_k.mp4)──> MinIO ──> Postgres + Kafka (clips.ready)
@@ -41,21 +42,23 @@ Cutter Worker ──(read video.mp4, put clip_k.mp4)──> MinIO ──> Postgr
 
 ### Stage B: Batched Served AI Invocation (`mapPartitions` / `Iterator Pandas UDF`)
 1. Within each Spark partition, an `Iterator Pandas UDF` downloads the batch of audio chunks from MinIO using pooled HTTP/S3 connections.
-2. Each chunk is sent asynchronously (bounded semaphore) to the configured `STTProvider` (`/v1/transcribe` or SDK HTTP client).
+2. Each chunk is sent asynchronously (bounded semaphore) to the configured `STTProvider` (in-process `STTProvider.transcribe()` adapter calling commercial vendor HTTP APIs or local `MockSTTProvider`).
 3. Returned word/segment timestamps are shifted from chunk-local seconds (`[0, chunk_duration]`) to global video seconds (`chunk_start_sec + local_sec`).
 4. Overlap deduplication trims duplicate words/segments falling in the leading overlap tail of `chunk_index > 0` using deterministic midpoint/time-boundary rules defined in [`docs/specs/video-chunking-and-cutting.md`](../specs/video-chunking-and-cutting.md).
 
-### Stage C: Stateful Cross-Chunk Context Windowing
+### Stage C: Stateful Cross-Chunk Context Windowing & Safe-to-Finalize Frontier
 - Highlight narratives in Vietnamese sales livestreams commonly span 20 to 90 seconds across adjacent 30-second audio chunks.
 - Spark groups deduplicated transcript segments by `job_id` using `applyInPandasWithState` (or `mapGroupsWithState`) ordered by `global_start_sec` with an event-time watermark.
-- Whenever enough consecutive segments accumulate (or the final chunk sentinel `is_last_chunk = true` arrives), Spark forms sliding context windows (for example `W = 64` segments, `stride = 32` segments) and sends batched windows to `model-service` (`POST /v1/predict`).
-- Overlapping window probabilities are averaged per segment, then merged into contiguous highlight intervals `(start_sec, end_sec, confidence)` using `CLIP_MERGE_GAP_SEC` and `CLIP_MIN_DURATION_SEC`.
+- Whenever contiguous coverage advances enough to close sliding context windows (`W = 64` segments, `stride = 32` segments) - or when all chunks `0..total_chunks-1` including `is_last_chunk = true` arrive - Spark sends batched windows to `model-service` (`POST /v1/predict`) and averages overlapping window probabilities `p_mean(s)`.
+- Let `F` (`finalized_until_sec`) denote the end timestamp of the last segment whose covering windows have all been scored (or `duration_sec` once all chunks complete).
+- Merged highlight intervals `[start_sec, end_sec]` (`duration >= CLIP_MIN_DURATION_SEC`) are emitted immediately mid-video once `F - end_sec > CLIP_MERGE_GAP_SEC`, guaranteeing no future chunk can merge into them.
+- Trailing open intervals within `CLIP_MERGE_GAP_SEC` of `F` remain in Spark state until `F` advances or the final chunk completes; finalized segments strictly prior to the active window overlap tail and trailing open interval are evicted from state to bound memory.
 
 ### Stage D: Multi-Sink Output (`foreachBatch`)
 Using idempotent writes inside `foreachBatch`:
 1. **MinIO Transcript & Analytics Sink:** Persist chunk transcripts (`transcripts/{job_id}.jsonl` / Parquet) and streaming performance metrics (`analytics/metrics/date=YYYY-MM-DD/*.parquet`).
-2. **PostgreSQL Sink:** Upsert `transcript_segments`, `highlights`, and `pipeline_metrics` rows keyed by deterministic IDs (`job_id + segment_index` / `highlight_index`) to guarantee exactly-once state under Spark retries.
-3. **Kafka Event Sink:** Emit `livestream.highlights.ready` once a highlight batch (or completed job timeline) is committed so FFmpeg cutter workers can immediately start producing short clips.
+2. **PostgreSQL Sink:** Upsert `transcript_segments`, `highlights` (keyed by deterministic UUIDv5 `id` from `(job_id, start_ms, end_ms)`), and `pipeline_metrics` rows to guarantee exactly-once state under Spark retries; when committing `is_final_batch = true`, update `jobs.highlights_finalized = TRUE`, `jobs.expected_clips`, and transition `jobs.status = 'CUTTING'`.
+3. **Kafka Event Sink:** Emit incremental `livestream.highlights.ready` batches (with monotonic `batch_seq` and `is_final_batch`, including an empty-highlights final sentinel on zero-highlight videos or empty tails) so FFmpeg cutter workers immediately cut mid-video clips while `jobs.status` remains `'STREAMING'`.
 
 ---
 

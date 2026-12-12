@@ -12,7 +12,7 @@
 Enable concurrent upload of multiple recorded livestream `.mp4` videos and deterministically split each video into overlapping 16 kHz mono FLAC chunks streamed into Kafka for parallel Spark processing.
 
 ### In-Scope
-- [x] Batch multipart upload API (`POST /api/v1/jobs/batch`) streaming video files directly to MinIO (`uploads/<job_id>/video.mp4`).
+- [x] Presigned upload control-plane endpoints (`POST /api/v1/uploads/init`, direct browser `PUT` to MinIO `uploads/<job_id>/video.mp4`, and `POST /api/v1/uploads/{job_id}/complete` with MinIO `HEAD` verification).
 - [x] PostgreSQL `jobs` row initialization (`UPLOADED` -> `CHUNKING` -> `STREAMING`).
 - [x] `Ingest Splitter` Kafka consumer reading `livestream.video.uploaded`, running `ffprobe` duration detection, extracting 16 kHz mono audio chunks (`CHUNK_DURATION_SEC`, `CHUNK_OVERLAP_SEC`), uploading chunks to MinIO (`chunks/<job_id>/`), inserting `video_chunks` rows, and publishing `livestream.audio.chunks` events.
 
@@ -28,19 +28,22 @@ Enable concurrent upload of multiple recorded livestream `.mp4` videos and deter
 sequenceDiagram
     autonumber
     participant Client as Web UI / Client
-    participant API as FastAPI Upload API
+    participant API as FastAPI Control Plane
     participant MinIO as MinIO (highlight-lake)
     participant PG as PostgreSQL
     participant Kafka as Kafka Broker
     participant Split as Ingest Splitter Worker
 
-    Client->>API: POST /api/v1/jobs/batch (N x .mp4)
-    loop For each uploaded file
-        API->>MinIO: Stream upload to uploads/<job_id>/video.mp4
+    par For each selected .mp4 file
+        Client->>API: POST /api/v1/uploads/init (filename, size, content_type)
+        API-->>Client: 200 OK (job_id, presigned PUT URL)
+        Client->>MinIO: Direct PUT uploads/<job_id>/video.mp4
+        Client->>API: POST /api/v1/uploads/{job_id}/complete
+        API->>MinIO: HEAD uploads/<job_id>/video.mp4
         API->>PG: INSERT INTO jobs (status='UPLOADED')
-        API->>Kafka: Produce livestream.video.uploaded
+        API->>Kafka: Produce livestream.video.uploaded (key=job_id)
+        API-->>Client: 202 Accepted (job_id)
     end
-    API-->>Client: 202 Accepted (job_ids)
     Kafka->>Split: Consume livestream.video.uploaded
     Split->>MinIO: Fetch uploads/<job_id>/video.mp4
     Split->>Split: ffprobe duration + FFmpeg chunk split (16 kHz mono FLAC)
@@ -56,6 +59,7 @@ sequenceDiagram
 
 ## 3. Invariants & Edge Cases
 
+- **Presigned Upload Control-Plane Separation:** FastAPI never buffers or proxies raw upload bytes; `init` signs a single-PUT URL against `MINIO_PUBLIC_ENDPOINT` (with MinIO bucket CORS enabled and `UPLOAD_MAX_SIZE_BYTES` set to 5 GiB default), and `complete` verifies object presence and size via MinIO `HEAD` idempotently before creating the `jobs` row or publishing to Kafka.
 - **Claim-Check Invariant:** Only `audio_minio_uri` and chunk timing metadata are sent to Kafka; audio bytes never enter Kafka payloads.
 - **Trailing Short Chunk Rule:** Trailing remainders shorter than `1.0s` extend the preceding chunk rather than emitting a tiny chunk.
 - **Corrupt / Audio-less Video:** If `ffprobe` detects missing audio stream or corrupted container, mark `jobs.status = 'FAILED'` and emit `livestream.pipeline.dlq` (`stage = "ingest_chunk"`).
@@ -68,10 +72,16 @@ sequenceDiagram
 ```gherkin
 Scenario: Upload 3 recorded livestream videos concurrently
   Given 3 valid .mp4 files with audio tracks
-  When the client calls POST /api/v1/jobs/batch
-  Then FastAPI persists all 3 videos to MinIO uploads/ and creates 3 jobs in PostgreSQL
+  When the client requests presigned URLs via POST /api/v1/uploads/init, streams each video directly to MinIO, and confirms each via POST /api/v1/uploads/{job_id}/complete
+  Then FastAPI verifies all 3 objects in MinIO via HEAD and creates 3 jobs in PostgreSQL
   And Ingest Splitter extracts overlapping 16 kHz mono FLAC chunks with exact global offsets
   And the final chunk of each job carries is_last_chunk = true
+
+Scenario: Completing an upload when the object is missing in MinIO
+  Given a valid job_id returned by POST /api/v1/uploads/init without a completed PUT to MinIO
+  When the client calls POST /api/v1/uploads/{job_id}/complete
+  Then FastAPI returns HTTP 404 ProblemDetails with error_code UPLOAD_OBJECT_NOT_FOUND
+  And no jobs row or livestream.video.uploaded event is created
 
 Scenario: Video missing an audio stream
   Given a silent or video-only .mp4 upload

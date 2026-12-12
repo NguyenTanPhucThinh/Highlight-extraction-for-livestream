@@ -7,6 +7,7 @@
 > - **Clip Cutter & API (`serving/cutter/`, `serving/api/`):** FastAPI REST + SSE backend, PostgreSQL state/metrics store, and FFmpeg stream-copy clip cutting (no visual/audio edits).
 > - **Web Workspace (`serving/web/`):** React 19 + Vite + Tailwind CSS + shadcn/ui open single-workspace dashboard for parallel upload, job tracking, highlight playback/download, and SE363 system telemetry.
 > - **External Offline Modules (`crawler/`, `labeling/`, `training/`):** Preserved module boundaries for TikTok data collection, Label Studio annotation, and offline model training (training is external to the runtime Big Data system).
+> **Project Vision & Priorities:** [`VISION.md`](VISION.md)
 > **Master Documentation Map:** [`docs/README.md`](docs/README.md)
 
 ---

@@ -15,7 +15,7 @@ highlight-lake/
 ├── transcripts/<job_id>/chunks.parquet        # Per-chunk STT output stored by Spark
 ├── analytics/metrics/date=<YYYY-MM-DD>/*.parquet # SE363 streaming latency/throughput Parquet sink
 ├── clips/<job_id>/<highlight_id>.mp4          # Raw extracted short clips (no visual/audio edits)
-└── models/active/model.pt                     # Active self-trained model artifact + config.json
+└── models/active/model.pt (or model.onnx) + config.json # Active self-trained model artifact + config.json
 ```
 
 ---
@@ -24,17 +24,18 @@ highlight-lake/
 
 | Prefix | Format | Writer | Reader(s) | Retention Policy (Default) |
 | :--- | :--- | :--- | :--- | :--- |
-| `uploads/<job_id>/` | `.mp4` | `serving/api/` | `serving/ingest/`, `serving/cutter/` | 7 days (configurable TTL after clip completion) |
+| `uploads/<job_id>/` | `.mp4` | Client (direct presigned `PUT` via `serving/api/`) | `serving/ingest/`, `serving/cutter/` | 7 days after clip completion (24h TTL for unconfirmed uploads) |
 | `chunks/<job_id>/` | `.flac` (16 kHz mono) | `serving/ingest/` | `serving/spark/` | 3 days after `READY` |
 | `transcripts/<job_id>/` | `.jsonl` + `.parquet` | `serving/spark/` | `serving/api/`, analytics | 30 days |
 | `analytics/metrics/` | `.parquet` | `serving/spark/` | Benchmark & reporting notebooks | Persistent for SE363 evaluation |
 | `clips/<job_id>/` | `.mp4` (`+faststart`) | `serving/cutter/` | `serving/api/` (stream/download to UI) | 30 days |
-| `models/active/` | `.pt` + `config.json` | Offline release (`training/`) | `serving/model_service/` | Versioned (`models/versions/<tag>/`) |
+| `models/active/` | `.pt` or `.onnx` + `config.json` | Offline release (`training/`) | `serving/model_service/` | Versioned (`models/versions/<tag>/`) |
 
 ---
 
 ## 3. Path & Identifier Constraints
 
 - All `<job_id>` and `<highlight_id>` values are lowercase UUID strings.
+- `<highlight_id>` is generated deterministically as lowercase UUIDv5 from `(job_id, start_ms, end_ms)` so MinIO clip paths (`clips/<job_id>/<highlight_id>.mp4`) remain rank-independent and idempotent across mid-video batches and retries.
 - Never store real TikTok usernames, shop names, or customer PII inside object keys or MinIO metadata tags.
 - `transcripts/<job_id>/transcript.jsonl` preserves line-delimited JSON objects with keys `{"start": float, "end": float, "text": str}` compatible with `labeling/transcript_to_tasks.py`.

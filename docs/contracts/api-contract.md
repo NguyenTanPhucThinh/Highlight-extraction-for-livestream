@@ -11,7 +11,8 @@
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
 | `GET` | `/api/v1/health` | Liveness and dependency readiness (`postgres`, `minio`, `kafka`, `model_service`) |
-| `POST` | `/api/v1/jobs/batch` | Parallel multi-video multipart upload creating N streaming jobs |
+| `POST` | `/api/v1/uploads/init` | Validate `.mp4` metadata and return a `job_id` + short-lived presigned MinIO `PUT` URL (`MINIO_PUBLIC_ENDPOINT`) |
+| `POST` | `/api/v1/uploads/{job_id}/complete` | Verify uploaded object via MinIO `HEAD`, create `UPLOADED` job row, and emit `livestream.video.uploaded` |
 | `GET` | `/api/v1/jobs` | List jobs with status, chunk progress (`processed_chunks / total_chunks`), and clip counts |
 | `GET` | `/api/v1/jobs/{job_id}` | Detailed job view including transcript segments, ranked highlights, and cut clips |
 | `DELETE` | `/api/v1/jobs/{job_id}` | Delete job record and associated MinIO objects |
@@ -24,24 +25,58 @@
 
 ## 2. Core Request & Response Contracts
 
-### 2.1. `POST /api/v1/jobs/batch`
-- **Content-Type:** `multipart/form-data` (`files`: repeated `.mp4` uploads).
-- **Status `202 Accepted`:**
+### 2.1. `POST /api/v1/uploads/init`
+Validates `.mp4` upload metadata and issues a short-lived single-PUT presigned URL signed against `MINIO_PUBLIC_ENDPOINT`.
+Does not insert a PostgreSQL `jobs` row on `init` to avoid orphaned records on abandoned uploads.
+Rejects invalid extensions, unsupported content types, or `file_size_bytes <= 0` / `> UPLOAD_MAX_SIZE_BYTES` (default 5 GiB) with `400` / `413` `ProblemDetails` (`INVALID_VIDEO_FORMAT`, `UPLOAD_TOO_LARGE`).
+
+- **Request (`application/json`):**
 ```json
 {
-  "jobs": [
-    {
-      "job_id": "9f11a4f4-31be-450b-8c7e-1234567890ab",
-      "source_filename": "live_001.mp4",
-      "status": "UPLOADED",
-      "file_size_bytes": 524288000,
-      "created_at": "2026-12-06T12:00:00Z"
-    }
-  ]
+  "source_filename": "live_001.mp4",
+  "content_type": "video/mp4",
+  "file_size_bytes": 524288000
+}
+```
+- **Status `200 OK`:**
+```json
+{
+  "job_id": "9f11a4f4-31be-450b-8c7e-1234567890ab",
+  "object_key": "uploads/9f11a4f4-31be-450b-8c7e-1234567890ab/video.mp4",
+  "upload_url": "http://localhost:9000/highlight-lake/uploads/9f11a4f4-31be-450b-8c7e-1234567890ab/video.mp4?X-Amz-Algorithm=...",
+  "method": "PUT",
+  "required_headers": {
+    "Content-Type": "video/mp4"
+  },
+  "expires_in_sec": 3600
 }
 ```
 
-### 2.2. `GET /api/v1/jobs/{job_id}`
+### 2.2. `POST /api/v1/uploads/{job_id}/complete`
+Verifies `uploads/{job_id}/video.mp4` via MinIO `HEAD` (`stat_object`), returning `404` (`UPLOAD_OBJECT_NOT_FOUND`) if missing or `400` (`EMPTY_UPLOAD`) if `Content-Length == 0`.
+Uses MinIO `Content-Length` as the authoritative `file_size_bytes`, inserts `jobs (status='UPLOADED')` idempotently (`ON CONFLICT (id) DO NOTHING`), and emits `livestream.video.uploaded` only on first creation.
+Repeat calls return `202 Accepted` with the existing job record without emitting duplicate Kafka events.
+
+- **Request (`application/json`):**
+```json
+{
+  "source_filename": "live_001.mp4"
+}
+```
+- **Status `202 Accepted`:**
+```json
+{
+  "job_id": "9f11a4f4-31be-450b-8c7e-1234567890ab",
+  "source_filename": "live_001.mp4",
+  "status": "UPLOADED",
+  "file_size_bytes": 524288000,
+  "created_at": "2026-12-06T12:00:00Z"
+}
+```
+
+### 2.3. `GET /api/v1/jobs/{job_id}`
+While `status` is `'STREAMING'` or `'CUTTING'`, `highlights` already lists finalized intervals discovered so far, ordered by `confidence DESC, start_sec ASC` with dynamically computed `rank` (provisional until `status = 'READY'`).
+Each highlight includes `clip` as soon as its short has been cut, or `"clip": null` while cutting is still in flight.
 ```json
 {
   "job_id": "9f11a4f4-31be-450b-8c7e-1234567890ab",
@@ -50,6 +85,7 @@
   "duration_sec": 3600.5,
   "total_chunks": 144,
   "processed_chunks": 144,
+  "highlights_finalized": true,
   "highlights": [
     {
       "highlight_id": "e1c11820-90b5-4d2e-9440-100000000001",
@@ -70,7 +106,7 @@
 }
 ```
 
-### 2.3. `GET /api/v1/telemetry/summary`
+### 2.4. `GET /api/v1/telemetry/summary`
 ```json
 {
   "window_minutes": 60,
@@ -85,6 +121,47 @@
     "spark_microbatch": {"p50": 1800, "p95": 3500},
     "clip_cut": {"p50": 210, "p95": 650}
   }
+}
+```
+
+### 2.5. `GET /api/v1/jobs/stream` (SSE)
+Server-Sent Events endpoint pushing live chunk progress, mid-video clip availability, and terminal job states from `livestream.clips.ready` plus PostgreSQL delta polling.
+- **`job.progress`**: emitted as `processed_chunks` or `status` advances.
+```json
+{
+  "job_id": "9f11a4f4-31be-450b-8c7e-1234567890ab",
+  "status": "STREAMING",
+  "total_chunks": 144,
+  "processed_chunks": 36,
+  "clip_count": 1
+}
+```
+- **`job.clips_updated`**: emitted whenever a mid-video cutter batch finishes cutting new clips while `status` remains `"STREAMING"` or `"CUTTING"`.
+```json
+{
+  "job_id": "9f11a4f4-31be-450b-8c7e-1234567890ab",
+  "batch_seq": 0,
+  "status": "STREAMING",
+  "new_clip_ids": [
+    "a1b2c3d4-0000-4000-8000-000000000001"
+  ],
+  "clip_count": 1
+}
+```
+- **`job.completed`**: emitted once `is_final_batch = true` finishes and `jobs.status` transitions to `"READY"`.
+```json
+{
+  "job_id": "9f11a4f4-31be-450b-8c7e-1234567890ab",
+  "status": "READY",
+  "clip_count": 4
+}
+```
+- **`job.failed`**: emitted if a job enters `"FAILED"` state.
+```json
+{
+  "job_id": "9f11a4f4-31be-450b-8c7e-1234567890ab",
+  "status": "FAILED",
+  "error_message": "STT provider timed out after max retries"
 }
 ```
 

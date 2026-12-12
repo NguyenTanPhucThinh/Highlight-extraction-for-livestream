@@ -38,21 +38,23 @@ To protect delivery focus and maintain clean architectural boundaries, the follo
 
 ```mermaid
 flowchart LR
-    U["Operator"] -->|"1. Upload N videos in parallel"| W["React/Vite Web UI"]
-    W -->|"2. Multipart upload"| API["FastAPI Backend"]
-    API -->|"3. Put video.mp4"| MN["MinIO (uploads/)"]
-    API -->|"4. Emit video.uploaded"| KF["Kafka"]
-    KF -->|"5. Split overlapping audio chunks"| SP["Ingest Splitter"]
-    SP -->|"6. Put chunk_*.flac + emit audio.chunks"| KF
-    KF -->|"7. Consume micro-batches"| SK["Spark Structured Streaming"]
-    SK -->|"8. Transcribe (vi timestamps)"| STT["Commercial STT API"]
-    SK -->|"9. Classify sliding windows"| MDL["Served AI Model Service"]
-    SK -->|"10. Save timelines & metrics"| PG["PostgreSQL"]
-    SK -->|"11. Emit highlights.ready"| KF
-    KF -->|"12. FFmpeg cut (-c copy)"| CT["Clip Cutter Worker"]
-    CT -->|"13. Put clip_*.mp4"| MN
-    CT -->|"14. Update READY + emit clips.ready"| API
-    API -->|"15. SSE progress & clip stream"| W
+    U["Operator"] -->|"1. Select N videos in parallel"| W["React/Vite Web UI"]
+    W -->|"2a. POST /uploads/init"| API["FastAPI Backend"]
+    W -->|"2b. Direct PUT video.mp4"| MN["MinIO (uploads/)"]
+    W -->|"2c. POST /uploads/{job_id}/complete"| API
+    API -->|"3. HEAD verify & emit video.uploaded"| KF["Kafka"]
+    KF -->|"4. Split overlapping audio chunks"| SP["Ingest Splitter"]
+    SP -->|"5. Put chunk_*.flac + emit audio.chunks"| KF
+    KF -->|"6. Consume micro-batches"| SK["Spark Structured Streaming"]
+    SK -->|"7. Transcribe (vi timestamps)"| STT["Commercial STT API"]
+    SK -->|"8. Classify sliding windows"| MDL["Served AI Model Service"]
+    SK -->|"9. Save timelines & metrics"| PG["PostgreSQL"]
+    SK -->|"10. Emit highlights.ready (per finalized batch)"| KF
+    KF -->|"11. FFmpeg cut (-c copy)"| CT["Clip Cutter Worker"]
+    CT -->|"12. Put clip_*.mp4 + save clips"| MN
+    CT -->|"13. Emit clips.ready (READY on final batch)"| KF
+    KF -->|"14. SSE progress & clip stream"| API
+    API -->|"15. Live clip playback & download"| W
 ```
 
 ---

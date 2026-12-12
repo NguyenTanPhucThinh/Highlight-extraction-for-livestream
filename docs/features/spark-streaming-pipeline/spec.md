@@ -16,7 +16,7 @@ Consume `livestream.audio.chunks` continuously from Kafka using Apache Spark Str
 - [x] `Iterator Pandas UDF` downloading chunk FLACs from MinIO and calling `STTProvider` with concurrency bounds + retry/backoff.
 - [x] Deterministic timestamp shift (`chunk_start_sec + local_sec`) and midpoint handoff deduplication across overlapping chunks.
 - [x] Stateful grouping by `job_id` (`applyInPandasWithState`) assembling ordered transcript windows (`W=64`, `stride=32`) and calling `POST /v1/predict`.
-- [x] Interval merging, Parquet analytics sink (`analytics/metrics/`), PostgreSQL upsert (`transcript_segments`, `highlights`, `pipeline_metrics`), and `livestream.highlights.ready` + `livestream.pipeline.dlq` emission.
+- [x] Safe-to-finalize frontier tracking, interval merging, Parquet analytics sink (`analytics/metrics/`), PostgreSQL upsert (`transcript_segments`, `highlights`, `pipeline_metrics`), and incremental `livestream.highlights.ready` (`batch_seq`, `is_final_batch`) + `livestream.pipeline.dlq` emission.
 - [x] Optional benchmark flag (`DEPLOYMENT_MODE=embedded_ai` vs `served_ai`) for SE363 ablation tests.
 
 ### Out-of-Scope
@@ -45,18 +45,20 @@ sequenceDiagram
     Spark->>Spark: applyInPandasWithState (job_id window buffer)
     Spark->>Model: POST /v1/predict (sliding windows)
     Model-->>Spark: Segment highlight scores
-    Spark->>Spark: Average overlapping windows + merge intervals
+    Spark->>Spark: Average overlapping windows + advance finalized frontier F
+    Spark->>Spark: Emit intervals where F - end_sec > CLIP_MERGE_GAP_SEC & evict prefix
     Spark->>MinIO: Write transcript.jsonl & analytics Parquet
     Spark->>PG: Upsert segments, highlights & pipeline_metrics
-    Spark->>Kafka: Produce livestream.highlights.ready (or DLQ on permanent error)
+    Spark->>Kafka: Produce incremental livestream.highlights.ready (or DLQ on error)
 ```
 
 ---
 
 ## 3. Invariants & Edge Cases
 
-- **Out-of-Order Chunks:** Stateful group state tracks received `chunk_index` set per `job_id` and waits until contiguous prefix coverage or watermark/completion threshold before flushing overlapping windows cleanly.
-- **Zero-Highlight Video:** If no segment passes `MODEL_CONFIDENCE_THRESHOLD`, mark `jobs.status = 'READY'` with `0` highlights instead of hanging or failing.
+- **Out-of-Order Chunks:** Stateful group state tracks received `chunk_index` set per `job_id` and buffers segments until contiguous prefix coverage closes sliding windows before advancing `finalized_until_sec` (`F`).
+- **Safe-to-Finalize Frontier & State Eviction:** Candidate intervals `[start_sec, end_sec]` are emitted mid-video only when `F - end_sec > CLIP_MERGE_GAP_SEC`; trailing open intervals stay in state until `F` advances or all chunks `0..total_chunks-1` (including `is_last_chunk = true`) finish, while finalized prefixes prior to the window overlap tail and open trailing interval are evicted to bound memory.
+- **Final Sentinel & Zero-Highlight Video:** Once all `0..total_chunks-1` chunks are finalized, Spark sets `jobs.highlights_finalized = TRUE`, `jobs.expected_clips`, transitions `jobs.status = 'CUTTING'` (where `STREAMING`), and always emits `livestream.highlights.ready` with `is_final_batch = true` (with `highlights: []` on zero-highlight videos or empty tails) rather than setting `jobs.status = 'READY'` directly.
 - **Poison Chunk Isolation:** Repeated STT failures after `STT_MAX_RETRIES` emit `livestream.pipeline.dlq` and mark the chunk `FAILED` without crashing the streaming query.
 - **Embedded vs. Served Parity:** Both inference paths invoke the shared `HighlightPredictor` contract so accuracy remains identical during SE363 latency/RAM benchmarks.
 
@@ -65,12 +67,13 @@ sequenceDiagram
 ## 4. Acceptance Criteria (Gherkin)
 
 ```gherkin
-Scenario: Process multiple parallel videos with overlapping chunks
+Scenario: Process multiple parallel videos with overlapping chunks and mid-video highlight emission
   Given 3 active jobs streaming 30s chunks with 5s overlap into livestream.audio.chunks
   When Spark Structured Streaming executes micro-batches
   Then overlapping transcript segments are deduplicated without duplicate words at seams
   And cross-chunk sliding windows score every segment via model-service
-  And consolidated highlight intervals are persisted to PostgreSQL and published to livestream.highlights.ready
+  And intervals clearing the CLIP_MERGE_GAP_SEC frontier are persisted and emitted to livestream.highlights.ready mid-video before is_last_chunk arrives
+  And a final is_final_batch = true event is emitted once all chunks finish
 
 Scenario: Recover gracefully from Spark restart
   Given a running streaming job killed mid-batch
