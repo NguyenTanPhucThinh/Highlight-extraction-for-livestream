@@ -1,5 +1,7 @@
 """Exercise the upload control plane and ingest pipeline without external services."""
 
+import asyncio
+import json
 import subprocess
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -14,16 +16,17 @@ from uuid import UUID
 
 import pytest
 from botocore.exceptions import ClientError
-from confluent_kafka import Consumer, Message, TopicPartition
+from confluent_kafka import Consumer, KafkaError, Message, TopicPartition
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, create_engine, event, text
+from sqlalchemy.exc import IntegrityError
 
-from serving.api.main import create_app
+from serving.api.main import MAX_METADATA_BODY_BYTES, create_app
 from serving.common.config import Settings
 from serving.common.events import AudioChunkEvent, PipelineDlqEvent, VideoUploadedEvent
 from serving.common.storage import build_s3_uri, create_s3_client, upload_video_key
 from serving.ingest.chunk_planner import plan_audio_chunks
-from serving.ingest.splitter import probe_media
+from serving.ingest.splitter import MediaError, MediaSubprocessPolicy, extract_audio_chunk, probe_media
 from serving.ingest.worker import IngestWorker
 
 _SCHEMA = """
@@ -508,3 +511,264 @@ def test_worker_retries_claim_when_upload_commits_between_update_and_select(sett
     assert connection.execute.call_count == 3
     _, _, scratch_video = store.download_file.call_args.args
     assert not Path(scratch_video).parent.exists()
+
+
+def test_sql_commit_failure_prevents_kafka_delivery(upload_stack, engine):
+    client, store, producer = upload_stack
+    upload = init_upload(client).json()
+    store.put(upload["object_key"], upload["required_headers"], b"recording")
+    with engine.begin() as connection:
+        connection.execute(text("""
+            CREATE TABLE commit_check (job_id TEXT REFERENCES jobs(id) DEFERRABLE INITIALLY DEFERRED)
+        """))
+        connection.execute(text("""
+            CREATE TRIGGER fail_job_commit AFTER INSERT ON jobs BEGIN
+                INSERT INTO commit_check (job_id) VALUES ('missing-id');
+            END
+        """))
+    with pytest.raises(IntegrityError, match="FOREIGN KEY constraint failed"):
+        complete_upload(client, upload["job_id"])
+    assert producer.messages == []
+    assert client.get("/api/v1/jobs").json() == []
+
+
+def test_delivery_report_failure_compensates_committed_upload(upload_stack, engine, monkeypatch):
+    client, store, producer = upload_stack
+    upload = init_upload(client).json()
+    store.put(upload["object_key"], upload["required_headers"], b"recording")
+
+    def reject_delivery(_topic, *, key, value, on_delivery):
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT status FROM jobs")).scalar_one() == "UPLOADED"
+        on_delivery(KafkaError(KafkaError.MSG_SIZE_TOO_LARGE), None)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(producer, "produce", reject_delivery)
+        assert_problem(complete_upload(client, upload["job_id"]), 503, "UPLOAD_PUBLISH_FAILED")
+    assert client.get("/api/v1/jobs").json() == []
+    assert complete_upload(client, upload["job_id"]).status_code == 202
+    assert len(producer.messages) == 1
+
+
+def test_delayed_delivery_after_timeout_keeps_job_without_republishing(upload_stack, engine, settings, tmp_path,
+                                                                    monkeypatch):
+    client, store, producer = upload_stack
+    video = tmp_path / "with-audio.mp4"
+    make_video(video, audio=True)
+    upload = init_upload(client, file_size_bytes=video.stat().st_size).json()
+    job_id = upload["job_id"]
+    store.put(upload["object_key"], upload["required_headers"], video.read_bytes())
+    pending = []
+    deliver = producer.produce
+
+    def defer_delivery(topic, *, key, value, on_delivery):
+        pending.append((topic, key, value, on_delivery))
+
+    with monkeypatch.context() as patched:
+        patched.setattr(producer, "produce", defer_delivery)
+        patched.setattr(producer, "flush", lambda _timeout: len(pending))
+        assert_problem(complete_upload(client, job_id), 503, "UPLOAD_PUBLISH_TIMEOUT")
+        assert client.get("/api/v1/jobs").json()[0]["status"] == "UPLOADED"
+        assert complete_upload(client, job_id).status_code == 202
+        assert producer.messages == []
+        [(topic, key, value, callback)] = pending
+    deliver(topic, key=key, value=value, on_delivery=callback)
+    worker = IngestWorker(settings, db_engine=engine, s3_client=store, producer=producer)
+    assert worker.process_message(value)
+    assert complete_upload(client, job_id).status_code == 202
+    assert client.get("/api/v1/jobs").json()[0]["status"] == "STREAMING"
+    assert [key for topic, key, _ in producer.messages if topic == settings.kafka_topic_video_uploaded] == [
+        job_id.encode(),
+    ]
+
+
+@pytest.mark.parametrize("path", ["/api/v1/uploads/init", "/api/v1/uploads/example/complete"])
+@pytest.mark.parametrize(("content_type", "declared", "frames_read", "status", "code"), [
+    (b"video/mp4", None, 0, 415, "UNSUPPORTED_MEDIA_TYPE"),
+    (None, None, 0, 415, "UNSUPPORTED_MEDIA_TYPE"),
+    (b"application/json", b"16385", 0, 413, "REQUEST_BODY_TOO_LARGE"),
+    (b"application/json", None, 2, 413, "REQUEST_BODY_TOO_LARGE"),
+    (b"application/json", b"16000", 2, 413, "REQUEST_BODY_TOO_LARGE"),
+])
+def test_upload_metadata_guard_in_real_asgi_app(upload_stack, path, content_type, declared, frames_read, status, code):
+    client, _, producer = upload_stack
+    headers = [(b"origin", b"http://localhost:5173")]
+    if content_type is not None:
+        headers.append((b"content-type", content_type))
+    if declared is not None:
+        headers.append((b"content-length", declared))
+    scope = {
+        "type": "http", "method": "POST", "path": path, "headers": headers, "scheme": "http", "query_string": b"",
+    }
+    body_parts = iter((b"a" * MAX_METADATA_BODY_BYTES, b"b"))
+    sent = []
+    reads = 0
+
+    async def receive():
+        nonlocal reads
+        reads += 1
+        return {"type": "http.request", "body": next(body_parts), "more_body": True}
+
+    async def send(message):
+        sent.append(message)
+
+    asyncio.run(client.app(scope, receive, send))
+    assert reads == frames_read
+    response_head, response_body = sent
+    assert response_head["status"] == status
+    response_headers = dict(response_head["headers"])
+    assert response_headers[b"content-type"] == b"application/problem+json"
+    assert response_headers[b"access-control-allow-origin"] == b"http://localhost:5173"
+    assert json.loads(response_body["body"])["error_code"] == code
+    assert producer.messages == []
+
+
+def test_upload_metadata_guard_accepts_exact_limit_with_json_parameters(upload_stack):
+    client, _, _ = upload_stack
+    data = b'{"source_filename":"recording.mp4","content_type":"video/mp4","file_size_bytes":1}'
+    response = client.post("/api/v1/uploads/init", content=data.ljust(MAX_METADATA_BODY_BYTES),
+                           headers={"Content-Type": "application/json; charset=UTF-8"})
+    assert response.status_code == 200
+
+
+def run_to_consumer_commit(worker, event):
+    consumer = worker.consumer
+    partition = TopicPartition(worker.settings.kafka_topic_video_uploaded, 0)
+    consumer.assignment.return_value = [partition]
+    message = Mock(spec=Message)
+    message.error.return_value = None
+    message.topic.return_value = partition.topic
+    message.partition.return_value = partition.partition
+    message.value.return_value = event.model_dump_json().encode()
+    pending = [message]
+    deadline = monotonic() + 5.0
+
+    def poll(timeout):
+        assert monotonic() < deadline, "consumer did not finish processing the message"
+        if pending:
+            return pending.pop()
+        Event().wait(min(timeout, 0.01))
+        return None
+
+    def commit(**_kwargs):
+        worker.stop()
+        return [partition]
+
+    consumer.poll.side_effect = poll
+    consumer.commit.side_effect = commit
+    worker.run_forever()
+    consumer.commit.assert_called_once_with(message=message, asynchronous=False)
+    consumer.close.assert_called_once_with()
+
+
+def test_orphan_event_is_dead_lettered_and_committed_without_touching_storage(engine, settings):
+    job_id = "9f11a4f4-31be-450b-8c7e-1234567890ab"
+    event = VideoUploadedEvent(job_id=job_id, source_filename="orphan.mp4", file_size_bytes=1,
+                               video_minio_uri=build_s3_uri(settings.minio_bucket, upload_video_key(job_id)))
+    store = Mock(spec=LocalStore)
+    producer = RecordingProducer()
+    worker = IngestWorker(settings, db_engine=engine, s3_client=store, producer=producer,
+                          consumer=Mock(spec=Consumer), job_lookup_timeout_sec=0.02)
+    run_to_consumer_commit(worker, event)
+    store.download_file.assert_not_called()
+    [(topic, key, payload)] = producer.messages
+    failure = PipelineDlqEvent.model_validate_json(payload)
+    assert (topic, key) == (settings.kafka_topic_dlq, job_id.encode())
+    assert (failure.stage, failure.error_code, failure.chunk_index) == ("ingest_chunk", "JOB_NOT_FOUND", None)
+    assert failure.original_payload == {"video_minio_uri": event.video_minio_uri}
+
+
+def test_worker_pads_partial_and_wholly_missing_audio_with_timed_silence(upload_stack, engine, settings, tmp_path):
+    client, store, producer = upload_stack
+    video = tmp_path / "short-audio-span.mp4"
+    subprocess.run([
+        "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=s=64x64:r=10:d=4.6",
+        "-itsoffset", "0.5", "-f", "lavfi", "-i", "sine=frequency=400:sample_rate=44100:duration=1",
+        "-c:v", "mpeg4", "-c:a", "aac", str(video),
+    ], capture_output=True, check=True, timeout=15)
+    upload = init_upload(client, file_size_bytes=video.stat().st_size).json()
+    store.put(upload["object_key"], upload["required_headers"], video.read_bytes())
+    assert complete_upload(client, upload["job_id"]).status_code == 202
+    worker = IngestWorker(settings, db_engine=engine, s3_client=store, producer=producer)
+    assert worker.process_message(producer.messages[0][2])
+    assert client.get("/api/v1/jobs").json()[0]["status"] == "STREAMING"
+    samples_per_second = 16000
+    for index, (topic, _, value) in enumerate(producer.messages[1:]):
+        assert topic == settings.kafka_topic_audio_chunks
+        event = AudioChunkEvent.model_validate_json(value)
+        target = tmp_path / f"chunk-{index}.flac"
+        target.write_bytes(store.objects[event.audio_minio_uri.removeprefix(f"s3://{settings.minio_bucket}/")])
+        probe = probe_media(target)
+        assert (probe.audio_codec, probe.sample_rate_hz, probe.channels) == ("flac", samples_per_second, 1)
+        pcm = subprocess.run(["ffmpeg", "-v", "error", "-i", str(target), "-f", "s16le", "-"],
+                             capture_output=True, check=True, timeout=15).stdout
+        planned_samples = round((event.chunk_end_sec - event.chunk_start_sec) * samples_per_second)
+        assert len(pcm) == 2 * planned_samples
+        if index == 0:
+            assert not any(pcm[:8000]) and any(pcm[18000:30000]) and not any(pcm[56000:])
+        elif index == 1:
+            assert any(pcm[:12000]) and not any(pcm[25000:])
+        else:
+            assert event.is_last_chunk and not any(pcm)
+    assert len(producer.messages) == 4
+
+
+@pytest.mark.parametrize(("field", "bad_value"), [
+    ("nb_read_frames", "0"), ("duration", "0.5"), ("codec_name", "aac"), ("sample_rate", "8000"), ("channels", 2),
+])
+def test_splitter_rejects_invalid_probe_result(tmp_path, monkeypatch, field, bad_value):
+    metadata = {"format": {"duration": "1.0", "format_name": "flac"}, "streams": [
+        {"codec_name": "flac", "sample_rate": "16000", "channels": 1, "nb_read_frames": "1"},
+    ]}
+    record = metadata["format"] if field == "duration" else metadata["streams"][0]
+    record[field] = bad_value
+
+    def fake_run(command, **_kwargs):
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(metadata).encode(), stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(MediaError, match="non-empty mono FLAC"):
+        extract_audio_chunk(tmp_path / "video.mp4", tmp_path / "chunk.flac", 0, 1)
+
+
+@pytest.mark.parametrize(("phase", "expected_chunk"), [("probe", None), ("extract", 0), ("validation", 0)])
+def test_media_subprocess_deadlines_fail_job_and_commit_offset(upload_stack, engine, settings, tmp_path, monkeypatch,
+                                                              phase, expected_chunk):
+    client, store, producer = upload_stack
+    video = tmp_path / "with-audio.mp4"
+    make_video(video, audio=True)
+    upload = init_upload(client, file_size_bytes=video.stat().st_size).json()
+    store.put(upload["object_key"], upload["required_headers"], video.read_bytes())
+    assert complete_upload(client, upload["job_id"]).status_code == 202
+    event = VideoUploadedEvent.model_validate_json(producer.messages[0][2])
+    run = subprocess.run
+    attempts = []
+    policy = MediaSubprocessPolicy(probe_timeout_sec=1.5, extract_timeout_sec=2.5, timeout_retries=1)
+
+    def expire_subprocess(command, **kwargs):
+        operation = {"ffmpeg": "extract", "ffprobe": "validation" if "-count_frames" in command else "probe"}
+        if operation[command[0]] != phase:
+            return run(command, **kwargs)
+        path = Path(command[-1])
+        if phase == "extract":
+            path.write_bytes(b"partial extraction")
+        attempts.append((path, kwargs["timeout"]))
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", expire_subprocess)
+    worker = IngestWorker(settings, db_engine=engine, s3_client=store, producer=producer,
+                          consumer=Mock(spec=Consumer), media_policy=policy)
+    run_to_consumer_commit(worker, event)
+    expected_timeout = policy.extract_timeout_sec if phase == "extract" else policy.probe_timeout_sec
+    assert [timeout for _, timeout in attempts] == [expected_timeout] * 2
+    assert all(not path.parent.exists() for path, _ in attempts)
+    assert store.scratch_files and all(not path.parent.exists() for path in store.scratch_files)
+    assert list(store.objects) == [upload["object_key"]]
+    job = client.get("/api/v1/jobs").json()[0]
+    assert job["status"] == "FAILED" and job["completed_at"] is not None
+    assert "timed out after 2" in job["error_message"]
+    [(topic, key, payload)] = producer.messages[1:]
+    failure = PipelineDlqEvent.model_validate_json(payload)
+    assert (topic, key) == (settings.kafka_topic_dlq, event.job_id.encode())
+    assert (failure.stage, failure.error_code, failure.chunk_index) == ("ingest_chunk", "MEDIA_TIMEOUT", expected_chunk)
+    assert failure.original_payload == {"video_minio_uri": event.video_minio_uri}

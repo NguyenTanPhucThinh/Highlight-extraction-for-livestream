@@ -25,6 +25,9 @@
 
 ## 2. Core Request & Response Contracts
 
+Both upload control-plane POST routes accept `application/json` metadata bodies up to 16 KiB, including streamed requests without `Content-Length`.
+They reject other media types with `415` (`UNSUPPORTED_MEDIA_TYPE`) and oversized metadata with `413` (`REQUEST_BODY_TOO_LARGE`).
+
 ### 2.1. `POST /api/v1/uploads/init`
 Validates `.mp4` upload metadata and issues a short-lived single-PUT presigned URL signed against `MINIO_PUBLIC_ENDPOINT`.
 Does not insert a PostgreSQL `jobs` row on `init` to avoid orphaned records on abandoned uploads.
@@ -60,8 +63,9 @@ The browser must send all `required_headers` on the PUT request.
 Verifies `uploads/{job_id}/video.mp4` via MinIO `HEAD` (`stat_object`), returning `404` (`UPLOAD_OBJECT_NOT_FOUND`) if missing or `400` (`EMPTY_UPLOAD`) if `Content-Length == 0`.
 Returns `413` (`UPLOAD_TOO_LARGE`) if the stored size exceeds `UPLOAD_MAX_SIZE_BYTES`.
 After verifying the object, removes its unconfirmed tag before acknowledging the upload.
-Uses MinIO `Content-Length` as the authoritative `file_size_bytes`, inserts `jobs (status='UPLOADED')` idempotently (`ON CONFLICT (id) DO NOTHING`), and emits `livestream.video.uploaded` only on first creation.
-If Kafka delivery fails, returns `503` (`UPLOAD_PUBLISH_FAILED`) and rolls back the insert so completion can be retried.
+Uses MinIO `Content-Length` as the authoritative `file_size_bytes` and commits the idempotent `jobs (status='UPLOADED')` insert before publishing `livestream.video.uploaded` on first creation.
+On definitive Kafka non-delivery, removes the newly inserted job if it is still `UPLOADED` and returns `503` (`UPLOAD_PUBLISH_FAILED`) so completion can be retried.
+On uncertain delivery, keeps the committed job and returns `503` (`UPLOAD_PUBLISH_TIMEOUT`) so delayed delivery can proceed without a duplicate publish on retry.
 Repeat calls return `202 Accepted` with the existing job record without emitting duplicate Kafka events.
 
 - **Request (`application/json`):**

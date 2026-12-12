@@ -20,6 +20,10 @@ For chunk index `i = 0, 1, 2, ...`:
 - If the uncovered remainder after chunk `i` is shorter than `1.0` second (`0 < D - chunk_end_sec(i) < 1.0`), extend chunk `i` to `D` and mark it final.
 - The first chunk reports `overlap_sec = 0`; later chunks report the overlap with the preceding chunk.
 
+For videos with an audio stream, pad uncovered parts of each window with silence without shifting source audio timestamps.
+Before creating a chunk record or event, verify the FLAC contains decodable mono audio at 16 kHz for the planned window within sample precision.
+An exhausted probe or extraction deadline fails the job and sends `MEDIA_TIMEOUT` to the ingest dead-letter topic.
+
 Example (`D = 68s`, `C = 30s`, `O = 5s`, `S = 25s`):
 - `chunk 0`: `[0.0, 30.0]`
 - `chunk 1`: `[25.0, 55.0]` (5s overlap with chunk 0 on `[25.0, 30.0]`)

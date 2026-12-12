@@ -33,6 +33,7 @@ _INSERT_JOB = text("""
     ON CONFLICT (id) DO NOTHING
     RETURNING id AS job_id, source_filename, status, file_size_bytes, created_at
 """)
+_DELETE_UNPUBLISHED_JOB = text("DELETE FROM jobs WHERE id = :job_id AND status = 'UPLOADED'")
 _SELECT_JOB = text("""
     SELECT id AS job_id, source_filename, status, file_size_bytes, created_at
     FROM jobs WHERE id = :job_id
@@ -112,14 +113,20 @@ def complete_upload(job_id: str, request: UploadCompleteRequest, resources: Reso
         ).mappings().one_or_none()
         if row is None:
             row = connection.execute(_SELECT_JOB, {"job_id": job_id}).mappings().one()
-        else:
-            try:
-                publish_event(
-                    resources.kafka_producer, resources.settings.kafka_topic_video_uploaded,
-                    video_uploaded_key(job_id), event, flush=True,
-                )
-            except (KafkaException, TimeoutError, BufferError) as exc:
-                raise ApiError(
-                    503, "UPLOAD_PUBLISH_FAILED", "The upload could not be queued. Retry completion."
-                ) from exc
-        return UploadCompleteResponse.model_validate(row)
+            return UploadCompleteResponse.model_validate(row)
+        response = UploadCompleteResponse.model_validate(row)
+
+    try:
+        publish_event(
+            resources.kafka_producer, resources.settings.kafka_topic_video_uploaded,
+            video_uploaded_key(job_id), event, flush=True,
+        )
+    except TimeoutError as exc:
+        raise ApiError(
+            503, "UPLOAD_PUBLISH_TIMEOUT", "The upload is registered, but queue delivery is unconfirmed."
+        ) from exc
+    except (KafkaException, BufferError) as exc:
+        with resources.db_engine.begin() as connection:
+            connection.execute(_DELETE_UNPUBLISHED_JOB, {"job_id": job_id})
+        raise ApiError(503, "UPLOAD_PUBLISH_FAILED", "The upload could not be queued. Retry completion.") from exc
+    return response

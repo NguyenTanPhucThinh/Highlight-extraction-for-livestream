@@ -5,11 +5,12 @@ import os
 import signal
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
+from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic, perf_counter, sleep
-from typing import Any
+from typing import Any, Literal
 
 from confluent_kafka import Consumer, KafkaException, Message, TopicPartition
 from pydantic import ValidationError
@@ -21,7 +22,14 @@ from serving.common.events import AudioChunkEvent, PipelineDlqEvent, VideoUpload
 from serving.common.kafka import create_consumer, create_producer, publish_event
 from serving.common.storage import audio_chunk_object_key, build_s3_uri, create_s3_client, parse_s3_uri
 from serving.ingest.chunk_planner import AudioChunkPlan, plan_audio_chunks
-from serving.ingest.splitter import MediaError, extract_audio_chunk, probe_media
+from serving.ingest.splitter import (
+    DEFAULT_MEDIA_POLICY,
+    MediaError,
+    MediaSubprocessPolicy,
+    MediaTimeoutError,
+    extract_audio_chunk,
+    probe_media,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -69,44 +77,56 @@ class IngestWorker:
         producer: Any,
         consumer: Any | None = None,
         max_workers: int | None = None,
+        job_lookup_timeout_sec: float = 5.0,
+        media_policy: MediaSubprocessPolicy = DEFAULT_MEDIA_POLICY,
     ) -> None:
+        if not isfinite(job_lookup_timeout_sec) or job_lookup_timeout_sec < 0:
+            raise ValueError("job lookup timeout must be finite and non-negative")
         self.settings = settings
         self.db_engine = db_engine
         self.s3_client = s3_client
         self.producer = producer
         self.consumer = consumer
         self.max_workers = _max_workers(max_workers)
+        self.job_lookup_timeout_sec = job_lookup_timeout_sec
+        self.media_policy = media_policy
         self._stopping = Event()
 
-    def _start_job(self, job_id: str) -> bool:
-        """Wait briefly for upload completion to commit after Kafka delivery."""
+    def _start_job(self, job_id: str) -> Literal["claimed", "settled", "missing"]:
+        """Claim an active job or distinguish an orphan from a duplicate delivery."""
         params = {"job_id": job_id}
-        deadline = monotonic() + 5.0
+        deadline = monotonic() + self.job_lookup_timeout_sec
         while True:
             with self.db_engine.begin() as connection:
                 if connection.execute(_START_JOB, params).scalar_one_or_none() is not None:
-                    return True
+                    return "claimed"
                 status = connection.execute(_JOB_STATUS, params).scalar_one_or_none()
                 if status is not None and status not in {"UPLOADED", "CHUNKING"}:
-                    return False
-            if monotonic() >= deadline:
-                raise LookupError(f"Upload job {job_id} is not yet visible")
-            sleep(0.05)
+                    return "settled"
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return "missing"
+            sleep(min(0.05, remaining))
 
-    def _fail_media(self, event: VideoUploadedEvent, error: MediaError) -> None:
+    def _publish_failure(
+        self, event: VideoUploadedEvent, code: str, message: str, chunk_index: int | None = None,
+    ) -> None:
         dlq_event = PipelineDlqEvent(
             job_id=event.job_id,
             stage="ingest_chunk",
-            error_code="INVALID_MEDIA",
-            error_message=str(error),
+            chunk_index=chunk_index,
+            error_code=code,
+            error_message=message,
             original_payload={"video_minio_uri": event.video_minio_uri},
         )
+        publish_event(self.producer, self.settings.kafka_topic_dlq, dlq_key(event.job_id), dlq_event, flush=True)
+
+    def _fail_media(self, event: VideoUploadedEvent, error: MediaError, chunk_index: int | None) -> None:
+        code = "MEDIA_TIMEOUT" if isinstance(error, MediaTimeoutError) else "INVALID_MEDIA"
         with self.db_engine.begin() as connection:
             result = connection.execute(_SET_FAILED, {"job_id": event.job_id, "error_message": str(error)})
             if result.rowcount:
-                publish_event(
-                    self.producer, self.settings.kafka_topic_dlq, dlq_key(event.job_id), dlq_event, flush=True,
-                )
+                self._publish_failure(event, code, str(error), chunk_index)
 
     def _process_chunk(self, job_id: str, plan: AudioChunkPlan, video_path: Path) -> AudioChunkEvent:
         bucket = self.settings.minio_bucket
@@ -119,7 +139,7 @@ class IngestWorker:
             started = perf_counter()
             chunk_path = video_path.parent / Path(object_key).name
             extract_audio_chunk(video_path, chunk_path, plan.chunk_start_sec, plan.chunk_end_sec,
-                                self.settings.audio_sample_rate_hz)
+                                self.settings.audio_sample_rate_hz, policy=self.media_policy)
             self.s3_client.upload_file(str(chunk_path), bucket, object_key, ExtraArgs={"ContentType": "audio/flac"})
             chunk_path.unlink()
             with self.db_engine.begin() as connection:
@@ -152,14 +172,18 @@ class IngestWorker:
 
     def process_video_uploaded(self, event: VideoUploadedEvent) -> list[AudioChunkEvent]:
         """Process a confirmed video; return emitted chunk events or an empty result on a no-op or DLQ."""
-        if not self._start_job(event.job_id):
+        claim = self._start_job(event.job_id)
+        if claim == "missing":
+            self._publish_failure(event, "JOB_NOT_FOUND", "No job record was found for the uploaded video.")
+        if claim != "claimed":
             return []
         bucket, object_key = parse_s3_uri(event.video_minio_uri)
         with TemporaryDirectory(prefix="livestream-ingest-") as scratch:
             video_path = Path(scratch) / "video.mp4"
             self.s3_client.download_file(bucket, object_key, str(video_path))
+            chunk_index = None
             try:
-                probe = probe_media(video_path)
+                probe = probe_media(video_path, policy=self.media_policy)
                 if not probe.has_audio:
                     raise MediaError("The uploaded video has no audio stream.")
                 plan = plan_audio_chunks(probe.duration_sec, self.settings.chunk_duration_sec,
@@ -168,9 +192,12 @@ class IngestWorker:
                     connection.execute(_SET_PLAN, {
                         "job_id": event.job_id, "duration_sec": probe.duration_sec, "total_chunks": len(plan),
                     })
-                events = [self._process_chunk(event.job_id, chunk, video_path) for chunk in plan]
+                events = []
+                for chunk in plan:
+                    chunk_index = chunk.chunk_index
+                    events.append(self._process_chunk(event.job_id, chunk, video_path))
             except MediaError as exc:
-                self._fail_media(event, exc)
+                self._fail_media(event, exc, chunk_index)
                 return []
 
         with self.db_engine.begin() as connection:
