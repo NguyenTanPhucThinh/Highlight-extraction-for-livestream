@@ -15,6 +15,7 @@ The `serving/` track treats the self-trained model strictly as a black-box scori
 ## 2. HTTP Service Contract (`serving/model_service/`)
 
 ### `GET /health`
+Returns `model_version`, active runtime `mode` (`mock`, `pytorch`, or `onnx`), and resolved `artifact_uri` (`model.pt` or `model.onnx`).
 ```json
 {
   "status": "ok",
@@ -84,7 +85,7 @@ class HighlightPredictor(Protocol):
 
 ## 4. Compatibility Rules for External `training/` Artifacts
 
-When `training/` publishes a trained model to MinIO (`models/active/model.pt` + `config.json`):
-1. `config.json` must declare `model_version`, `window_segments`, `window_stride`, `tokenizer_or_encoder`, and `requires_word_segmentation`.
+When `training/` publishes a trained model to MinIO (`models/active/model.pt` or `models/active/model.onnx`, plus `config.json`):
+1. `config.json` must declare `model_version`, `model_format` (`"pytorch"` or `"onnx"`), `artifact_filename`, `window_segments`, `window_stride`, `tokenizer_or_encoder`, and `requires_word_segmentation`.
 2. Any model-specific preprocessing (such as Vietnamese word segmentation via `underthesea` or `pyvi`) executes **inside `model_service/`**, never inside Spark or FastAPI API handlers.
 3. Optional fields inside `segment_scores[].metadata` (such as `product_ref` or `product_score`) are passed through to PostgreSQL `highlights.metadata` without requiring pipeline code changes.

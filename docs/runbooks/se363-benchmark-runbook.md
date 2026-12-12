@@ -20,7 +20,7 @@ Execute standardized parallel upload workloads using 30-minute recorded `.mp4` t
 
 ## 2. Collecting System Telemetry
 
-1. Clear or tag a clean `benchmark_run` window before uploading the batch via `POST /api/v1/jobs/batch`.
+1. Clear or tag a clean `benchmark_run` window before uploading the batch via the presigned upload flow (`POST /api/v1/uploads/init` -> direct `PUT` to MinIO -> `POST /api/v1/uploads/{job_id}/complete` via the benchmark upload helper).
 2. Capture container resource stats during the run:
    ```bash
    docker stats --no-stream --format "table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}"

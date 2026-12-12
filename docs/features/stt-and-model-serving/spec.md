@@ -33,7 +33,7 @@ flowchart LR
     Factory -->|"STT_PROVIDER=mock"| MK["MockSTTProvider"]
 
     Spark -->|"POST /v1/predict (window)"| MS["model-service FastAPI"]
-    MS -->|"MODEL_INFERENCE_MODE=http/torch"| PT["Loaded Self-Trained Predictor"]
+    MS -->|"MODEL_INFERENCE_MODE=http (PyTorch/ONNX)"| PT["Loaded Self-Trained Predictor (model.pt / model.onnx)"]
     MS -->|"MODEL_INFERENCE_MODE=mock"| MP["Deterministic Mock Predictor"]
 ```
 
@@ -43,7 +43,7 @@ flowchart LR
 
 - **SDK Isolation:** Vendor SDK imports are strictly isolated inside `serving/stt/providers/`.
 - **Rate-Limit Resilience:** `429 Too Many Requests` respects `Retry-After` headers when present and uses bounded exponential backoff + jitter otherwise.
-- **Model Startup Readiness:** `GET /health` returns HTTP `503` if `MODEL_INFERENCE_MODE=torch` and the artifact fails to load, preventing Spark from routing batches to an uninitialized service.
+- **Model Startup Readiness:** `GET /health` returns HTTP `503` if `MODEL_INFERENCE_MODE=http` and the PyTorch (`model.pt`) or ONNX (`model.onnx`) artifact fails to load, preventing Spark from routing batches to an uninitialized service.
 - **Tokenizer Encapsulation:** Any Vietnamese word segmentation required by the trained checkpoint runs inside `serving/model_service/` per `config.json`.
 
 ---

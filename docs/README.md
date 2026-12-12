@@ -3,6 +3,7 @@
 Documentation in `docs/` follows a **Hierarchical Context Architecture** designed for fast navigation and high signal-to-noise ratio.
 All runtime architecture, contracts, specs, ADRs, and runbooks are written in English to align with engineering conventions and SE363 presentation requirements.
 Existing Vietnamese operational guides for TikTok data collection and Label Studio annotation are preserved under `docs/` and cross-linked below.
+Product scope, non-goals, and priority trade-offs for the runtime `serving/` platform are defined in [`VISION.md`](../VISION.md).
 
 ---
 
@@ -55,7 +56,8 @@ docs/
 │   ├── 003-pluggable-commercial-stt-vietnamese.md
 │   ├── 004-served-ai-model-service-and-contract.md
 │   ├── 005-stream-copy-clip-cutting-no-edits.md
-│   └── 006-open-single-workspace-web-ui.md
+│   ├── 006-open-single-workspace-web-ui.md
+│   └── 007-incremental-mid-video-highlight-emission-and-cutting.md
 │
 ├── runbooks/                                  # [Layer 5] Local operations, Docker sizing & benchmarking
 │   ├── README.md

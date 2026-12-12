@@ -14,7 +14,7 @@
 ## Phase 2: Served AI Model Service (`serving/model_service/`)
 - [ ] Implement `PredictRequest`, `PredictResponse`, and `HighlightPredictor` protocol in `serving/model_service/schemas.py`.
 - [ ] Implement `MockHighlightPredictor` (deterministic scoring for integration tests and early infra verification).
-- [ ] Implement `TorchHighlightPredictor` adapter loading `model.pt` + `config.json` from MinIO/volume when `training/` publishes artifacts.
+- [ ] Implement `TorchHighlightPredictor` and optional `OnnxHighlightPredictor` adapters loading `model.pt` or `model.onnx` + `config.json` from MinIO/volume when `training/` publishes artifacts.
 - [ ] Implement FastAPI service (`GET /health`, `POST /v1/predict`) with `inference_latency_ms` instrumentation.
 
 ## Phase 3: Tests & Verification

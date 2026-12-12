@@ -38,6 +38,17 @@ class GuardrailsTestCase(unittest.TestCase):
             violations = run_all_checks(root)
             self.assertTrue(any("BROKEN_DOC_LINK" in v for v in violations))
 
+    def test_vision_md_em_dash_and_broken_link_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_clean_repo(tmp)
+            (root / "VISION.md").write_text(
+                "Bad \u2014 dash.\n[Missing](docs/does-not-exist.md)\n",
+                encoding="utf-8",
+            )
+            violations = run_all_checks(root)
+            self.assertTrue(any("VISION.md:1: FORBIDDEN_EM_DASH" in v for v in violations))
+            self.assertTrue(any("VISION.md:2: BROKEN_DOC_LINK" in v for v in violations))
+
     def test_raw_media_in_kafka_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = self._make_clean_repo(tmp)
