@@ -27,7 +27,7 @@
 
 ## Phase 4: Spark Structured Streaming & FFmpeg Clip Cutter
 - [x] Implement `serving/spark/streaming_job.py`: consume `livestream.audio.chunks`, invoke `STTProvider` in batched `Iterator Pandas UDF`, perform overlap deduplication, maintain stateful cross-chunk context windows, emit incremental safe-to-finalize `livestream.highlights.ready` batches (plus `is_final_batch` sentinel), and write Postgres + MinIO Parquet + `livestream.pipeline.dlq`.
-- [ ] Implement `serving/cutter/` worker: consume incremental `livestream.highlights.ready` batches, run zero-edit FFmpeg `-c copy` (via presigned HTTP Range or per-job temp cache with keyframe fallback), upload clips to MinIO `clips/`, update PostgreSQL (`READY` only on `is_final_batch`), and emit incremental `livestream.clips.ready`.
+- [x] Implement `serving/cutter/` worker: consume incremental `livestream.highlights.ready` batches, run zero-edit FFmpeg `-c copy` (via presigned HTTP Range or per-job temp cache with keyframe fallback), upload clips to MinIO `clips/`, update PostgreSQL (`READY` only on `is_final_batch`), and emit incremental `livestream.clips.ready`.
 
 ## Phase 5: React/Vite Dashboard & Live SSE Telemetry
 - [ ] Implement FastAPI SSE job progress stream (`GET /api/v1/jobs/stream`), clip range streaming (`GET /api/v1/clips/{clip_id}/stream`), and SE363 telemetry query endpoints (`GET /api/v1/telemetry/summary`).
