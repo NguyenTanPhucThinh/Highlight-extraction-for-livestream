@@ -15,7 +15,6 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.exc import OperationalError
 
-from serving.api import sse
 from serving.api.main import create_app
 from serving.api.schemas import DependencyCheck
 from serving.common.config import Settings
@@ -521,26 +520,20 @@ def test_sse_replays_terminal_transition_after_delayed_snapshot(stack, status, e
     asyncio.run(run())
 
 
-def test_sse_emits_terminal_transitions_during_blocked_initial_snapshot(stack, monkeypatch):
+def test_sse_emits_terminal_transitions_during_blocked_initial_snapshot(stack):
     engine, _, _, app = stack
-    pre_streaming = insert_job(engine)
-    pre_ready = insert_job(engine, "READY")
+    insert_job(engine)
+    insert_job(engine, "READY")
     ready_job = insert_job(engine)
     failed_job = insert_job(engine)
-    real_snapshot = sse._snapshot
     entered = threading.Event()
     release = threading.Event()
-    calls = 0
 
-    def blocking_snapshot(resources):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
+    @event.listens_for(engine, "before_cursor_execute")
+    def block_first_read(_connection, _cursor, statement, _parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT") and not entered.is_set():
             entered.set()
             assert release.wait(timeout=3)
-        return real_snapshot(resources)
-
-    monkeypatch.setattr(sse, "_snapshot", blocking_snapshot)
 
     def offline(*_args, **_kwargs):
         raise KafkaException("broker offline")
@@ -567,7 +560,6 @@ def test_sse_emits_terminal_transitions_during_blocked_initial_snapshot(stack, m
                 failed = await frame("job.failed")
                 assert completed["job_id"] == ready_job and completed["status"] == "READY"
                 assert failed["job_id"] == failed_job and failed["status"] == "FAILED"
-                assert pre_streaming != ready_job and pre_ready != ready_job
         finally:
             release.set()
             await updater
