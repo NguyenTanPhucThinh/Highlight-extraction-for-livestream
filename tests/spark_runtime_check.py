@@ -41,6 +41,8 @@ services:
     environment:
       SPARK_MASTER_URL: local[2]
       SPARK_TRIGGER_INTERVAL: '2 seconds'
+      SPARK_MAX_OFFSETS_PER_TRIGGER: '12'
+      CHUNK_OVERLAP_SEC: '5'
       STT_PROVIDER: mock
       MODEL_INFERENCE_MODE: http
       MODEL_SERVICE_URL: http://model-service:8001
@@ -55,6 +57,7 @@ services:
 TIMEOUT_PROBE = """\
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -63,8 +66,8 @@ from serving.common.config import Settings
 from serving.spark.streaming_job import SparkRuntimeConfig, build_spark_session, build_streaming_dataframe
 
 completed, stalled = map(json.loads, sys.argv[1:])
-settings = Settings(spark_completed_state_ttl_sec=10, spark_stalled_state_ttl_sec=10)
-runtime = SparkRuntimeConfig.from_env()
+settings = Settings()
+runtime = replace(SparkRuntimeConfig.from_env(), completed_state_ttl_sec=10, stalled_state_ttl_sec=10)
 spark = build_spark_session(settings, runtime, master_override='local[2]')
 
 def await_result(predicate, description, seconds=120):
@@ -301,10 +304,40 @@ def test_live_spark_local_checkpoint_recovery_and_sink_replay(tmp_path, request)
         )
         docker("stop", "spark-streaming")
         s3.delete_object(Bucket=settings.minio_bucket, Key=key(first))
+        invalid_job, healthy_job = str(uuid4()), str(uuid4())
+        seed(invalid_job, 2)
+        seed(healthy_job, 1)
+        geometry_prefix = event(invalid_job, 0, 2)
+        invalid_successor = AudioChunkEvent(
+            job_id=invalid_job, chunk_index=1, total_chunks=2, is_last_chunk=True,
+            chunk_start_sec=20, chunk_end_sec=50, overlap_sec=10,
+            audio_minio_uri=event(invalid_job, 1, 2).audio_minio_uri,
+        )
+        healthy = event(healthy_job, 0, 1)
+        for message in (geometry_prefix, invalid_successor, healthy):
+            upload(message)
+        # Queue all five records on one partition before starting the recovered query.
+        publish(last, poison, geometry_prefix, invalid_successor, healthy)
         docker("up", "-d", "--no-deps", "--force-recreate", "spark-streaming", module=True)
-        publish(last, poison)
-        finals, dead_letters = received_finals({job}, expected_dlq=[(job, 1)])
+        finals, dead_letters = received_finals(
+            {job, invalid_job, healthy_job}, expected_dlq=[(job, 1), (invalid_job, 1)],
+        )
         original_final = finals[job]
+        wait_until(
+            lambda: rows("SELECT 1 FROM pipeline_metrics WHERE stage = 'spark_microbatch' AND items_processed = 5"),
+            "all recovery records committed in a single Spark microbatch",
+        )
+        assert snapshot(invalid_job)[1] == [(0, "CLASSIFIED"), (1, "FAILED")]
+        invalid_claim_check = {"audio_minio_uri": invalid_successor.audio_minio_uri}
+        assert [
+            (failed.chunk_index, failed.stage, failed.error_code, failed.original_payload)
+            for failed in dead_letters if failed.job_id == invalid_job
+        ] == [(1, "stateful_decode", "CHUNK_OVERLAP_EXCEEDS_CONFIG", invalid_claim_check)]
+        assert not [failed for failed in dead_letters if failed.job_id == healthy_job]
+        healthy_state, healthy_chunks, _, healthy_highlights = snapshot(healthy_job)
+        assert healthy_state == [("CUTTING", True, len(healthy_highlights), 1)]
+        assert healthy_chunks == [(0, "CLASSIFIED")]
+        assert finals[healthy_job].total_highlights_emitted > 0
 
         persisted = snapshot(job)
         job_rows, chunks, segments, highlights = persisted

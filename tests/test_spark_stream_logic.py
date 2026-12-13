@@ -6,6 +6,7 @@ from importlib import import_module
 from importlib.util import find_spec
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock
 from uuid import UUID
@@ -16,7 +17,7 @@ import yaml
 from botocore.stub import Stubber
 
 from serving.common.config import Settings
-from serving.common.events import AudioChunkEvent, HighlightsReadyEvent, make_highlight_id
+from serving.common.events import AudioChunkEvent, HighlightsReadyEvent, PipelineDlqEvent, make_highlight_id
 from serving.common.inference import PredictRequest, PredictResponse, SegmentScore
 from serving.common.storage import create_s3_client
 from serving.common.stt import STTRequest, STTResponse, TranscriptSegment
@@ -97,22 +98,51 @@ def test_align_drops_one_invalid_segment_and_preserves_valid_sibling(start, end,
     aligned = merger.align_chunk_segments(JOB, 1, 25, 55, [transcript(start, end, text), transcript(8, 9, "keep")])
     assert [(item.start_sec, item.end_sec, item.text) for item in aligned] == [(33, 34, "keep")]
 
-def test_adr007_emits_at_scored_frontier_without_successor():
+def test_adr007_holds_candidate_until_late_segment_can_merge():
     merger = spark_api("transcript_merger")
     decoder = spark_api("interval_decoder")
     state = decoder.JobStreamState(job_id=JOB)
-    config = decoder.DecoderConfig(window_segments=2, window_stride=2, merge_gap_sec=10)
+    config = decoder.DecoderConfig(window_segments=2, window_stride=2, chunk_overlap_sec=5, merge_gap_sec=10)
+    predictor = WindowScores([{0: 0.9, 1: 0.1}, {2: 0.9}])
+    first = chunk(merger, 0, [transcript(10, 16, "positive"), transcript(17, 30, "negative")], total=2)
+    last = chunk(merger, 1, [transcript(0, 7, "late positive")], total=2)
+
+    interim = state.ingest_chunks([first], predictor, config)
+
+    assert predictor.calls == [(0, 1)]
+    assert [(batch.is_final_batch, batch.finalized_until_sec, batch.total_highlights_emitted) for batch in interim] == [
+        (False, 25, 0),
+    ]
+    assert interim[0].highlights == ()
+
+    final = state.ingest_chunks([last], predictor, config)
+
+    assert predictor.calls == [(0, 1), (2,)]
+    assert [(batch.is_final_batch, batch.finalized_until_sec, batch.total_highlights_emitted) for batch in final] == [
+        (True, 55, 1),
+    ]
+    assert [(item.start_sec, item.end_sec, item.highlight_id) for item in final[0].highlights] == [
+        (10, 32, make_highlight_id(JOB, 10, 32)),
+    ]
+
+def test_adr007_emits_at_late_merge_safe_frontier_without_successor():
+    merger = spark_api("transcript_merger")
+    decoder = spark_api("interval_decoder")
+    state = decoder.JobStreamState(job_id=JOB)
+    config = decoder.DecoderConfig(
+        window_segments=2, window_stride=2, chunk_overlap_sec=5, merge_gap_sec=10, min_duration_sec=5,
+    )
     predictor = WindowScores([{0: 0.9, 1: 0.1}])
-    first = chunk(merger, 0, [transcript(10, 16, "positive"), transcript(17, 30, "negative")])
+    first = chunk(merger, 0, [transcript(8, 14, "positive"), transcript(17, 30, "negative")], total=2)
 
     batches = state.ingest_chunks([first], predictor, config)
 
     assert predictor.calls == [(0, 1)]
     assert [(batch.is_final_batch, batch.finalized_until_sec, batch.total_highlights_emitted) for batch in batches] == [
-        (False, 30, 1),
+        (False, 25, 1),
     ]
     assert [(item.start_sec, item.end_sec, item.highlight_id) for item in batches[0].highlights] == [
-        (10, 16, make_highlight_id(JOB, 10, 16)),
+        (8, 14, make_highlight_id(JOB, 8, 14)),
     ]
 
 def wide_seam_chunks(merger):
@@ -122,6 +152,7 @@ def wide_seam_chunks(merger):
     last = merger.ChunkTranscript(
         job_id=JOB, chunk_index=1, total_chunks=2, is_last_chunk=True,
         chunk_start_sec=20, chunk_end_sec=50, overlap_sec=10,
+        audio_minio_uri=f"s3://highlight-lake/chunks/{JOB}/chunk-000001.flac",
         segments=tuple(merger.align_chunk_segments(JOB, 1, 20, 50, [
             transcript(4, 8, "later copy"), transcript(15, 22, "closing"),
         ])),
@@ -162,8 +193,55 @@ def test_successor_cannot_exceed_configured_overlap():
     merger = spark_api("transcript_merger")
     decoder = spark_api("interval_decoder")
     config = decoder.DecoderConfig(chunk_overlap_sec=9)
-    with pytest.raises(ValueError, match="successor exceeds the configured chunk overlap"):
-        decoder.JobStreamState(job_id=JOB).ingest_chunks(wide_seam_chunks(merger), WindowScores(), config)
+    first, successor = wide_seam_chunks(merger)
+    state = decoder.JobStreamState(job_id=JOB)
+    predictor = WindowScores()
+    before = state.to_json()
+
+    with pytest.raises(decoder.ChunkGeometryError, match="successor exceeds the configured chunk overlap") as error:
+        state.ingest_chunks([first, successor], predictor, config)
+
+    assert error.value.chunk == successor
+    assert state.to_json() == before
+    assert predictor.calls == []
+
+def test_sink_quarantines_previously_transcribed_geometry_failure_with_claim_check():
+    sinks = spark_api("sinks")
+    merger = spark_api("transcript_merger")
+    decoder = spark_api("interval_decoder")
+    engine = MagicMock()
+    transaction = engine.begin.return_value.__enter__.return_value
+    transaction.execute.return_value.scalar_one_or_none.return_value = f"s3://highlight-lake/uploads/{JOB}/video.mp4"
+    _, successor = wide_seam_chunks(merger)
+    transaction.execute.return_value.__iter__.return_value = [
+        SimpleNamespace(chunk_index=successor.chunk_index, status="TRANSCRIBED"),
+    ]
+    storage = Mock()
+    producer = Mock()
+    producer.flush.return_value = 0
+    settings = Settings(_env_file=None)
+    writer = sinks.SparkSinkWriter(settings, engine=engine, s3_client=storage, producer=producer)
+    failure = decoder.ChunkGeometryError(successor)
+    tombstone = {
+        **asdict(successor), "segments": (), "failed": True,
+        "error_code": "CHUNK_OVERLAP_EXCEEDS_CONFIG", "error_message": str(failure),
+    }
+
+    counts = writer.write_batch(0, [{"kind": "chunk", "payload": tombstone}])
+
+    assert counts == {"batch_id": 0, "jobs": 1, "highlights_ready": 0, "dlq": 1}
+    assert [
+        call.args[1]["status"] for call in transaction.execute.call_args_list
+        if "INSERT INTO video_chunks" in str(call.args[0])
+    ] == ["FAILED"]
+    storage.put_object.assert_not_called()
+    producer.produce.assert_called_once()
+    assert producer.produce.call_args.args == (settings.kafka_topic_dlq,)
+    dlq = PipelineDlqEvent.model_validate_json(producer.produce.call_args.kwargs["value"])
+    assert (dlq.job_id, dlq.chunk_index, dlq.stage, dlq.error_code, dlq.original_payload) == (
+        JOB, successor.chunk_index, "stateful_decode", "CHUNK_OVERLAP_EXCEEDS_CONFIG",
+        {"audio_minio_uri": successor.audio_minio_uri},
+    )
 
 def test_sink_hot_path_persists_incremental_event_without_canonical_snapshot_reads():
     sinks = spark_api("sinks")
@@ -423,6 +501,22 @@ def test_runtime_config_has_isolated_defaults_and_overrides():
     )
     assert (overrides.starting_offsets, overrides.model_timeout_sec, overrides.model_max_retries) == ("latest", 1.5, 0)
 
+
+def test_spark_state_ttl_defaults_and_environment_overrides(monkeypatch):
+    runtime = spark_api("streaming_job").SparkRuntimeConfig
+    defaults = runtime.from_env({})
+    assert (defaults.completed_state_ttl_sec, defaults.stalled_state_ttl_sec) == (3600, 86400)
+
+    monkeypatch.setenv("SPARK_COMPLETED_STATE_TTL_SEC", "12")
+    monkeypatch.setenv("SPARK_STALLED_STATE_TTL_SEC", "90")
+    overrides = runtime.from_env()
+    assert (overrides.completed_state_ttl_sec, overrides.stalled_state_ttl_sec) == (12, 90)
+
+@pytest.mark.parametrize("name", ["SPARK_COMPLETED_STATE_TTL_SEC", "SPARK_STALLED_STATE_TTL_SEC"])
+def test_spark_state_ttl_requires_positive_values(name):
+    runtime = spark_api("streaming_job").SparkRuntimeConfig
+    with pytest.raises(ValueError, match="Spark state TTLs must be positive"):
+        runtime.from_env({name: "0"})
 
 def test_compose_uses_one_spark_image_and_persistent_checkpoints():
     services: dict[str, Any] = yaml.safe_load((ROOT / "serving/docker-compose.yml").read_text())["services"]
