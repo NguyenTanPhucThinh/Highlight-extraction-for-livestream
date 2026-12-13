@@ -67,7 +67,8 @@ Uses MinIO `Content-Length` as the authoritative `file_size_bytes` and commits t
 The committed `UPLOADED` row records the dispatch intent and is never deleted on publish failure.
 The first call returns `503` (`UPLOAD_PUBLISH_FAILED`) on definitive Kafka non-delivery or `503` (`UPLOAD_PUBLISH_TIMEOUT`) on uncertain delivery, while retaining the job in both cases.
 Repeat calls return `202 Accepted` with the existing job record without publishing again, including after an API restart or while the first publication is pending.
-The ingest worker retries one stale `UPLOADED` job per sweep, locking the row during publication and updating its timestamp only after Kafka acknowledgement.
+The ingest worker claims at most one stale `UPLOADED` job per sweep and commits its refreshed timestamp before publishing to Kafka.
+If publishing fails, the refreshed timestamp delays that job's next attempt for the recovery grace period so other stale jobs can proceed.
 `INGEST_UPLOAD_RECOVERY_INTERVAL_SEC` defaults to 5 seconds and `INGEST_UPLOAD_RECOVERY_GRACE_SEC` defaults to 15 seconds.
 Delayed delivery and recovery can produce multiple events with the same job key, but replay does not create duplicate chunks or metrics for a completed ingest.
 

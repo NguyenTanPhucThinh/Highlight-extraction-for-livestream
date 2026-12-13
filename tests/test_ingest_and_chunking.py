@@ -620,6 +620,57 @@ def test_recovery_claims_one_stale_job_per_tick_and_ignores_fresh_jobs(upload_st
     assert {key for _, key, _ in producer.messages} == {job_id.encode() for job_id in stale_ids}
     assert {topic for topic, _, _ in producer.messages} == {settings.kafka_topic_video_uploaded}
 
+def test_rejected_oldest_dispatch_backs_off_without_blocking_newer_intent(upload_stack, engine, settings, tmp_path,
+                                                                        monkeypatch):
+    client, store, producer = upload_stack
+    oldest_job, newer_job = [stage_recording(client, store, tmp_path) for _ in range(2)]
+    producer.unavailable = True
+    for job_id in (oldest_job, newer_job):
+        assert_problem(complete_upload(client, job_id), 503, "UPLOAD_PUBLISH_FAILED")
+    producer.unavailable = False
+    age_dispatch_intent(engine, oldest_job)
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE jobs SET updated_at = '2001-01-01 00:00:00' WHERE id = :job_id"),
+                           {"job_id": newer_job})
+
+    attempted_jobs = []
+    reject_oldest = True
+    original_produce = producer.produce
+
+    def selectively_reject(topic, *, key, value, on_delivery):
+        job_id = key.decode()
+        with engine.connect() as connection:
+            updated_at = connection.execute(text("SELECT updated_at FROM jobs WHERE id = :job_id"),
+                                            {"job_id": job_id}).scalar_one()
+            assert updated_at not in {"2000-01-01 00:00:00", "2001-01-01 00:00:00"}
+        attempted_jobs.append(job_id)
+        if job_id == oldest_job and reject_oldest:
+            on_delivery(KafkaError(KafkaError.MSG_SIZE_TOO_LARGE), None)
+        else:
+            original_produce(topic, key=key, value=value, on_delivery=on_delivery)
+
+    worker = IngestWorker(settings, db_engine=engine, s3_client=store, producer=producer,
+                          upload_recovery_grace_sec=60)
+    with monkeypatch.context() as patched:
+        patched.setattr(producer, "produce", selectively_reject)
+        assert not worker.recover_stale_uploads()
+        assert attempted_jobs == [oldest_job] and producer.messages == []
+        assert worker.recover_stale_uploads()
+        assert attempted_jobs == [oldest_job, newer_job]
+        assert not worker.recover_stale_uploads()
+        assert attempted_jobs == [oldest_job, newer_job]
+        assert {job["status"] for job in client.get("/api/v1/jobs").json()} == {"UPLOADED"}
+
+        reject_oldest = False
+        age_dispatch_intent(engine, oldest_job)
+        assert worker.recover_stale_uploads()
+        assert attempted_jobs == [oldest_job, newer_job, oldest_job]
+
+    assert [key.decode() for _, key, _ in producer.messages] == [newer_job, oldest_job]
+    for _, _, payload in list(producer.messages):
+        assert worker.process_message(payload)
+    assert {job["status"] for job in client.get("/api/v1/jobs").json()} == {"STREAMING"}
+
 def test_concurrent_completion_keeps_job_after_definitive_failure(upload_stack, engine, settings, tmp_path,
                                                                   monkeypatch):
     client, store, producer = upload_stack
@@ -693,8 +744,9 @@ def test_consumer_ticks_retry_recovery_after_transient_kafka_failure(upload_stac
             worker.stop()
         elif producer.unavailable and "Upload recovery sweep failed" in caplog.text:
             with engine.connect() as connection:
-                assert connection.execute(text("SELECT updated_at FROM jobs")).scalar_one() == "2000-01-01 00:00:00"
+                assert connection.execute(text("SELECT updated_at FROM jobs")).scalar_one() != "2000-01-01 00:00:00"
             producer.unavailable = False
+            age_dispatch_intent(engine, job_id)
         else:
             Event().wait(0.005)
         return None

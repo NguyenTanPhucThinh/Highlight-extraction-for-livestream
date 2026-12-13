@@ -62,13 +62,17 @@ _SET_FAILED = text("""
 """)
 _CHUNK_EXISTS = text("SELECT 1 FROM video_chunks WHERE job_id = :job_id AND chunk_index = :chunk_index")
 _CLAIM_STALE_UPLOAD = text("""
-    SELECT id AS job_id, source_filename, video_minio_uri, file_size_bytes
-    FROM jobs
-    WHERE status = 'UPLOADED' AND updated_at <= CURRENT_TIMESTAMP - make_interval(secs => :grace_sec)
-    ORDER BY updated_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
+    WITH stale_upload AS (
+        SELECT id FROM jobs
+        WHERE status = 'UPLOADED' AND updated_at <= CURRENT_TIMESTAMP - make_interval(secs => :grace_sec)
+        ORDER BY updated_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
+    )
+    UPDATE jobs SET updated_at = CURRENT_TIMESTAMP
+    FROM stale_upload WHERE jobs.id = stale_upload.id
+    RETURNING jobs.id AS job_id, jobs.source_filename, jobs.video_minio_uri, jobs.file_size_bytes
 """)
 _CLAIM_STALE_UPLOAD_SQLITE = text("""
-    UPDATE jobs SET updated_at = updated_at
+    UPDATE jobs SET updated_at = CURRENT_TIMESTAMP
     WHERE id = (
         SELECT id FROM jobs
         WHERE status = 'UPLOADED' AND julianday(updated_at) <= julianday('now') - :grace_sec / 86400.0
@@ -76,7 +80,6 @@ _CLAIM_STALE_UPLOAD_SQLITE = text("""
     )
     RETURNING id AS job_id, source_filename, video_minio_uri, file_size_bytes
 """)
-_TOUCH_UPLOAD = text("UPDATE jobs SET updated_at = CURRENT_TIMESTAMP WHERE id = :job_id")
 
 
 def _max_workers(override: int | None) -> int:
@@ -137,22 +140,21 @@ class IngestWorker:
         self._stopping = Event()
 
     def recover_stale_uploads(self) -> bool:
-        """Try one stale dispatch under a database lock, bounding each tick to one Kafka flush."""
+        """Commit one stale upload's retry lease before attempting publication."""
         try:
             with self.db_engine.begin() as connection:
                 claim = _CLAIM_STALE_UPLOAD_SQLITE if connection.dialect.name == "sqlite" else _CLAIM_STALE_UPLOAD
                 row = connection.execute(claim, {"grace_sec": self.upload_recovery_grace_sec}).mappings().one_or_none()
-                if row is None:
-                    return False
-                event = VideoUploadedEvent.model_validate({**row, "job_id": str(row["job_id"])})
-                publish_event(
-                    self.producer, self.settings.kafka_topic_video_uploaded,
-                    video_uploaded_key(event.job_id), event, flush=True,
-                )
-                connection.execute(_TOUCH_UPLOAD, {"job_id": event.job_id})
+            if row is None:
+                return False
+            event = VideoUploadedEvent.model_validate({**row, "job_id": str(row["job_id"])})
+            publish_event(
+                self.producer, self.settings.kafka_topic_video_uploaded,
+                video_uploaded_key(event.job_id), event, flush=True,
+            )
             return True
         except (SQLAlchemyError, KafkaException, BufferError, TimeoutError):
-            logger.warning("Upload recovery sweep failed; will retry on the next tick", exc_info=True)
+            logger.warning("Upload recovery sweep failed", exc_info=True)
             return False
 
     def _start_job(self, job_id: str) -> Literal["claimed", "settled", "missing"]:
