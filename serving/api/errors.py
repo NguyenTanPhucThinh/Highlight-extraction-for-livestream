@@ -7,6 +7,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException
 
 logger = logging.getLogger(__name__)
@@ -53,8 +54,15 @@ def register_error_handlers(app: FastAPI) -> None:
         return exc.response()
 
     @app.exception_handler(RequestValidationError)
-    async def handle_validation_error(_request: Request, _exc: RequestValidationError) -> JSONResponse:
-        return ApiError(400, "INVALID_VIDEO_FORMAT", "Provide valid MP4 upload metadata.").response()
+    async def handle_validation_error(request: Request, _exc: RequestValidationError) -> JSONResponse:
+        if request.url.path.startswith("/api/v1/uploads/"):
+            return ApiError(400, "INVALID_VIDEO_FORMAT", "Provide valid MP4 upload metadata.").response()
+        return ApiError(422, "VALIDATION_ERROR", "Provide valid path and query parameters.").response()
+
+    @app.exception_handler(SQLAlchemyError)
+    async def handle_database_error(_request: Request, exc: SQLAlchemyError) -> JSONResponse:
+        logger.warning("API database operation failed", exc_info=exc)
+        return ApiError(503, "DATABASE_UNAVAILABLE", "The database is unavailable.").response()
 
     @app.exception_handler(HTTPException)
     async def handle_http_error(_request: Request, exc: HTTPException) -> JSONResponse:

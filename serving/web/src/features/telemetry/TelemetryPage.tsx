@@ -1,0 +1,42 @@
+import { Gauge, RefreshCw } from 'lucide-react';
+import { useState } from 'react';
+import { dateLabel } from '../../shared/lib/format';
+import { Button } from '../../shared/ui/button';
+import { Card } from '../../shared/ui/card';
+import { KafkaLagGauge } from './KafkaLagGauge';
+import { LatencyPercentileChart } from './LatencyPercentileChart';
+import { ServiceHealthGrid } from './ServiceHealthGrid';
+import { ThroughputBarChart } from './ThroughputBarChart';
+import { useTelemetry } from './useTelemetry';
+
+export function TelemetryPage() {
+  const [minutes, setMinutes] = useState(60);
+  const [auto, setAuto] = useState(true);
+  const [revision, setRevision] = useState(0);
+  const { summary, health, summaryError, healthError } = useTelemetry(minutes, auto, revision);
+  return <div className="page-stack">
+    <div className="page-heading"><p className="eyebrow">SE363 observability</p><h1>System telemetry</h1>
+      <p className="mt-1 text-sm text-muted">Monitor pipeline performance and dependency health.</p></div>
+    <div className="flex flex-wrap items-center gap-3">
+      <label className="flex items-center gap-2 text-sm font-medium">Window
+        <select className="field" value={minutes} onChange={event => setMinutes(Number(event.target.value))}>
+          <option value={15}>15m</option><option value={60}>60m</option><option value={360}>6h</option><option value={1440}>24h</option>
+        </select>
+      </label>
+      <Button variant="outline" onClick={() => setRevision(value => value + 1)}><RefreshCw size={16} />Refresh</Button>
+      <label className="flex min-h-11 cursor-pointer items-center gap-2 text-sm text-muted"><input className="size-4 accent-accent" type="checkbox" checked={auto} onChange={event => setAuto(event.target.checked)} /> Auto-refresh (5s)</label>
+      {summary && <span className="text-xs text-muted sm:ml-auto">Updated <time dateTime={summary.generated_at}>{dateLabel(summary.generated_at)}</time></span>}
+    </div>
+    <ServiceHealthGrid health={health} error={healthError} />
+    {summaryError && <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-800">{summaryError}</p>}
+    {summary ? <>
+      <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+        <KafkaLagGauge summary={summary} />
+        <Card className="flex items-start justify-between gap-2"><div><h2>Audio throughput</h2>
+          <p className="numeric mt-1 text-2xl font-semibold">{summary.throughput_audio_min_per_wall_min.toFixed(2)}×</p>
+          <p className="text-xs text-muted">Audio minutes per wall-clock minute</p></div><Gauge size={20} aria-hidden="true" className="text-accent" /></Card>
+      </div>
+      <div className="grid min-w-0 gap-4 lg:grid-cols-2"><LatencyPercentileChart stages={summary.stage_latency_ms} /><ThroughputBarChart summary={summary} /></div>
+    </> : !summaryError && <p role="status" className="text-sm text-muted">Loading metrics…</p>}
+  </div>;
+}

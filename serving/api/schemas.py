@@ -71,3 +71,75 @@ class HealthResponse(BaseModel):
     """Process liveness for the initial API service."""
 
     status: Literal["ok"] = "ok"
+
+JobStatus = Literal["UPLOADED", "CHUNKING", "STREAMING", "CUTTING", "READY", "FAILED"]
+
+class ClipSummary(BaseModel):
+    clip_id: UUID
+    cut_mode: str
+    actual_start_sec: float
+    actual_end_sec: float
+    duration_sec: float
+    file_size_bytes: int
+    cut_latency_ms: int
+    stream_url: str
+    download_url: str
+
+class HighlightWithClip(BaseModel):
+    highlight_id: UUID
+    rank: int
+    start_sec: float
+    end_sec: float
+    confidence: float
+    label: str
+    model_version: str
+    batch_seq: int
+    clip: ClipSummary | None = None
+
+class TranscriptSegmentItem(BaseModel):
+    segment_index: int
+    chunk_index: int
+    start_sec: float
+    end_sec: float
+    text: str
+    confidence: float | None = None
+
+class JobDetail(JobSummary):
+    highlights: list[HighlightWithClip]
+    transcript_segments: list[TranscriptSegmentItem]
+
+class DeleteJobResponse(BaseModel):
+    job_id: UUID
+    deleted: bool = True
+    deleted_objects: int
+
+class StageLatencyStats(BaseModel):
+    p50: float
+    p95: float
+    avg: float
+    count: int
+
+class DeploymentModeStats(BaseModel):
+    total_samples: int = 0
+    stage_latency_ms: dict[str, StageLatencyStats] = Field(default_factory=dict)
+
+class TelemetrySummaryResponse(BaseModel):
+    window_minutes: int
+    active_jobs: int
+    completed_jobs: int
+    failed_jobs: int
+    kafka_consumer_lag: int | None
+    kafka_lag_source: Literal["broker", "metrics_fallback", "unavailable"]
+    throughput_audio_min_per_wall_min: float
+    stage_latency_ms: dict[str, StageLatencyStats]
+    deployment_mode_breakdown: dict[str, DeploymentModeStats]
+    generated_at: datetime
+
+class DependencyCheck(BaseModel):
+    status: Literal["ok", "error"]
+    latency_ms: float | None = None
+    detail: str | None = None
+
+class DetailedHealthResponse(BaseModel):
+    status: Literal["ok", "degraded"]
+    dependencies: dict[str, DependencyCheck]

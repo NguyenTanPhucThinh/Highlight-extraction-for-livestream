@@ -1,16 +1,72 @@
 """Broker clients, delivery, and idempotent topic initialization."""
 
+import logging
+import subprocess
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
+from threading import Lock
+from time import monotonic
 from typing import Any
 
-from confluent_kafka import Consumer, KafkaError, KafkaException, Message, Producer
+from confluent_kafka import (
+    Consumer,
+    KafkaError,
+    KafkaException,
+    Message,
+    Producer,
+)
 from confluent_kafka.admin import AdminClient, NewTopic
 
 from .config import Settings
 from .events import KafkaEventBase
 
 MAX_EVENT_BYTES = 64 * 1024
+_logger = logging.getLogger(__name__)
+_lag_lock = Lock()
+_lag_sample: tuple[tuple[Any, ...], float, int | None] | None = None
+
+def default_spark_lag_provider(_settings: Settings) -> int | None:
+    """Return None because Spark Structured Streaming checkpoints offsets instead of committing group offsets."""
+    return None
+
+
+def get_consumer_lag_total(settings: Settings, timeout_sec: float = 1.0) -> int | None:
+    """Share a short-lived lag sample across concurrent telemetry requests."""
+    global _lag_sample
+    groups = deployed_consumer_groups(settings)
+    key = (settings.kafka_bootstrap_servers, *[f"{group}={topic}" for group, topic in groups], timeout_sec)
+    with _lag_lock:
+        if _lag_sample is not None and _lag_sample[0] == key and monotonic() < _lag_sample[1]:
+            return _lag_sample[2]
+        lag = _run_lag_probe(settings.kafka_bootstrap_servers, groups, timeout_sec)
+        _lag_sample = (key, monotonic() + 1.0, lag)
+        return lag
+
+def deployed_consumer_groups(settings: Settings) -> tuple[tuple[str, str], ...]:
+    """Consumer groups whose committed offsets the runtime pipeline actually advances."""
+    return (
+        ("livestream-ingest", settings.kafka_topic_video_uploaded),
+        ("clip-cutter", settings.kafka_topic_highlights_ready),
+    )
+
+def _run_lag_probe(broker: str, groups: tuple[tuple[str, str], ...], timeout_sec: float) -> int | None:
+    """Isolate librdkafka so a native fault cannot terminate the API process."""
+    try:
+        command = [sys.executable, "-m", "serving.common.kafka_lag_probe", broker, str(timeout_sec)]
+        command.extend(f"{group_id}={topic_name}" for group_id, topic_name in groups)
+        result = subprocess.run(
+            command,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            timeout=3 * timeout_sec + 1, check=False,
+        )
+        if result.returncode:
+            _logger.warning("Kafka lag helper exited with status %d", result.returncode)
+            return None
+        value = result.stdout.strip()
+        return int(value) if value.isascii() and value.isdecimal() else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
 
 
 @dataclass(frozen=True)

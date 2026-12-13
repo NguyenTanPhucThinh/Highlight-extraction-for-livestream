@@ -1,0 +1,9 @@
+{
+  "compilerOptions": {
+    "target": "ES2022", "module": "ESNext", "moduleResolution": "bundler",
+    "strict": true, "noUnusedLocals": true, "noUnusedParameters": true,
+    "verbatimModuleSyntax": true, "noEmit": true, "skipLibCheck": true,
+    "types": ["node"], "tsBuildInfoFile": "./node_modules/.tmp/node.tsbuildinfo"
+  },
+  "include": ["*.config.ts", "e2e"]
+}

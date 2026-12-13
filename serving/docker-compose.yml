@@ -26,6 +26,7 @@ x-app: &app
 services:
   postgres:
     image: postgres:16-alpine
+    command: ["postgres", "-c", "track_commit_timestamp=on"]
     mem_limit: 512m
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-highlight_db}
@@ -302,10 +303,17 @@ services:
     build:
       context: ..
       dockerfile: serving/web/Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
     environment:
       VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
     ports:
       - '127.0.0.1:5173:5173'
+    healthcheck:
+      test: [CMD, wget, -qO-, 'http://127.0.0.1:5173/health']
+      interval: 15s
+      timeout: 3s
+      retries: 3
 
 volumes:
   pg-data:

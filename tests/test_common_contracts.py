@@ -498,5 +498,9 @@ def test_compose_profiles_memory_healthchecks_and_wiring():
         svc = services[name]
         directory = {"spark-streaming": "spark", "model-service": "model_service"}.get(name, name)
         assert svc["profiles"] == (["web"] if name == "web" else ["app"])
-        assert svc["build"] == {"context": "..", "dockerfile": f"serving/{directory}/Dockerfile"}
+        build = {"context": "..", "dockerfile": f"serving/{directory}/Dockerfile"}
+        if name == "web":
+            build["args"] = {"VITE_API_BASE_URL": svc["environment"]["VITE_API_BASE_URL"]}
+            assert svc["healthcheck"]["test"][-1] == "http://127.0.0.1:5173/health"
+        assert svc["build"] == build
     assert services["ingest"]["depends_on"]["kafka-init"]["condition"] == "service_completed_successfully"

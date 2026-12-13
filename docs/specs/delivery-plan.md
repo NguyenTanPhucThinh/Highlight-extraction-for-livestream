@@ -30,9 +30,9 @@
 - [x] Implement `serving/cutter/` worker: consume incremental `livestream.highlights.ready` batches, run zero-edit FFmpeg `-c copy` (via presigned HTTP Range or per-job temp cache with keyframe fallback), upload clips to MinIO `clips/`, update PostgreSQL (`READY` only on `is_final_batch`), and emit incremental `livestream.clips.ready`.
 
 ## Phase 5: React/Vite Dashboard & Live SSE Telemetry
-- [ ] Implement FastAPI SSE job progress stream (`GET /api/v1/jobs/stream`), clip range streaming (`GET /api/v1/clips/{clip_id}/stream`), and SE363 telemetry query endpoints (`GET /api/v1/telemetry/summary`).
-- [ ] Scaffold `serving/web/` (React 19 + Vite + TypeScript + Tailwind + shadcn/ui + Recharts) per `ui-ux/screens-inventory.md` and `ui-ux/design-tokens.md`.
-- [ ] Add API contract tests, frontend Vitest tests, and Playwright E2E smoke tests.
+- [x] Implement FastAPI SSE job progress stream (`GET /api/v1/jobs/stream`), clip range streaming (`GET /api/v1/clips/{clip_id}/stream`), and SE363 telemetry query endpoints (`GET /api/v1/telemetry/summary`).
+- [x] Build `serving/web/` (React 19 + Vite + TypeScript + Tailwind + shadcn/ui + Recharts) per `ui-ux/screens-inventory.md` and `ui-ux/design-tokens.md`.
+- [x] Add API contract tests, frontend Vitest tests, and Playwright E2E smoke tests.
 
 ## Phase 6: SE363 Benchmarks & VPS Scale-Out Verification
 - [ ] Run multi-video concurrency benchmarks (`1`, `3`, `5` parallel recorded videos).

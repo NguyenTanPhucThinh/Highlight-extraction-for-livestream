@@ -140,6 +140,21 @@ def unconfirmed_upload_tagging() -> str:
     """Return the value to sign as PutObject Tagging and send as x-amz-tagging."""
     return urlencode({UNCONFIRMED_UPLOAD_TAG_KEY: UNCONFIRMED_UPLOAD_TAG_VALUE})
 
+def delete_job_objects(s3_client: Any, bucket: str, job_id: str | UUID) -> int:
+    """Delete all objects belonging to a job, failing on any partial S3 error."""
+    job_key = validate_uuid_str(job_id)
+    paginator = s3_client.get_paginator("list_objects_v2")
+    deleted = 0
+    for namespace in ("uploads", "chunks", "transcripts", "clips"):
+        for page in paginator.paginate(Bucket=bucket, Prefix=f"{namespace}/{job_key}/"):
+            objects = [{"Key": entry["Key"]} for entry in page.get("Contents", [])]
+            if objects:
+                result = s3_client.delete_objects(Bucket=bucket, Delete={"Objects": objects, "Quiet": True})
+                if result.get("Errors"):
+                    raise OSError("Job object deletion was incomplete")
+                deleted += len(objects)
+    return deleted
+
 
 def mark_upload_confirmed(s3_client: Any, bucket: str, job_id: str | UUID) -> None:
     """Remove the expiry marker from a verified upload, preserving its other tags."""
