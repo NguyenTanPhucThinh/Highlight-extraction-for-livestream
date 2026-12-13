@@ -731,18 +731,20 @@ def test_sse_emits_non_final_clip_without_updating_job_row(stack):
 
     async def insert_clip_while_blocked():
         assert await asyncio.to_thread(entered.wait, 3)
-        insert_clip(engine, settings, store, job, highlight)
+        clip_id = insert_clip(engine, settings, store, job, highlight)
         release.set()
+        return clip_id
 
     async def run():
         inserter = asyncio.create_task(insert_clip_while_blocked())
         try:
             async with open_sse(app(kafka_consumer_factory=offline)) as frame:
-                await inserter
+                clip_id = await inserter
                 payload = await frame("job.clips_updated")
                 assert payload["job_id"] == job
                 assert payload["status"] == "STREAMING"
                 assert payload["clip_count"] == 1
+                assert (payload["batch_seq"], payload["new_clip_ids"]) == (0, [clip_id])
         finally:
             release.set()
             await inserter
