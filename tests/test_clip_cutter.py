@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -83,6 +84,7 @@ class LocalStore:
     download_paths: list[Path] = field(default_factory=list)
     upload_paths: list[Path] = field(default_factory=list)
     clips: dict[str, bytes] = field(default_factory=dict)
+    range_gate: tuple[Event, Event] | None = None
 
     def generate_presigned_url(self, operation: str, *, Params: dict[str, str], ExpiresIn: int) -> str:
         self.presign_calls.append((operation, Params, ExpiresIn))
@@ -106,6 +108,7 @@ class LocalStore:
 def range_store(source_video: Path) -> Iterator[tuple[LocalStore, list[str | None]]]:
     body = source_video.read_bytes()
     ranges: list[str | None] = []
+    store = LocalStore(body)
 
     class RangeHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -120,6 +123,12 @@ def range_store(source_video: Path) -> Iterator[tuple[LocalStore, list[str | Non
             if start > end:
                 self.send_error(416)
                 return
+            if store.range_gate is not None:
+                requested, release = store.range_gate
+                requested.set()
+                if not release.wait(timeout=15):
+                    self.send_error(504)
+                    return
             self.send_response(206)
             self.send_header("Content-Length", str(end - start + 1))
             self.send_header("Content-Range", f"bytes {start}-{end}/{len(body)}")
@@ -136,9 +145,9 @@ def range_store(source_video: Path) -> Iterator[tuple[LocalStore, list[str | Non
     with ThreadingHTTPServer(("127.0.0.1", 0), RangeHandler) as server:
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         thread.start()
-        url = f"http://127.0.0.1:{server.server_port}/video.mp4?signature=local-fixture"
+        store.url = f"http://127.0.0.1:{server.server_port}/video.mp4?signature=local-fixture"
         try:
-            yield LocalStore(body, url=url), ranges
+            yield store, ranges
         finally:
             server.shutdown()
             thread.join()
@@ -592,24 +601,19 @@ def test_mismatched_source_is_rejected_before_any_media_access(engine, source_vi
 
 
 @pytest.mark.parametrize("callback", ["on_revoke", "on_lost"])
-def test_rebalance_fences_inflight_real_cut(engine, source_video, tmp_path, monkeypatch, callback) -> None:
+def test_rebalance_fences_inflight_real_cut(engine, source_video, range_store, tmp_path, monkeypatch, callback) -> None:
     old_consumer = Mock()
-    old_store = LocalStore(source_video.read_bytes(), url=str(source_video))
+    old_store, ranges = range_store
     replacement_store = LocalStore(source_video.read_bytes(), url=str(source_video))
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
     old = _make_worker(engine, old_store, tmp_path / "old", consumer=old_consumer)
     replacement = _make_worker(engine, replacement_store, tmp_path / "replacement")
     job_id = _seed_job(engine)
     initial = _batch(old, job_id, (0.0, 2.0))
     cut_waiting, revoked, release = Event(), Event(), Event()
-    real_cut = old._cut_source
-
-    def hold_cut(*args):
-        cut = real_cut(*args)
-        cut_waiting.set()
-        assert release.wait(timeout=10)
-        return cut
-
-    monkeypatch.setattr(old, "_cut_source", hold_cut)
+    old_store.range_gate = cut_waiting, release
     message = Mock()
     message.error.return_value = None
     message.topic.return_value = old.settings.kafka_topic_highlights_ready
@@ -634,15 +638,25 @@ def test_rebalance_fences_inflight_real_cut(engine, source_video, tmp_path, monk
         old_run = executor.submit(old.run_forever)
         try:
             assert revoked.wait(timeout=5)
+            original_scratch = list(scratch.iterdir())
+            assert original_scratch and ranges == ["bytes=0-"]
             replay = replacement.process_highlights_ready(initial)
             assert replay and replay.status == "STREAMING"
             with engine.begin() as connection:
                 connection.execute(text("UPDATE jobs SET status = 'CUTTING', highlights_finalized = TRUE"))
             final = replacement.process_highlights_ready(_batch(replacement, job_id, sequence=1, total=1, final=True))
             assert final and final.status == "READY"
-        finally:
-            old.stop()
             release.set()
+            deadline = monotonic() + 5
+            while any(path.exists() for path in original_scratch) and monotonic() < deadline:
+                sleep(0.01)
+            assert not any(path.exists() for path in original_scratch)
+            assert not old_run.done()
+            assert not old_store.upload_paths and not old.producer.events
+            old_consumer.commit.assert_not_called()
+        finally:
+            release.set()
+            old.stop()
         old_run.result(timeout=5)
 
     assert not old_store.upload_paths and not old.producer.events
