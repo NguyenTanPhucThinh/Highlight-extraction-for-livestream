@@ -125,10 +125,11 @@ def _frame(event: str, payload: dict[str, Any]) -> str:
 
 async def stream_jobs(resources: ApiResources, relay: KafkaRelay) -> AsyncIterator[str]:
     """Send live deltas, using persisted counts and statuses to deduplicate the two sources."""
-    connected_at = datetime.now(UTC) - timedelta(seconds=1)
+    connected_at = datetime.now(UTC) - timedelta(seconds=2)
     previous: dict[str, dict[str, Any]] = {}
     clip_counts: dict[str, int] = {}
     acknowledged: dict[str, str] = {}
+    initial_frames: list[str] = []
     loop = asyncio.get_running_loop()
     next_poll = loop.time()
     next_ping = next_poll + 15
@@ -141,12 +142,17 @@ async def stream_jobs(resources: ApiResources, relay: KafkaRelay) -> AsyncIterat
         else:
             previous = {job_id: entry.payload for job_id, entry in baseline.items()}
             clip_counts = {job_id: entry.payload["clip_count"] for job_id, entry in baseline.items()}
-            acknowledged = {
-                job_id: entry.payload["status"] for job_id, entry in baseline.items()
-                if entry.payload["status"] in {"READY", "FAILED"}
-            }
+            for job_id, entry in baseline.items():
+                status = entry.payload["status"]
+                if status in {"READY", "FAILED"}:
+                    acknowledged[job_id] = status
+                    if entry.updated_at >= connected_at:
+                        event_name = "job.completed" if status == "READY" else "job.failed"
+                        initial_frames.append(_frame(event_name, entry.payload))
             initialized = True
         yield ": connected\n\n"
+        for frame in initial_frames:
+            yield frame
         while True:
             now = loop.time()
             if now >= next_poll:

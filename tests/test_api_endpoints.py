@@ -1,5 +1,6 @@
 import asyncio
 import json
+import threading
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
@@ -14,6 +15,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.exc import OperationalError
 
+from serving.api import sse
 from serving.api.main import create_app
 from serving.api.schemas import DependencyCheck
 from serving.common.config import Settings
@@ -515,5 +517,59 @@ def test_sse_replays_terminal_transition_after_delayed_snapshot(stack, status, e
             database_available = True
             payload = await frame(event_name)
             assert payload["job_id"] == job and payload["status"] == status
+
+    asyncio.run(run())
+
+
+def test_sse_emits_terminal_transitions_during_blocked_initial_snapshot(stack, monkeypatch):
+    engine, _, _, app = stack
+    pre_streaming = insert_job(engine)
+    pre_ready = insert_job(engine, "READY")
+    ready_job = insert_job(engine)
+    failed_job = insert_job(engine)
+    real_snapshot = sse._snapshot
+    entered = threading.Event()
+    release = threading.Event()
+    calls = 0
+
+    def blocking_snapshot(resources):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            assert release.wait(timeout=3)
+        return real_snapshot(resources)
+
+    monkeypatch.setattr(sse, "_snapshot", blocking_snapshot)
+
+    def offline(*_args, **_kwargs):
+        raise KafkaException("broker offline")
+
+    async def induce_transitions():
+        assert await asyncio.to_thread(entered.wait, 3)
+        now = datetime.now(UTC).isoformat()
+        with engine.begin() as connection:
+            connection.execute(text("""
+                UPDATE jobs SET status = 'READY', completed_at = :at, updated_at = :at WHERE id = :id
+            """), {"at": now, "id": ready_job})
+            connection.execute(text("""
+                UPDATE jobs SET status = 'FAILED', error_message = 'worker failed',
+                                completed_at = :at, updated_at = :at WHERE id = :id
+            """), {"at": now, "id": failed_job})
+        release.set()
+
+    async def run():
+        updater = asyncio.create_task(induce_transitions())
+        try:
+            async with open_sse(app(kafka_consumer_factory=offline)) as frame:
+                await updater
+                completed = await frame("job.completed")
+                failed = await frame("job.failed")
+                assert completed["job_id"] == ready_job and completed["status"] == "READY"
+                assert failed["job_id"] == failed_job and failed["status"] == "FAILED"
+                assert pre_streaming != ready_job and pre_ready != ready_job
+        finally:
+            release.set()
+            await updater
 
     asyncio.run(run())
