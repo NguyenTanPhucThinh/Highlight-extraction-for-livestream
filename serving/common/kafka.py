@@ -26,6 +26,11 @@ _logger = logging.getLogger(__name__)
 _lag_lock = Lock()
 _lag_sample: tuple[tuple[Any, ...], float, int | None] | None = None
 
+def default_spark_lag_provider(_settings: Settings) -> int | None:
+    """Return None because Spark Structured Streaming checkpoints offsets instead of committing group offsets."""
+    return None
+
+
 def get_consumer_lag_total(settings: Settings, timeout_sec: float = 1.0) -> int | None:
     """Share a short-lived lag sample across concurrent telemetry requests."""
     global _lag_sample

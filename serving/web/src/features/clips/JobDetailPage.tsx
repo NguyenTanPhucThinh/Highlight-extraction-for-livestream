@@ -36,11 +36,13 @@ function useJobDetail(jobId: string, revision: number) {
     try {
       do {
         queuedRef.current = false;
-        const result = await api.job(jobId, controller.signal);
-        if (!controller.signal.aborted) { setJob(result); setError(''); }
+        try {
+          const result = await api.job(jobId, controller.signal);
+          if (!controller.signal.aborted) { setJob(result); setError(''); }
+        } catch (reason) {
+          if (!controller.signal.aborted) setError(errorMessage(reason));
+        }
       } while (queuedRef.current && !controller.signal.aborted);
-    } catch (reason) {
-      if (!controller.signal.aborted) setError(errorMessage(reason));
     } finally {
       inFlightRef.current = false;
     }

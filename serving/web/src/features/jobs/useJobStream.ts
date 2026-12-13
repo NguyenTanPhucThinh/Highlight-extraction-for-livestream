@@ -3,20 +3,29 @@ import { apiUrl } from '../../shared/api/client';
 
 const events = ['job.progress', 'job.clips_updated', 'job.completed', 'job.failed'];
 
-export function useJobStream(onChange: (jobIds: string[]) => void) {
+export interface StreamChange {
+  jobIds: string[];
+  globalSync: boolean;
+}
+
+export function useJobStream(onChange: (change: StreamChange) => void) {
   const [connection, setConnection] = useState<'connecting' | 'live' | 'polling'>('connecting');
   useEffect(() => {
     const source = new EventSource(apiUrl('/api/v1/jobs/stream'));
     let pending: number | undefined;
     let polling: number | undefined;
     const queued = new Set<string>();
+    let globalSync = false;
     function refresh(jobId?: string) {
       if (jobId) queued.add(jobId);
+      else globalSync = true;
       if (pending !== undefined) return;
       pending = window.setTimeout(() => {
         pending = undefined;
-        onChange([...queued]);
+        const change: StreamChange = { jobIds: [...queued], globalSync };
         queued.clear();
+        globalSync = false;
+        onChange(change);
       }, 100);
     }
     function onEvent(event: Event) {

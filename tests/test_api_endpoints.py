@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.exc import OperationalError
 
+from serving.api import sse
 from serving.api.main import create_app
 from serving.api.schemas import DependencyCheck
 from serving.common.config import Settings
@@ -331,8 +332,15 @@ def test_telemetry_summary_and_lag_fallback(stack):
     def offline(_settings):
         raise KafkaException("broker offline")
 
-    for provider, lag, source in [(lambda _: 4, 4, "broker"), (offline, 7, "metrics_fallback")]:
-        with TestClient(app(kafka_lag_provider=provider)) as client:
+    for spark_provider, edge_provider, lag, source, edge_lag in [
+        (lambda _: 4, lambda _: 2, 4, "broker", 2),
+        (None, lambda _: 0, 7, "metrics_fallback", 0),
+        (offline, offline, 7, "metrics_fallback", None),
+    ]:
+        kwargs = {"edge_lag_provider": edge_provider}
+        if spark_provider is not None:
+            kwargs["kafka_lag_provider"] = spark_provider
+        with TestClient(app(**kwargs)) as client:
             response = client.get("/api/v1/telemetry/summary?window_minutes=1")
             assert response.status_code == 200
             summary = response.json()
@@ -344,11 +352,22 @@ def test_telemetry_summary_and_lag_fallback(stack):
             assert summary["deployment_mode_breakdown"]["served_ai"]["total_samples"] == 2
             assert summary["deployment_mode_breakdown"]["embedded_ai"]["stage_latency_ms"]["stt_api"]["p95"] == 30
             assert (summary["kafka_consumer_lag"], summary["kafka_lag_source"]) == (lag, source)
+            assert summary["edge_consumer_lag"] == edge_lag
+    with engine.begin() as connection:
+        connection.execute(text("""
+            INSERT INTO pipeline_metrics (job_id, stage, deployment_mode, duration_ms, kafka_lag, recorded_at)
+            VALUES (:job, 'spark_microbatch', 'served_ai', 50, 12, :at)
+        """), {"job": active, "at": stamp})
+    with TestClient(app(edge_lag_provider=lambda _: 0)) as client:
+        summary = client.get("/api/v1/telemetry/summary?window_minutes=1").json()
+        assert (summary["kafka_consumer_lag"], summary["kafka_lag_source"]) == (12, "metrics_fallback")
+        assert summary["edge_consumer_lag"] == 0
     with engine.begin() as connection:
         connection.execute(text("UPDATE pipeline_metrics SET kafka_lag = NULL"))
-    with TestClient(app(kafka_lag_provider=offline)) as client:
+    with TestClient(app(kafka_lag_provider=offline, edge_lag_provider=lambda _: 0)) as client:
         summary = client.get("/api/v1/telemetry/summary").json()
         assert (summary["kafka_consumer_lag"], summary["kafka_lag_source"]) == (None, "unavailable")
+        assert summary["edge_consumer_lag"] == 0
 
 
 @pytest.mark.parametrize("degraded", [False, True])
@@ -464,15 +483,25 @@ def test_sse_relays_committed_kafka_batches(stack):
     asyncio.run(run())
 
 
-def test_sse_reconciles_postgres_deltas_without_kafka(stack):
+def test_sse_reconciles_postgres_deltas_without_kafka(stack, monkeypatch):
     engine, settings, store, app = stack
     job = insert_job(engine)
+    reconciled = threading.Event()
+    real_reconcile = sse._reconcile_snapshot
+
+    def track_baseline(*args, **kwargs):
+        frames = real_reconcile(*args, **kwargs)
+        reconciled.set()
+        return frames
+
+    monkeypatch.setattr(sse, "_reconcile_snapshot", track_baseline)
 
     def offline(*_args, **_kwargs):
         raise KafkaException("broker offline")
 
     async def run():
         async with open_sse(app(kafka_consumer_factory=offline)) as frame:
+            assert await asyncio.to_thread(reconciled.wait, 3)
             with engine.begin() as connection:
                 connection.execute(text("UPDATE jobs SET processed_chunks = 2 WHERE id = :id"), {"id": job})
             assert (await frame("job.progress"))["processed_chunks"] == 2
@@ -508,6 +537,10 @@ def test_sse_replays_terminal_transition_after_delayed_snapshot(stack, status, e
     async def run():
         nonlocal database_available
         async with open_sse(app(kafka_consumer_factory=offline)) as frame:
+            for _ in range(50):
+                if failed_reads > 0:
+                    break
+                await asyncio.sleep(0.01)
             assert failed_reads > 0
             with engine.begin() as connection:
                 connection.execute(text("""
@@ -565,3 +598,97 @@ def test_sse_emits_terminal_transitions_during_blocked_initial_snapshot(stack):
             await updater
 
     asyncio.run(run())
+
+
+def test_sse_connects_and_delivers_kafka_while_initial_snapshot_blocked(stack):
+    engine, _, _, app = stack
+    job = insert_job(engine)
+    clip = str(uuid4())
+    consumer = KafkaConsumer()
+    entered = threading.Event()
+    release = threading.Event()
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def block_first_read(_connection, _cursor, statement, _parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT") and not entered.is_set():
+            entered.set()
+            assert release.wait(timeout=3)
+
+    async def run():
+        async with open_sse(app(kafka_consumer_factory=lambda *_args, **_kwargs: consumer)) as frame:
+            assert await asyncio.to_thread(entered.wait, 3)
+            consumer.messages.put(KafkaMessage(ClipsReadyEvent(
+                job_id=job, batch_seq=1, is_final_batch=False, status="STREAMING", clip_count=1, new_clip_ids=[clip],
+            )))
+            assert (await frame("job.clips_updated"))["new_clip_ids"] == [clip]
+            with engine.begin() as connection:
+                connection.execute(text("""
+                    UPDATE jobs SET status = 'READY', updated_at = :at WHERE id = :id
+                """), {"at": datetime.now(UTC).isoformat(), "id": job})
+            release.set()
+            assert (await frame("job.completed"))["job_id"] == job
+
+    try:
+        asyncio.run(run())
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize(("status", "event_name"), [("READY", "job.completed"), ("FAILED", "job.failed")])
+def test_sse_emits_old_timestamp_terminal_transition_and_mvcc_visibility(stack, status, event_name):
+    engine, _, _, app = stack
+    job = insert_job(engine)
+    database_available = False
+    failed_reads = 0
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def delay_reads(_connection, _cursor, statement, parameters, _context, _executemany):
+        nonlocal failed_reads
+        if not database_available and statement.lstrip().upper().startswith("SELECT"):
+            failed_reads += 1
+            raise OperationalError(statement, parameters, RuntimeError("database is restarting"))
+
+    def offline(*_args, **_kwargs):
+        raise KafkaException("broker offline")
+
+    async def run():
+        nonlocal database_available
+        async with open_sse(app(kafka_consumer_factory=offline)) as frame:
+            for _ in range(50):
+                if failed_reads > 0:
+                    break
+                await asyncio.sleep(0.01)
+            assert failed_reads > 0
+            old_stamp = (datetime.now(UTC) - timedelta(seconds=60)).isoformat()
+            with engine.begin() as connection:
+                connection.execute(text("""
+                    UPDATE jobs SET status = :status, completed_at = :at, updated_at = :at WHERE id = :id
+                """), {"status": status, "at": old_stamp, "id": job})
+            database_available = True
+            payload = await frame(event_name)
+            assert payload["job_id"] == job and payload["status"] == status
+
+    asyncio.run(run())
+
+    pre_ready = insert_job(engine, "READY")
+    committed_id = insert_job(engine, status)
+    old_time = datetime.now(UTC) - timedelta(seconds=60)
+    frames = sse._reconcile_snapshot(
+        {
+            pre_ready: sse._Snapshot(
+                payload={"job_id": pre_ready, "status": "READY", "clip_count": 0},
+                updated_at=old_time, committed_after_connect=False,
+            ),
+            committed_id: sse._Snapshot(
+                payload={"job_id": committed_id, "status": status, "clip_count": 0},
+                updated_at=old_time, committed_after_connect=True,
+            ),
+        },
+        {}, {}, {},
+        initialized=False, initial_poll_failed=False, connected_at=datetime.now(UTC),
+    )
+    assert len(frames) == 1
+    assert frames[0].startswith(f"event: {event_name}\n")
+    assert committed_id in frames[0]
+    assert "pg_visible_in_snapshot" in sse._PG_SNAPSHOT.text
+    assert "pg_current_snapshot" in sse._CONNECT_SNAPSHOT.text

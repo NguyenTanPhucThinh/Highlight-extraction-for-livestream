@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { Route, Routes } from 'react-router-dom';
 import { JobDetailPage } from './features/clips/JobDetailPage';
 import { WorkspacePage } from './features/jobs/WorkspacePage';
-import { useJobStream } from './features/jobs/useJobStream';
+import { useJobStream, type StreamChange } from './features/jobs/useJobStream';
 import { useParallelUpload } from './features/uploads/useParallelUpload';
 import { AppShell } from './shared/layout/AppShell';
 import { api } from './shared/api/client';
@@ -16,12 +16,10 @@ export function App() {
   const [jobRevisions, setJobRevisions] = useState<Record<string, number>>({});
   const [apiStatus, setApiStatus] = useState('Checking API');
   const onUploaded = useCallback(() => setUploadRevision(value => value + 1), []);
-  const onStreamChange = useCallback((jobIds: string[]) => {
+  const onStreamChange = useCallback(({ jobIds, globalSync }: StreamChange) => {
     setListRevision(value => value + 1);
-    if (!jobIds.length) {
-      setSyncRevision(value => value + 1);
-      return;
-    }
+    if (globalSync) setSyncRevision(value => value + 1);
+    if (!jobIds.length) return;
     setJobRevisions(current => {
       const next = { ...current };
       for (const jobId of jobIds) next[jobId] = (next[jobId] ?? 0) + 1;

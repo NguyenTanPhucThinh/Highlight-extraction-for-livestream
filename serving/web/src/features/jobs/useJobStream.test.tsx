@@ -19,13 +19,13 @@ it('tracks the connection, reports changed job ids, batches events, and closes o
   expect(result.current).toBe('connecting');
   act(() => { source.onopen(); vi.advanceTimersByTime(100); });
   expect(result.current).toBe('live');
-  expect(refresh).toHaveBeenLastCalledWith([]);
+  expect(refresh).toHaveBeenLastCalledWith({ jobIds: [], globalSync: true });
   act(() => {
     source.dispatchEvent(new MessageEvent('job.progress', { data: '{' }));
     source.dispatchEvent(new MessageEvent('job.failed', { data: '{"job_id":"other"}' }));
     vi.advanceTimersByTime(100);
   });
-  expect(refresh).toHaveBeenLastCalledWith(['other']);
+  expect(refresh).toHaveBeenLastCalledWith({ jobIds: ['other'], globalSync: false });
   act(() => {
     for (const type of ['job.progress', 'job.clips_updated', 'job.completed']) {
       source.dispatchEvent(new MessageEvent(type, { data: '{"job_id":"tracked"}' }));
@@ -33,12 +33,19 @@ it('tracks the connection, reports changed job ids, batches events, and closes o
     source.dispatchEvent(new MessageEvent('job.failed', { data: '{"job_id":"second"}' }));
     vi.advanceTimersByTime(100);
   });
-  expect(refresh).toHaveBeenLastCalledWith(['tracked', 'second']);
+  expect(refresh).toHaveBeenLastCalledWith({ jobIds: ['tracked', 'second'], globalSync: false });
+  act(() => {
+    source.onopen();
+    source.dispatchEvent(new MessageEvent('job.progress', { data: '{"job_id":"other"}' }));
+    vi.advanceTimersByTime(100);
+  });
+  expect(refresh).toHaveBeenLastCalledWith({ jobIds: ['other'], globalSync: true });
   act(() => { source.onerror(); vi.advanceTimersByTime(100); });
   expect(result.current).toBe('polling');
   const afterError = refresh.mock.calls.length;
   act(() => { vi.advanceTimersByTime(5100); });
   expect(refresh.mock.calls.length).toBeGreaterThan(afterError);
+  expect(refresh).toHaveBeenLastCalledWith({ jobIds: [], globalSync: true });
   act(() => { source.onopen(); vi.advanceTimersByTime(100); });
   expect(result.current).toBe('live');
   unmount();

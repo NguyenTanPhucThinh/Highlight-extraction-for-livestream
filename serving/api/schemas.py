@@ -130,6 +130,7 @@ class TelemetrySummaryResponse(BaseModel):
     failed_jobs: int
     kafka_consumer_lag: int | None
     kafka_lag_source: Literal["broker", "metrics_fallback", "unavailable"]
+    edge_consumer_lag: int | None = None
     throughput_audio_min_per_wall_min: float
     stage_latency_ms: dict[str, StageLatencyStats]
     deployment_mode_breakdown: dict[str, DeploymentModeStats]
