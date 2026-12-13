@@ -4,13 +4,14 @@ import json
 import logging
 import os
 import signal
+from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, Lock
 from time import monotonic
 from typing import Any
 from uuid import UUID, uuid4
@@ -18,7 +19,7 @@ from uuid import UUID, uuid4
 from botocore.exceptions import ClientError
 from confluent_kafka import KafkaException, Message, TopicPartition
 from pydantic import ValidationError
-from sqlalchemy import Connection, Engine, text
+from sqlalchemy import Connection, Engine, Row, text
 
 from serving.common.config import Settings, get_settings
 from serving.common.db import create_db_engine, insert_pipeline_metric, upsert_clip
@@ -41,7 +42,7 @@ from .ffmpeg_cut import (
 logger = logging.getLogger(__name__)
 _CACHE_SWEEP_INTERVAL_SEC = 60.0
 _UNKNOWN_JOB_ID = str(UUID(int=0))
-_JOB = "SELECT status, duration_sec, highlights_finalized FROM jobs WHERE id = :job_id"
+_JOB = "SELECT status, duration_sec, highlights_finalized, video_minio_uri FROM jobs WHERE id = :job_id"
 _CLIP_ID = text("SELECT id FROM clips WHERE highlight_id = :highlight_id")
 _CLIP_COUNT = text("SELECT COUNT(*) FROM clips WHERE job_id = :job_id")
 _READY = text("""
@@ -67,13 +68,44 @@ _UPSERT_CLIP_SQLITE = text("""
 
 
 @dataclass(frozen=True)
-class _StoredClip:
+class _PreparedClip:
     highlight_id: str
-    uri: str
     cut: CutResult
 
 
+class _SourceMismatch(CutterError):
+    """The event does not refer to the job's registered source."""
+
+
+class _PartitionRevoked(RuntimeError):
+    """The broker revoked ownership of this batch before it could finish."""
+
+
+class _PartitionLease:
+    """Fence a delivery independently of subsequent assignments of its partition."""
+
+    def __init__(self) -> None:
+        self._revoked = Event()
+        self._lock = Lock()
+
+    def revoke(self) -> None:
+        with self._lock:
+            self._revoked.set()
+
+    def check(self) -> None:
+        if self._revoked.is_set():
+            raise _PartitionRevoked("partition ownership ended")
+
+    @contextmanager
+    def fence(self) -> Iterator[None]:
+        with self._lock:
+            self.check()
+            yield
+
+
 def _permanent_error_code(error: CutterError) -> str:
+    if isinstance(error, _SourceMismatch):
+        return "SOURCE_URI_MISMATCH"
     if isinstance(error, CutTimeoutError):
         return "CUT_TIMEOUT"
     if isinstance(error, MediaProbeError):
@@ -147,31 +179,39 @@ class CutterWorker:
             self.cache.sweep_stale(active_job_ids={active_job_id} if active_job_id is not None else None)
             self._next_sweep = now + _CACHE_SWEEP_INTERVAL_SEC
 
-    def _publish_failure(self, job_id: str, code: str, message: str, video_uri: str | None = None) -> None:
+    def _publish_failure(
+        self, lease: _PartitionLease, job_id: str, code: str, message: str, video_uri: str | None = None,
+    ) -> None:
         logger.warning("Cutter rejected job %s (%s)", job_id, code)
         event = PipelineDlqEvent(
             job_id=job_id, stage="clip_cut", error_code=code, error_message=message,
             original_payload={"video_minio_uri": video_uri} if video_uri is not None else {},
         )
-        publish_event(self.producer, self.settings.kafka_topic_dlq, dlq_key(job_id), event, flush=True)
+        with lease.fence():
+            publish_event(self.producer, self.settings.kafka_topic_dlq, dlq_key(job_id), event, flush=True)
 
-    def _job_duration(self, event: HighlightsReadyEvent) -> float | None:
-        with self.db_engine.connect() as connection:
-            job = connection.execute(text(_JOB), {"job_id": event.job_id}).one_or_none()
+    def _job(self, connection: Connection, event: HighlightsReadyEvent, *, lock: bool = False) -> Row:
+        clause = " FOR UPDATE" if lock and connection.dialect.name == "postgresql" else ""
+        job = connection.execute(text(_JOB + clause), {"job_id": event.job_id}).one_or_none()
         if job is None:
             raise CutterError("highlight batch refers to an unknown job")
+        if job.video_minio_uri != event.video_minio_uri:
+            raise _SourceMismatch("batch source does not match the registered job video")
         if job.status == "FAILED":
             raise CutterError("job has already failed")
         if event.is_final_batch and not job.highlights_finalized:
             raise CutterError("final batch arrived before highlights were finalized")
-        return job.duration_sec
+        return job
 
-    def _cut_batch(self, event: HighlightsReadyEvent, duration_sec: float | None) -> list[_StoredClip]:
+    def _cut_batch(
+        self, event: HighlightsReadyEvent, duration_sec: float | None, scratch: Path, lease: _PartitionLease,
+    ) -> list[_PreparedClip]:
         source = None
         source_is_remote = False
-        stored: list[_StoredClip] = []
+        prepared: list[_PreparedClip] = []
         bucket, key = parse_s3_uri(event.video_minio_uri)
-        for highlight in event.highlights:
+        for index, highlight in enumerate(event.highlights):
+            lease.check()
             bounds = clamp_interval(highlight.start_sec, highlight.end_sec, duration_sec)
             if bounds is None:
                 continue
@@ -183,23 +223,18 @@ class CutterWorker:
                         "get_object", Params={"Bucket": bucket, "Key": key}, ExpiresIn=self.presigned_expiry_sec,
                     )
                     source_is_remote = True
-            with TemporaryDirectory(prefix="cutter-clip-") as scratch:
-                output_path = Path(scratch) / "clip.mp4"
-                try:
-                    cut = self._cut_source(source, output_path, bounds)
-                except CutterError:
-                    if not source_is_remote:
-                        raise
-                    source = str(self.cache.ensure_cached_video(self.s3_client, bucket, key, event.job_id))
-                    source_is_remote = False
-                    cut = self._cut_source(source, output_path, bounds)
-                clip_key = clip_object_key(event.job_id, highlight.highlight_id)
-                clip_bucket = self.settings.minio_bucket
-                self.s3_client.upload_file(
-                    str(output_path), clip_bucket, clip_key, ExtraArgs={"ContentType": "video/mp4"},
-                )
-                stored.append(_StoredClip(highlight.highlight_id, build_s3_uri(clip_bucket, clip_key), cut))
-        return stored
+            output_path = scratch / f"{index}.mp4"
+            try:
+                cut = self._cut_source(source, output_path, bounds)
+            except CutterError:
+                lease.check()
+                if not source_is_remote:
+                    raise
+                source = str(self.cache.ensure_cached_video(self.s3_client, bucket, key, event.job_id))
+                source_is_remote = False
+                cut = self._cut_source(source, output_path, bounds)
+            prepared.append(_PreparedClip(highlight.highlight_id, cut))
+        return prepared
 
     def _cut_source(self, source: str, output_path: Path, bounds: tuple[float, float]) -> CutResult:
         return cut_clip(
@@ -207,12 +242,12 @@ class CutterWorker:
             max_keyframe_snap_sec=self.settings.clip_max_keyframe_snap_sec, policy=self.policy,
         )
 
-    def _persist_clip(self, connection: Connection, job_id: str, stored: _StoredClip) -> str:
-        cut = stored.cut
-        params = {"highlight_id": stored.highlight_id}
+    def _persist_clip(self, connection: Connection, job_id: str, prepared: _PreparedClip, uri: str) -> str:
+        cut = prepared.cut
+        params = {"highlight_id": prepared.highlight_id}
         existing_id = connection.execute(_CLIP_ID, params).scalar_one_or_none()
         payload = {
-            **params, "job_id": job_id, "clip_minio_uri": stored.uri, "cut_mode": cut.cut_mode,
+            **params, "job_id": job_id, "clip_minio_uri": uri, "cut_mode": cut.cut_mode,
             "actual_start_sec": cut.actual_start_sec, "actual_end_sec": cut.actual_end_sec,
             "duration_sec": cut.duration_sec, "file_size_bytes": cut.file_size_bytes,
             "cut_latency_ms": cut.cut_latency_ms,
@@ -229,15 +264,28 @@ class CutterWorker:
             existing_id = connection.execute(_CLIP_ID, params).scalar_one()
         return str(existing_id)
 
-    def _persist_batch(self, event: HighlightsReadyEvent, stored: list[_StoredClip]) -> ClipsReadyEvent:
+    def _persist_batch(
+        self, event: HighlightsReadyEvent, prepared: list[_PreparedClip], lease: _PartitionLease,
+    ) -> ClipsReadyEvent | None:
         params = {"job_id": event.job_id}
         expected = event.total_highlights_emitted
-        with self.db_engine.begin() as connection:
-            lock = " FOR UPDATE" if connection.dialect.name == "postgresql" else ""
-            job = connection.execute(text(_JOB + lock), params).one_or_none()
-            if job is None or job.status == "FAILED":
-                raise CutterError("cannot persist clips for a missing or failed job")
-            clip_ids = list(dict.fromkeys(self._persist_clip(connection, event.job_id, item) for item in stored))
+        lease.check()
+        with self.db_engine.connect() as connection, connection.begin() as transaction:
+            job = self._job(connection, event, lock=True)
+            lease.check()
+            if job.status == "READY" and not event.is_final_batch:
+                return None
+            clip_ids: list[str] = []
+            bucket = self.settings.minio_bucket
+            for item in prepared:
+                lease.check()
+                key = clip_object_key(event.job_id, item.highlight_id)
+                self.s3_client.upload_file(
+                    str(item.cut.output_path), bucket, key, ExtraArgs={"ContentType": "video/mp4"},
+                )
+                item.cut.output_path.unlink()
+                lease.check()
+                clip_ids.append(self._persist_clip(connection, event.job_id, item, build_s3_uri(bucket, key)))
             count = connection.execute(_CLIP_COUNT, params).scalar_one()
             final_verified = job.highlights_finalized and count == expected
             if event.is_final_batch and final_verified and job.status != "READY":
@@ -247,48 +295,76 @@ class CutterWorker:
                     **params, "stage": "end_to_end", "deployment_mode": self.deployment_mode,
                     "duration_ms": max(0, round(elapsed.total_seconds() * 1000)), "items_processed": count,
                 })
+            with lease.fence():
+                transaction.commit()
         if event.is_final_batch and not final_verified:
             raise CutterError(f"final batch failed verification: expected {expected} clips, found {count}")
         return ClipsReadyEvent(
             job_id=event.job_id, batch_seq=event.batch_seq, is_final_batch=event.is_final_batch,
-            status="READY" if event.is_final_batch else "STREAMING", new_clip_ids=clip_ids, clip_count=count,
+            status="READY" if event.is_final_batch else "STREAMING",
+            new_clip_ids=list(dict.fromkeys(clip_ids)), clip_count=count,
         )
 
-    def process_highlights_ready(self, event: HighlightsReadyEvent) -> ClipsReadyEvent | None:
+    def process_highlights_ready(
+        self, event: HighlightsReadyEvent, *, lease: _PartitionLease | None = None,
+    ) -> ClipsReadyEvent | None:
         """Cut, persist, and publish a batch or send a claim-check dead letter."""
+        lease = lease if lease is not None else _PartitionLease()
+        source_mismatch = False
         try:
+            lease.check()
+            with self.db_engine.connect() as connection:
+                job = self._job(connection, event)
+            if job.status == "READY" and not event.is_final_batch:
+                return None
             self._sweep_cache(event.job_id)
-            duration = self._job_duration(event)
-            stored = self._cut_batch(event, duration) if event.highlights else []
-            result = self._persist_batch(event, stored)
+            with TemporaryDirectory(prefix="cutter-batch-") as scratch:
+                prepared = self._cut_batch(event, job.duration_sec, Path(scratch), lease)
+                result = self._persist_batch(event, prepared, lease)
+            if result is None:
+                return None
+            lease.check()
+            with self.db_engine.begin() as connection:
+                current = self._job(connection, event, lock=True)
+                if current.status == "READY" and not event.is_final_batch:
+                    return None
+                with lease.fence():
+                    publish_event(
+                        self.producer, self.settings.kafka_topic_clips_ready,
+                        clips_ready_key(event.job_id), result, flush=True,
+                    )
         except CutterError as error:
-            self._publish_failure(event.job_id, _permanent_error_code(error), str(error), event.video_minio_uri)
+            source_mismatch = isinstance(error, _SourceMismatch)
+            video_uri = None if source_mismatch else event.video_minio_uri
+            self._publish_failure(lease, event.job_id, _permanent_error_code(error), str(error), video_uri)
             return None
         except ClientError as error:
             code = error.response.get("Error", {}).get("Code")
             status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
             if code not in {"404", "NoSuchKey", "NotFound"} and status != 404:
                 raise
-            self._publish_failure(event.job_id, "OBJECT_NOT_FOUND", "source object not found", event.video_minio_uri)
+            self._publish_failure(
+                lease, event.job_id, "OBJECT_NOT_FOUND", "source object not found", event.video_minio_uri,
+            )
             return None
         finally:
-            if event.is_final_batch:
-                self.cache.cleanup_job(event.job_id)
-
-        publish_event(
-            self.producer, self.settings.kafka_topic_clips_ready, clips_ready_key(event.job_id), result, flush=True,
-        )
+            if event.is_final_batch and not source_mismatch:
+                with lease.fence():
+                    self.cache.cleanup_job(event.job_id)
         return result
 
-    def process_message(self, raw_value: bytes | None, *, key: bytes | None = None) -> ClipsReadyEvent | None:
+    def process_message(
+        self, raw_value: bytes | None, *, key: bytes | None = None, lease: _PartitionLease | None = None,
+    ) -> ClipsReadyEvent | None:
         """Validate Kafka JSON before handing off to the clip worker."""
         try:
             event = HighlightsReadyEvent.model_validate_json(raw_value)
         except ValidationError:
             job_id = _invalid_message_job_id(raw_value, key)
-            self._publish_failure(job_id, "INVALID_HIGHLIGHTS_EVENT", "invalid highlights-ready message")
+            self._publish_failure(lease or _PartitionLease(), job_id, "INVALID_HIGHLIGHTS_EVENT",
+                                  "invalid highlights-ready message")
             return None
-        return self.process_highlights_ready(event)
+        return self.process_highlights_ready(event, lease=lease)
 
     def stop(self) -> None:
         """Stop accepting new messages and finish in-flight work."""
@@ -298,17 +374,25 @@ class CutterWorker:
         """Keep polling during long cuts and commit only delivered results or dead letters."""
         consumer = self.consumer if self.consumer is not None else create_consumer(self.settings, "clip-cutter")
         active: dict[Future[ClipsReadyEvent | None], Message] = {}
-        owned: dict[tuple[str, int], Future[ClipsReadyEvent | None]] = {}
+        owned: dict[tuple[str, int], tuple[_PartitionLease, Future[ClipsReadyEvent | None]]] = {}
 
         def revoke(_consumer: Any, partitions: list[TopicPartition]) -> None:
             for partition in partitions:
-                future = owned.pop((partition.topic, partition.partition), None)
-                if future is not None:
+                delivery = owned.pop((partition.topic, partition.partition), None)
+                if delivery is not None:
+                    lease, future = delivery
+                    lease.revoke()
                     future.cancel()
 
         try:
             consumer.subscribe([self.settings.kafka_topic_highlights_ready], on_revoke=revoke, on_lost=revoke)
-            with ThreadPoolExecutor(max_workers=1) as executor:
+            with ThreadPoolExecutor(max_workers=1) as executor, ExitStack() as delivery_cleanup:
+                def discard_unfinished() -> None:
+                    for lease, future in owned.values():
+                        lease.revoke()
+                        future.cancel()
+
+                delivery_cleanup.callback(discard_unfinished)
                 while not self._stopping.is_set() or active:
                     if not active:
                         self._sweep_cache()
@@ -318,16 +402,19 @@ class CutterWorker:
                     if message is not None and not self._stopping.is_set():
                         topic_partition = (message.topic(), message.partition())
                         consumer.pause([TopicPartition(*topic_partition)])
-                        future = executor.submit(self.process_message, message.value(), key=message.key())
+                        lease = _PartitionLease()
+                        future = executor.submit(self.process_message, message.value(), key=message.key(), lease=lease)
                         active[future] = message
-                        owned[topic_partition] = future
+                        owned[topic_partition] = (lease, future)
                     for future, finished in list(active.items()):
                         if not future.done():
                             continue
                         topic_partition = (finished.topic(), finished.partition())
-                        if not future.cancelled():
+                        delivery = owned.get(topic_partition)
+                        if delivery is not None and delivery[1] is future:
+                            lease = delivery[0]
+                            lease.check()
                             future.result()
-                        if owned.get(topic_partition) is future:
                             offsets = consumer.commit(message=finished, asynchronous=False)
                             for offset in offsets:
                                 if offset.error is not None:

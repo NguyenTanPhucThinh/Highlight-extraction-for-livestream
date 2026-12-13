@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,7 +16,7 @@ from uuid import uuid4
 
 import pytest
 from botocore.exceptions import ClientError
-from confluent_kafka import KafkaError, KafkaException
+from confluent_kafka import KafkaError, KafkaException, TopicPartition
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.exc import OperationalError
 
@@ -45,7 +46,8 @@ from serving.cutter.worker import CutterWorker
 _SCHEMA = """
 CREATE TABLE jobs (
     id TEXT PRIMARY KEY, status TEXT NOT NULL, duration_sec REAL, highlights_finalized BOOLEAN DEFAULT FALSE,
-    created_at TEXT NOT NULL DEFAULT '2026-01-01T12:00:00Z', updated_at TEXT, completed_at TEXT
+    video_minio_uri TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT '2026-01-01T12:00:00Z',
+    updated_at TEXT, completed_at TEXT
 );
 CREATE TABLE highlights (id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id));
 CREATE TABLE clips (
@@ -177,10 +179,11 @@ def _make_worker(engine: Engine, store: LocalStore, tmp_path: Path, **kwargs) ->
 
 def _seed_job(engine: Engine, *, status: str = "STREAMING", finalized: bool = False) -> str:
     job_id = str(uuid4())
+    uri = build_s3_uri(Settings().minio_bucket, upload_video_key(job_id))
     with engine.begin() as connection:
-        connection.execute(text("INSERT INTO jobs (id, status, duration_sec, highlights_finalized) VALUES "
-                                "(:id, :status, 10.0, :finalized)"),
-                           {"id": job_id, "status": status, "finalized": finalized})
+        connection.execute(text("INSERT INTO jobs (id, status, duration_sec, highlights_finalized, video_minio_uri) "
+                                "VALUES (:id, :status, 10.0, :finalized, :uri)"),
+                           {"id": job_id, "status": status, "finalized": finalized, "uri": uri})
     return job_id
 
 
@@ -247,9 +250,8 @@ def test_real_stream_copy_and_accurate_fallback(source_video: Path, tmp_path: Pa
     probe = probe_clip(output)
     assert probe.has_video and probe.has_audio
 
-    unchecked = cut_clip(str(source_video), output, 5, 7, allow_fallback=False)
-    assert unchecked.cut_mode == "stream_copy" and unchecked.keyframe_drift_sec > 2
-    assert unchecked.actual_start_sec == pytest.approx(0, abs=0.25)
+    with pytest.raises(MediaProbeError, match="stream-copy clip bounds"):
+        cut_clip(str(source_video), output, 5, 7, allow_fallback=False)
     fallback = cut_clip(str(source_video), output, 5, 7)
     assert fallback.cut_mode == "accurate_reencode" and fallback.keyframe_drift_sec > 2
     assert fallback.actual_start_sec == 5 and fallback.actual_end_sec == pytest.approx(7, abs=0.25)
@@ -513,3 +515,139 @@ def test_broker_poll_error_propagates_without_committing(engine: Engine, tmp_pat
         worker.run_forever()
     consumer.commit.assert_not_called()
     consumer.close.assert_called_once()
+
+
+def _first_frame_color(path: Path, at_sec: float = 0.0) -> bytes:
+    output = subprocess.run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", str(at_sec), "-i", str(path),
+        "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
+    ], check=True, capture_output=True, timeout=10)
+    return output.stdout[:3]
+
+
+def test_source_time_verification_rejects_masked_drift_and_persists_real_bounds(engine, tmp_path) -> None:
+    source = tmp_path / "different-track-lengths.mp4"
+    subprocess.run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=red:size=128x96:rate=15:duration=3",
+        "-f", "lavfi", "-i", "color=blue:size=128x96:rate=15:duration=2",
+        "-f", "lavfi", "-i", "anullsrc=r=16000:cl=stereo:d=5", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=8",
+        "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]", "-map", "[v]", "-map", "2:a", "-map", "3:a",
+        "-c:v", "libx264", "-g", "150", "-sc_threshold", "0", "-bf", "0", "-c:a", "aac", str(source),
+    ], check=True, timeout=15)
+    unchecked = tmp_path / "unchecked.mp4"
+    subprocess.run(build_stream_copy_command(str(source), unchecked, 3, 8), check=True, timeout=10)
+    assert probe_clip(unchecked).duration_sec == pytest.approx(5, abs=0.1)
+    assert _first_frame_color(unchecked) == _first_frame_color(source)
+    assert _first_frame_color(unchecked)[0] > 200 and _first_frame_color(source, 3)[2] > 200
+
+    store = LocalStore(source.read_bytes(), url=str(source))
+    worker = _make_worker(engine, store, tmp_path)
+    job_id = _seed_job(engine)
+    unverified = _batch(worker, job_id, (3.0, 8.0))
+    assert worker.process_highlights_ready(unverified) is None
+    _assert_dlq(worker, job_id, unverified.video_minio_uri, "INVALID_CLIP")
+    assert not store.clips
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT COUNT(*) FROM clips")).scalar_one() == 0
+
+    recoverable = _batch(worker, job_id, (3.0, 5.0))
+    assert worker.process_highlights_ready(recoverable)
+    output = tmp_path / "verified.mp4"
+    output.write_bytes(next(iter(store.clips.values())))
+    assert _first_frame_color(output) == _first_frame_color(source, 3)
+    with engine.connect() as connection:
+        query = text("SELECT cut_mode, actual_start_sec, actual_end_sec FROM clips")
+        mode, start, end = connection.execute(query).one()
+    assert mode == "accurate_reencode"
+    assert (start, end) == pytest.approx((3, 5), abs=0.07)
+
+
+def test_mismatched_source_is_rejected_before_any_media_access(engine, source_video, tmp_path, monkeypatch) -> None:
+    store = LocalStore(source_video.read_bytes(), url=str(source_video))
+    worker = _make_worker(engine, store, tmp_path)
+    job_id = _seed_job(engine, status="CUTTING", finalized=True)
+    other_job_id = _seed_job(engine)
+    uri = build_s3_uri(worker.settings.minio_bucket, upload_video_key(other_job_id))
+    final = _batch(worker, job_id, (0.0, 2.0), final=True)
+    mismatched = HighlightsReadyEvent.model_validate({**final.model_dump(), "video_minio_uri": uri})
+    cached = worker.cache.job_video_path(job_id)
+    cached.parent.mkdir(parents=True)
+    cached.write_bytes(source_video.read_bytes())
+    lookup = Mock(wraps=worker.cache.has_cached_video)
+    sweep = Mock(wraps=worker.cache.sweep_stale)
+    monkeypatch.setattr(worker.cache, "has_cached_video", lookup)
+    monkeypatch.setattr(worker.cache, "sweep_stale", sweep)
+
+    assert worker.process_highlights_ready(mismatched) is None
+    _assert_dlq(worker, job_id, None, "SOURCE_URI_MISMATCH")
+    lookup.assert_not_called()
+    sweep.assert_not_called()
+    assert cached.is_file()
+    assert not (store.presign_calls or store.download_paths or store.upload_paths)
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT COUNT(*) FROM clips")).scalar_one() == 0
+        assert connection.execute(text("SELECT COUNT(*) FROM pipeline_metrics")).scalar_one() == 0
+        job = connection.execute(text("SELECT status, completed_at FROM jobs WHERE id = :id"), {"id": job_id}).one()
+        assert job == ("CUTTING", None)
+
+
+@pytest.mark.parametrize("callback", ["on_revoke", "on_lost"])
+def test_rebalance_fences_inflight_real_cut(engine, source_video, tmp_path, monkeypatch, callback) -> None:
+    old_consumer = Mock()
+    old_store = LocalStore(source_video.read_bytes(), url=str(source_video))
+    replacement_store = LocalStore(source_video.read_bytes(), url=str(source_video))
+    old = _make_worker(engine, old_store, tmp_path / "old", consumer=old_consumer)
+    replacement = _make_worker(engine, replacement_store, tmp_path / "replacement")
+    job_id = _seed_job(engine)
+    initial = _batch(old, job_id, (0.0, 2.0))
+    cut_waiting, revoked, release = Event(), Event(), Event()
+    real_cut = old._cut_source
+
+    def hold_cut(*args):
+        cut = real_cut(*args)
+        cut_waiting.set()
+        assert release.wait(timeout=10)
+        return cut
+
+    monkeypatch.setattr(old, "_cut_source", hold_cut)
+    message = Mock()
+    message.error.return_value = None
+    message.topic.return_value = old.settings.kafka_topic_highlights_ready
+    message.partition.return_value = 0
+    message.value.return_value = initial.model_dump_json().encode()
+    message.key.return_value = job_id.encode()
+    deliveries = iter([message])
+
+    def poll(_timeout):
+        pending = next(deliveries, None)
+        if pending is not None:
+            return pending
+        if cut_waiting.wait(timeout=0.01) and not revoked.is_set():
+            old_consumer.subscribe.call_args.kwargs[callback](old_consumer, [TopicPartition(message.topic(), 0)])
+            revoked.set()
+        else:
+            sleep(0.001)
+        return None
+
+    old_consumer.poll.side_effect = poll
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        old_run = executor.submit(old.run_forever)
+        try:
+            assert revoked.wait(timeout=5)
+            replay = replacement.process_highlights_ready(initial)
+            assert replay and replay.status == "STREAMING"
+            with engine.begin() as connection:
+                connection.execute(text("UPDATE jobs SET status = 'CUTTING', highlights_finalized = TRUE"))
+            final = replacement.process_highlights_ready(_batch(replacement, job_id, sequence=1, total=1, final=True))
+            assert final and final.status == "READY"
+        finally:
+            old.stop()
+            release.set()
+        old_run.result(timeout=5)
+
+    assert not old_store.upload_paths and not old.producer.events
+    old_consumer.commit.assert_not_called()
+    assert len(replacement_store.upload_paths) == 1
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT status FROM jobs")).scalar_one() == "READY"
+        assert connection.execute(text("SELECT id FROM clips")).scalars().all() == replay.new_clip_ids

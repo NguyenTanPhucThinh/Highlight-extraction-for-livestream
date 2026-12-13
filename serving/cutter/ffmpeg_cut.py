@@ -86,29 +86,33 @@ def clamp_interval(
     return (start, end) if end >= start + min_duration_sec else None
 
 
-def _input_command(input_source: str, start_sec: float, end_sec: float) -> list[str]:
+def _input_command(input_source: str, start_sec: float, end_sec: float, source_timestamps: bool) -> list[str]:
     return [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror", "-y",
+        *(["-copyts", "-start_at_zero"] if source_timestamps else []),
         "-ss", f"{start_sec:.6f}", "-to", f"{end_sec:.6f}", "-i", input_source,
     ]
 
 
-def build_stream_copy_command(input_source: str, output_path: Path, start_sec: float, end_sec: float) -> list[str]:
+def build_stream_copy_command(
+    input_source: str, output_path: Path, start_sec: float, end_sec: float, *, source_timestamps: bool = False,
+) -> list[str]:
     """Build the primary stream-copy command."""
     return [
-        *_input_command(input_source, start_sec, end_sec),
-        "-c", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", str(output_path),
+        *_input_command(input_source, start_sec, end_sec, source_timestamps), "-c", "copy",
+        *(["-avoid_negative_ts", "disabled"] if source_timestamps else
+          ["-avoid_negative_ts", "make_zero", "-movflags", "+faststart"]), str(output_path),
     ]
 
 
 def build_accurate_reencode_command(
-    input_source: str, output_path: Path, start_sec: float, end_sec: float,
+    input_source: str, output_path: Path, start_sec: float, end_sec: float, *, source_timestamps: bool = False,
 ) -> list[str]:
     """Build the accurate-seek command using only codec settings."""
     return [
-        *_input_command(input_source, start_sec, end_sec),
+        *_input_command(input_source, start_sec, end_sec, source_timestamps),
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac",
-        "-movflags", "+faststart", str(output_path),
+        *(["-avoid_negative_ts", "disabled"] if source_timestamps else ["-movflags", "+faststart"]), str(output_path),
     ]
 
 
@@ -128,12 +132,11 @@ def _run_command(
     raise AssertionError("unreachable media retry loop")
 
 
-def probe_clip(clip_path: Path, policy: CutSubprocessPolicy = DEFAULT_CUT_POLICY) -> ClipProbeResult:
-    """Read timing and confirm that the output has a nonempty video stream."""
+def _probe_clip(clip_path: Path, policy: CutSubprocessPolicy) -> tuple[ClipProbeResult, float, float]:
     output = _run_command(
         [
             "ffprobe", "-v", "error", "-show_entries",
-            "format=duration,start_time:stream=codec_type,nb_frames:stream_disposition=attached_pic",
+            "format=duration,start_time:stream=codec_type,nb_frames,start_time,duration:stream_disposition=attached_pic",
             "-of", "json", str(clip_path),
         ],
         "ffprobe", policy.probe_timeout_sec, policy.timeout_retries, MediaProbeError,
@@ -143,17 +146,24 @@ def probe_clip(clip_path: Path, policy: CutSubprocessPolicy = DEFAULT_CUT_POLICY
         duration = float(data["format"]["duration"])
         start = float(data["format"].get("start_time", 0))
         streams = data["streams"]
-        has_video = any(
-            stream["codec_type"] == "video" and stream.get("nb_frames") != "0"
+        video = next(
+            stream for stream in streams if stream["codec_type"] == "video" and stream.get("nb_frames") != "0"
             and not stream.get("disposition", {}).get("attached_pic")
-            for stream in streams
         )
+        video_start, video_duration = float(video["start_time"]), float(video["duration"])
         has_audio = any(stream["codec_type"] == "audio" for stream in streams)
-    except (ValueError, KeyError, TypeError, AttributeError):
+    except (ValueError, KeyError, TypeError, AttributeError, StopIteration):
         raise MediaProbeError("ffprobe did not return valid clip metadata") from None
-    if not has_video or not isfinite(duration) or duration <= 0 or not isfinite(start):
+    if not all(isfinite(value) for value in (duration, start, video_start, video_duration)) or min(
+        duration, video_duration,
+    ) <= 0:
         raise MediaProbeError("clip has no playable video or valid duration")
-    return ClipProbeResult(duration, start, has_video, has_audio)
+    return ClipProbeResult(duration, start, True, has_audio), video_start, video_duration
+
+
+def probe_clip(clip_path: Path, policy: CutSubprocessPolicy = DEFAULT_CUT_POLICY) -> ClipProbeResult:
+    """Read timing and confirm that the output has a nonempty video stream."""
+    return _probe_clip(clip_path, policy)[0]
 
 
 def cut_clip(
@@ -176,28 +186,54 @@ def cut_clip(
     started = perf_counter()
     requested_duration = end_sec - start_sec
 
-    def extract(cut_mode: CutMode) -> ClipProbeResult:
-        builder = build_stream_copy_command if cut_mode == "stream_copy" else build_accurate_reencode_command
+    def run(command: list[str], operation: str) -> None:
         _run_command(
-            builder(input_source, output_path, start_sec, end_sec),
-            "FFmpeg cut", policy.cut_timeout_sec, policy.timeout_retries, CutterError,
+            command, operation, policy.cut_timeout_sec, policy.timeout_retries, CutterError,
         )
-        return probe_clip(output_path, policy)
 
-    probe = extract(mode)
-    drift = abs(probe.duration_sec - requested_duration)
-    if mode == "stream_copy" and drift > max_keyframe_snap_sec and allow_fallback:
-        mode = "accurate_reencode"
-        probe = extract(mode)
-    output_drift = abs(probe.duration_sec - requested_duration)
-    if mode == "accurate_reencode" and output_drift > max(0.25, max_keyframe_snap_sec):
-        raise MediaProbeError("accurate-seek clip duration differs from the requested interval")
+    with TemporaryDirectory(dir=output_path.parent) as scratch:
+        source_timed = Path(scratch) / "source-timed.mp4"
+        normalized = Path(scratch) / "clip.mp4"
 
-    actual_start = start_sec
-    if mode == "stream_copy":
-        actual_start = max(0.0, start_sec - max(0.0, probe.duration_sec - requested_duration))
+        def extract(cut_mode: CutMode) -> tuple[float, float, ClipProbeResult]:
+            builder = build_stream_copy_command if cut_mode == "stream_copy" else build_accurate_reencode_command
+            run(builder(input_source, source_timed, start_sec, end_sec, source_timestamps=True), "FFmpeg cut")
+            _, video_start, video_duration = _probe_clip(source_timed, policy)
+            run([
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror", "-y", "-i", str(source_timed),
+                "-map", "0", "-c", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart",
+                str(normalized),
+            ], "FFmpeg clip mux")
+            probe, _, normalized_duration = _probe_clip(normalized, policy)
+            if abs(normalized_duration - video_duration) > 0.002:
+                raise MediaProbeError("normalization changed the verified video duration")
+            return video_start, video_duration, probe
+
+        def boundary_drift(start: float, duration: float, probe: ClipProbeResult) -> float:
+            return max(
+                abs(start - start_sec), abs(start + duration - end_sec),
+                abs(duration - requested_duration), abs(probe.duration_sec - requested_duration),
+            )
+
+        drift = 0.0
+        if mode == "stream_copy":
+            try:
+                actual_start, actual_duration, probe = extract(mode)
+                drift = boundary_drift(actual_start, actual_duration, probe)
+                if drift > max_keyframe_snap_sec:
+                    raise MediaProbeError("stream-copy clip bounds differ from the requested interval")
+            except MediaProbeError:
+                if not allow_fallback:
+                    raise
+                mode = "accurate_reencode"
+        if mode == "accurate_reencode":
+            actual_start, actual_duration, probe = extract(mode)
+            if boundary_drift(actual_start, actual_duration, probe) > 0.25:
+                raise MediaProbeError("accurate-seek clip bounds differ from the requested interval")
+        normalized.replace(output_path)
+
     return CutResult(
-        output_path, mode, actual_start, actual_start + probe.duration_sec, probe.duration_sec,
+        output_path, mode, actual_start, actual_start + actual_duration, probe.duration_sec,
         output_path.stat().st_size, round((perf_counter() - started) * 1000), drift,
     )
 
