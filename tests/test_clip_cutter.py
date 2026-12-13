@@ -1,5 +1,6 @@
 """Verify zero-edit clipping and the cutter's storage and delivery boundaries."""
 
+import json
 import os
 import re
 import subprocess
@@ -7,7 +8,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from time import monotonic, sleep
 from unittest.mock import Mock
 from uuid import uuid4
@@ -202,11 +203,13 @@ def _batch(
     )
 
 
-def _assert_dlq(worker: CutterWorker, job_id: str, video_uri: str | None, code: str) -> None:
+def _assert_dlq(worker: CutterWorker, job_id: str, video_uri: str | None, code: str | None = None) -> None:
     topic, key, value = worker.producer.events[-1]
     assert topic == worker.settings.kafka_topic_dlq and key == job_id.encode()
     dead_letter = PipelineDlqEvent.model_validate_json(value)
-    assert dead_letter.stage == "clip_cut" and dead_letter.error_code == code
+    assert dead_letter.stage == "clip_cut"
+    if code is not None:
+        assert dead_letter.error_code == code
     assert dead_letter.original_payload == ({"video_minio_uri": video_uri} if video_uri is not None else {})
     assert worker.producer.timeline[-2:] == ["produce", "flush"]
 
@@ -229,7 +232,7 @@ def test_zero_edit_command_builders(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(("start", "end", "duration", "expected"), [
     (-2.0, 1.0, 3.0, (0.0, 1.0)), (2.0, 5.0, 3.0, (2.0, 3.0)), (2.5, 4.0, 3.0, (2.5, 3.0)),
-    (2.51, 4.0, 3.0, None), (2.0, 1.0, None, None), (float("nan"), 2.0, None, None),
+    (2.51, 3.0, 3.0, None), (2.0, 1.0, None, None), (float("nan"), 2.0, None, None),
 ])
 def test_interval_clamping(start, end, duration, expected) -> None:
     assert clamp_interval(start, end, duration) == expected
@@ -254,19 +257,37 @@ def test_real_stream_copy_and_accurate_fallback(source_video: Path, tmp_path: Pa
     assert explicit.cut_mode == "accurate_reencode" and explicit.duration_sec == pytest.approx(2, abs=0.25)
 
 
-def test_media_failure_and_timeout_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_probe_rejects_corrupt_media(tmp_path: Path) -> None:
     path = tmp_path / "corrupt.mp4"
     path.write_bytes(b"not media")
     with pytest.raises(MediaProbeError):
         probe_clip(path)
 
-    command = Mock(side_effect=subprocess.TimeoutExpired("private input URL", 0.1))
-    monkeypatch.setattr("serving.cutter.ffmpeg_cut.subprocess.run", command)
-    policy = CutSubprocessPolicy(cut_timeout_sec=0.1, timeout_retries=1)
-    with pytest.raises(CutTimeoutError, match="timed out after 2 attempt") as error:
-        cut_clip("https://store/video.mp4?signature=private", path, 0, 2, policy=policy)
-    assert "private" not in str(error.value)
-    assert command.call_count == 2
+def test_cut_retries_real_http_timeout(tmp_path: Path) -> None:
+    release = Event()
+    requests: list[str] = []
+
+    class StallHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            requests.append(self.path)
+            release.wait(timeout=5)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), StallHandler) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        path = "/video.mp4?signature=private"
+        output = tmp_path / "clip.mp4"
+        policy = CutSubprocessPolicy(cut_timeout_sec=1, timeout_retries=1)
+        try:
+            with pytest.raises(CutTimeoutError, match="timed out after 2 attempt") as error:
+                cut_clip(f"http://127.0.0.1:{server.server_port}{path}", output, 0, 2, policy=policy)
+            assert "private" not in str(error.value)
+            assert requests == [path, path]
+            assert not output.exists()
+        finally:
+            release.set()
+            server.shutdown()
+            thread.join()
 
 
 def test_range_cut_persistence_and_retry(engine: Engine, range_store, tmp_path: Path) -> None:
@@ -395,8 +416,8 @@ def test_cache_evicts_expired_and_lru_but_keeps_active(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(("s3_code", "expected_code"), [("NoSuchKey", "OBJECT_NOT_FOUND"), (None, "CLIP_CUT_FAILED")])
-def test_permanent_media_errors_are_claim_checks(engine, tmp_path, s3_code, expected_code) -> None:
-    store = LocalStore(b"invalid mp4")
+def test_permanent_media_errors_are_claim_checks(engine, source_video, tmp_path, s3_code, expected_code) -> None:
+    store = LocalStore(b"invalid mp4" if s3_code is None else source_video.read_bytes())
     if s3_code is not None:
         store.download_error = ClientError({"Error": {"Code": s3_code}}, "GetObject")
     worker = _make_worker(engine, store, tmp_path)
@@ -407,25 +428,39 @@ def test_permanent_media_errors_are_claim_checks(engine, tmp_path, s3_code, expe
     assert not worker.cache.job_video_path(job_id).parent.exists() and not store.clips
 
 
-@pytest.mark.parametrize("failure", [None, "delivery", "storage", "database"])
-def test_kafka_offset_is_committed_only_after_successful_delivery(engine, tmp_path, failure) -> None:
+def _malformed_batch(event: HighlightsReadyEvent) -> bytes:
+    return json.dumps({**event.model_dump(mode="json"), "batch_seq": -1}).encode()
+
+def test_process_message_rejects_negative_batch_sequence(engine, tmp_path) -> None:
+    worker = _make_worker(engine, LocalStore(b""), tmp_path)
+    job_id = _seed_job(engine)
+    event = _batch(worker, job_id)
+
+    assert worker.process_message(_malformed_batch(event)) is None
+    _assert_dlq(worker, job_id, None)
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT status, completed_at FROM jobs")).one() == ("STREAMING", None)
+
+@pytest.mark.parametrize("failure", [None, "malformed", "delivery", "storage", "database"])
+def test_kafka_offset_is_committed_only_after_successful_delivery(engine, source_video, tmp_path, failure) -> None:
     consumer = Mock()
-    store = LocalStore(b"", download_error=ClientError({"Error": {"Code": "503"}}, "GetObject"))
+    store = LocalStore(source_video.read_bytes())
     worker = _make_worker(engine, store, tmp_path, consumer=consumer)
     job_id = _seed_job(engine)
-    payload = b'{"media_like_field": "must not appear in the dead letter"}'
+    intervals = [(0.0, 2.0)] if failure == "storage" else []
+    batch = _batch(worker, job_id, *intervals)
+    payload = _malformed_batch(batch) if failure == "malformed" else batch.model_dump_json().encode()
     error_type = None
     if failure == "delivery":
         worker.producer.fail_flush = True
         error_type = TimeoutError
-    elif failure in {"storage", "database"}:
-        batch = _batch(worker, job_id, (0.0, 2.0))
-        payload = batch.model_dump_json().encode()
+    elif failure == "storage":
+        store.download_error = ClientError({"Error": {"Code": "503"}}, "GetObject")
         error_type = ClientError
-        if failure == "database":
-            with engine.begin() as connection:
-                connection.execute(text("DROP TABLE jobs"))
-            error_type = OperationalError
+    elif failure == "database":
+        with engine.begin() as connection:
+            connection.execute(text("DROP TABLE jobs"))
+        error_type = OperationalError
 
     message = Mock()
     message.error.return_value = None
@@ -452,15 +487,19 @@ def test_kafka_offset_is_committed_only_after_successful_delivery(engine, tmp_pa
         worker.run_forever()
         consumer.commit.assert_called_once_with(message=message, asynchronous=False)
         assert worker.producer.timeline == ["produce", "flush", "commit"]
-        assert b"media_like_field" not in worker.producer.events[-1][2]
     else:
         with pytest.raises(error_type):
             worker.run_forever()
         consumer.commit.assert_not_called()
-    if failure in {None, "delivery"}:
+    if failure == "malformed":
         topic, key, value = worker.producer.events[-1]
         assert topic == worker.settings.kafka_topic_dlq and key == job_id.encode()
         assert PipelineDlqEvent.model_validate_json(value).original_payload == {}
+    elif failure in {None, "delivery"}:
+        topic, key, value = worker.producer.events[-1]
+        assert topic == worker.settings.kafka_topic_clips_ready and key == job_id.encode()
+        event = ClipsReadyEvent.model_validate_json(value)
+        assert (event.job_id, event.status, event.clip_count) == (job_id, "STREAMING", 0)
     else:
         assert not worker.producer.events
     consumer.close.assert_called_once()
