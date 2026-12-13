@@ -48,7 +48,7 @@ def test_health_requires_all_dependencies(dependency, defect):
 @pytest.mark.parametrize("defect", ["missing", "empty", "negative", "nonfinite"])
 def test_telemetry_requires_populated_valid_stages(stage, defect):
     payload = telemetry()
-    smoke.check_telemetry(payload)
+    smoke.check_telemetry(payload, {})
     if defect == "missing":
         del payload["stage_latency_ms"][stage]
     elif defect == "empty":
@@ -56,7 +56,7 @@ def test_telemetry_requires_populated_valid_stages(stage, defect):
     else:
         payload["stage_latency_ms"][stage]["avg"] = -1 if defect == "negative" else float("nan")
     with pytest.raises(smoke.SmokeError, match=stage):
-        smoke.check_telemetry(payload)
+        smoke.check_telemetry(payload, {})
 
 
 def test_sse_frames_comments_multiline_and_job_id():
@@ -90,23 +90,29 @@ def test_range_checks_status_headers_and_length(size, defect):
         smoke.check_range(response, size)
 
 
-@pytest.mark.parametrize("defect", [None, "no_video", "zero_duration", "wrong_container", "ffprobe_error"])
+@pytest.mark.parametrize("defect", [None, "no_video", "zero_duration", "wrong_container", "ffprobe_error",
+                                    "zero_decoded_frames", "missing_decoded_frames", "decode_error"])
 def test_ffprobe_checks_playable_mp4(monkeypatch, defect):
     probe = {"format": {"duration": "1.5", "format_name": "mov,mp4,m4a,3gp,3g2,mj2"},
-             "streams": [{"codec_type": "video"}]}
+             "streams": [{"codec_type": "video", "nb_read_frames": "12"}]}
     if defect == "no_video":
         probe["streams"] = []
     elif defect == "zero_duration":
         probe["format"]["duration"] = "0"
     elif defect == "wrong_container":
         probe["format"]["format_name"] = "matroska,webm"
+    elif defect == "zero_decoded_frames":
+        probe["streams"][0]["nb_read_frames"] = "0"
+    elif defect == "missing_decoded_frames":
+        del probe["streams"][0]["nb_read_frames"]
 
     def fake_run(command, **kwargs):
         assert command[0] == "ffprobe"
         assert kwargs["check"] and kwargs["timeout"] == 30
         if defect == "ffprobe_error":
             raise subprocess.CalledProcessError(1, command)
-        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(probe))
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(probe),
+                                           stderr="Error decoding frame\n" if defect == "decode_error" else "")
 
     monkeypatch.setattr(smoke.subprocess, "run", fake_run)
     if defect:
@@ -114,6 +120,22 @@ def test_ffprobe_checks_playable_mp4(monkeypatch, defect):
             smoke.probe_clip_mp4(Path("clip.mp4"))
     else:
         assert smoke.probe_clip_mp4(Path("clip.mp4")) == probe
+
+def test_real_ffprobe_rejects_truncated_mp4_with_intact_metadata(tmp_path):
+    valid = tmp_path / "valid.mp4"
+    subprocess.run([
+        "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=12",
+        "-t", "1", "-c:v", "libx264", "-movflags", "+faststart", str(valid),
+    ], check=True, timeout=30)
+    smoke.probe_clip_mp4(valid)
+
+    content = valid.read_bytes()
+    media_start = content.index(b"mdat") + len(b"mdat")
+    assert content.index(b"moov") < media_start < len(content)
+    truncated = tmp_path / "truncated.mp4"
+    truncated.write_bytes(content[:media_start])
+    with pytest.raises(smoke.SmokeError, match="FFprobe MP4 verification"):
+        smoke.probe_clip_mp4(truncated)
 
 
 def test_cli_flags_and_environment(monkeypatch, capsys):
@@ -175,7 +197,8 @@ def test_mock_transcript_produces_clips_with_default_decoder_thresholds():
     assert all(highlight.end_sec - highlight.start_sec >= 5 for highlight in highlights)
 
 
-@pytest.mark.parametrize("failure", [None, "job_failed", "sse_closed", "no_completion", "other_job_completion"])
+@pytest.mark.parametrize("failure", [None, "job_failed", "sse_closed", "no_completion", "other_job_completion",
+                                     "range_bytes", "stale_clip_cut"])
 def test_upload_sse_completion_clip_and_telemetry_flow(monkeypatch, tmp_path, failure):
     job_id, clip_id = str(UUID(int=11)), str(UUID(int=12))
     video = tmp_path / "video.mp4"
@@ -183,6 +206,9 @@ def test_upload_sse_completion_clip_and_telemetry_flow(monkeypatch, tmp_path, fa
     confirmed = asyncio.Event()
     stream_connected = asyncio.Event()
     calls = []
+    clip_content = bytes(range(256)) * 4 + b"unrequested tail"
+    telemetry_route = ("GET", "api", "/api/v1/telemetry/summary")
+    upload_route = ("POST", "api", "/api/v1/uploads/init")
     health_and_web_routes = {
         ("GET", "api", "/health"), ("GET", "model", "/health"), ("GET", "web", "/"),
         ("GET", "web", "/telemetry"), ("GET", "web", f"/jobs/{job_id}"),
@@ -211,7 +237,7 @@ def test_upload_sse_completion_clip_and_telemetry_flow(monkeypatch, tmp_path, fa
             return httpx.Response(200, json={"status": "ok", "dependencies": {
                 name: {"status": "ok"} for name in ("postgres", "minio", "kafka", "model_service")
             }})
-        if route == ("POST", "api", "/api/v1/uploads/init"):
+        if route == upload_route:
             assert json.loads(request.content)["file_size_bytes"] == video.stat().st_size
             return httpx.Response(200, json={
                 "job_id": job_id, "object_key": "uploads/video.mp4", "upload_url": "http://storage/upload",
@@ -240,19 +266,28 @@ def test_upload_sse_completion_clip_and_telemetry_flow(monkeypatch, tmp_path, fa
                     "highlight_id": str(UUID(int=13)), "rank": 1, "start_sec": 5, "end_sec": 11,
                     "confidence": 0.95, "label": "highlight", "model_version": "mock", "batch_seq": 0,
                     "clip": {"clip_id": clip_id, "cut_mode": "stream_copy", "actual_start_sec": 5,
-                             "actual_end_sec": 11, "duration_sec": 6, "file_size_bytes": 8,
+                             "actual_end_sec": 11, "duration_sec": 6, "file_size_bytes": len(clip_content),
                              "cut_latency_ms": 1, "stream_url": "unused", "download_url": "unused"},
                 }],
             })
         if route == ("GET", "api", f"/api/v1/clips/{clip_id}/stream"):
             assert request.headers["Range"] == "bytes=0-1023"
-            return httpx.Response(206, headers={"Accept-Ranges": "bytes", "Content-Range": "bytes 0-7/8"},
-                                  content=b"clipdata")
+            partial = clip_content[:1024]
+            if failure == "range_bytes":
+                partial = b"\xff" + partial[1:]
+            return httpx.Response(206, headers={"Accept-Ranges": "bytes",
+                                               "Content-Range": f"bytes 0-1023/{len(clip_content)}"},
+                                  content=partial)
         if route == ("GET", "api", f"/api/v1/clips/{clip_id}/download"):
             return httpx.Response(200, headers={"Content-Disposition": 'attachment; filename="clip.mp4"'},
-                                  content=b"clipdata")
-        if route == ("GET", "api", "/api/v1/telemetry/summary"):
-            return httpx.Response(200, json=telemetry())
+                                  content=clip_content)
+        if route == telemetry_route:
+            payload = telemetry()
+            if confirmed.is_set():
+                for stage, stats in payload["stage_latency_ms"].items():
+                    if (failure, stage) != ("stale_clip_cut", "clip_cut"):
+                        stats["count"] += 1
+            return httpx.Response(200, json=payload)
         pytest.fail(f"Unexpected request: {route}")
 
     original_client = httpx.AsyncClient
@@ -262,7 +297,7 @@ def test_upload_sse_completion_clip_and_telemetry_flow(monkeypatch, tmp_path, fa
     probes = []
 
     def probe(path):
-        assert path.read_bytes() == b"clipdata"
+        assert path.read_bytes() == clip_content
         probes.append(path)
         return {}
 
@@ -271,13 +306,18 @@ def test_upload_sse_completion_clip_and_telemetry_flow(monkeypatch, tmp_path, fa
                                health_timeout_sec=1, job_timeout_sec=1, poll_interval_sec=0.001)
     if failure:
         expected_error = {"job_failed": "FAILED|job.failed", "sse_closed": "closed",
-                          "no_completion": "deadline", "other_job_completion": "deadline"}
+                          "no_completion": "deadline", "other_job_completion": "deadline",
+                          "range_bytes": "Range response bytes do not match the download",
+                          "stale_clip_cut": "clip_cut.*did not advance"}
         with pytest.raises(smoke.SmokeError, match=expected_error[failure]):
             smoke.run_smoke(config)
     else:
         report = smoke.run_smoke(config)
         assert report["sse_events"] == ["job.completed"] and report["clip_count"] == 1
         assert probes and all(not path.exists() for path in probes)
+        assert calls.index(telemetry_route) < calls.index(upload_route)
+        assert calls.count(telemetry_route) == 2
+        assert all(report["stage_latency_ms"][stage]["count"] == 2 for stage in smoke.STAGES)
         assert set(calls) == health_and_web_routes | {
             ("GET", "api", "/api/v1/health"), ("POST", "api", "/api/v1/uploads/init"),
             ("PUT", "storage", "/upload"), ("GET", "api", "/api/v1/jobs/stream"),

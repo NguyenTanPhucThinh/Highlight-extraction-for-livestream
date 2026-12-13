@@ -72,18 +72,22 @@ async def parse_sse(lines: AsyncIterator[str]) -> AsyncIterator[tuple[str, dict[
 
 
 def probe_clip_mp4(clip_path: Path) -> dict[str, Any]:
-    """Require a positive-duration MP4 with a video stream using FFprobe."""
+    """Require a positive-duration MP4 with video frames that decode without errors."""
     try:
         result = subprocess.run(
-            ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", str(clip_path)],
+            ["ffprobe", "-v", "error", "-select_streams", "V", "-count_frames",
+             "-show_format", "-show_streams", "-of", "json", str(clip_path)],
             capture_output=True, text=True, check=True, timeout=30,
         )
         probe = json.loads(result.stdout)
         duration = float(probe["format"]["duration"])
         if (
-            "mp4" not in probe["format"]["format_name"].split(",")
+            result.stderr.strip() or "mp4" not in probe["format"]["format_name"].split(",")
             or not math.isfinite(duration) or duration <= 0
-            or not any(stream.get("codec_type") == "video" for stream in probe["streams"])
+            or not any(
+                stream.get("codec_type") == "video" and int(stream.get("nb_read_frames", 0)) > 0
+                for stream in probe["streams"]
+            )
         ):
             raise ValueError("Not a playable MP4")
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
@@ -100,7 +104,7 @@ def check_health(payload: dict[str, Any]) -> None:
         raise SmokeError("API dependencies are not healthy")
 
 
-def check_telemetry(payload: dict[str, Any]) -> None:
+def check_telemetry(payload: dict[str, Any], baseline_counts: dict[str, int]) -> None:
     telemetry = TelemetrySummaryResponse.model_validate(payload)
     for stage in STAGES:
         stats = telemetry.stage_latency_ms.get(stage)
@@ -108,6 +112,9 @@ def check_telemetry(payload: dict[str, Any]) -> None:
             not math.isfinite(value) or value < 0 for value in (stats.p50, stats.p95, stats.avg)
         ):
             raise SmokeError(f"Telemetry stage {stage} has no valid samples")
+        baseline_count = baseline_counts.get(stage, 0)
+        if stats.count <= baseline_count:
+            raise SmokeError(f"Telemetry stage {stage} count did not advance ({baseline_count} -> {stats.count})")
 
 
 def check_range(response: httpx.Response, file_size: int) -> None:
@@ -195,6 +202,9 @@ async def _run_smoke(config: SmokeConfig) -> dict[str, Any]:
         raise SmokeError("Provide an existing non-empty MP4 video")
     async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
         await _wait_healthy(client, config)
+        telemetry_url = f"{config.api_url}/api/v1/telemetry/summary"
+        baseline = TelemetrySummaryResponse.model_validate((await _request(client, "GET", telemetry_url)).json())
+        baseline_counts = {stage: stats.count for stage, stats in baseline.stage_latency_ms.items()}
         upload = UploadInitResponse.model_validate((await _request(
             client, "POST", f"{config.api_url}/api/v1/uploads/init", json={
                 "source_filename": config.video_path.name, "content_type": "video/mp4",
@@ -253,14 +263,21 @@ async def _run_smoke(config: SmokeConfig) -> dict[str, Any]:
                 destination = Path(temporary) / f"{clip.clip_id}.mp4"
                 destination.write_bytes(download.content)
                 probe_clip_mp4(destination)
-        async with asyncio.timeout(config.health_timeout_sec):
-            while True:
-                telemetry = (await _request(client, "GET", f"{config.api_url}/api/v1/telemetry/summary")).json()
-                try:
-                    check_telemetry(telemetry)
-                    break
-                except SmokeError:
-                    await asyncio.sleep(config.poll_interval_sec)
+                if partial.content != download.content[:len(partial.content)]:
+                    raise SmokeError("Clip Range response bytes do not match the download")
+        last_telemetry_error = "Telemetry did not respond"
+        try:
+            async with asyncio.timeout(config.health_timeout_sec):
+                while True:
+                    telemetry = (await _request(client, "GET", telemetry_url)).json()
+                    try:
+                        check_telemetry(telemetry, baseline_counts)
+                        break
+                    except SmokeError as error:
+                        last_telemetry_error = str(error)
+                        await asyncio.sleep(config.poll_interval_sec)
+        except TimeoutError:
+            raise SmokeError(f"{last_telemetry_error} before the telemetry deadline") from None
         if config.web_url:
             for route in ("/", f"/jobs/{job_id}", "/telemetry"):
                 if (await _request(client, "GET", f"{config.web_url}{route}")).status_code != 200:
@@ -270,7 +287,7 @@ async def _run_smoke(config: SmokeConfig) -> dict[str, Any]:
 
 
 def run_smoke(config: SmokeConfig) -> dict[str, Any]:
-    """Run assertions and return a JSON-safe summary without signed upload URLs."""
+    """Verify an isolated stack where no other uploads can advance workspace telemetry."""
     try:
         return asyncio.run(_run_smoke(config))
     except (httpx.HTTPError, ValueError, TimeoutError):
