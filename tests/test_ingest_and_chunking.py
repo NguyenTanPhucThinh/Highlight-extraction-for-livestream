@@ -303,17 +303,20 @@ def test_completion_rejects_unconfirmable_object(upload_stack, settings, object_
         assert store.tags[key] == {"upload_state": "unconfirmed"}
 
 
-@pytest.mark.parametrize(("invalid_field", "code"), [
-    ("job_id", "INVALID_JOB_ID"),
-    ("source_filename", "INVALID_VIDEO_FORMAT"),
+@pytest.mark.parametrize(("job_id_override", "filename", "code"), [
+    ("bad-id", "recording.mp4", "INVALID_JOB_ID"),
+    (None, "", "INVALID_VIDEO_FORMAT"),
+    (None, "private..recording.mp4", "INVALID_VIDEO_FORMAT"),
+    (None, "nested/recording.mp4", "INVALID_VIDEO_FORMAT"),
+    (None, "nested\\recording.mp4", "INVALID_VIDEO_FORMAT"),
+    (None, "recording.mov", "INVALID_VIDEO_FORMAT"),
 ])
-def test_completion_rejects_invalid_request_with_existing_object(upload_stack, invalid_field, code):
+def test_completion_rejects_invalid_request_with_existing_object(upload_stack, job_id_override, filename, code):
     client, store, producer = upload_stack
     upload = init_upload(client).json()
-    job_id = "bad-id" if invalid_field == "job_id" else upload["job_id"]
+    job_id = job_id_override or upload["job_id"]
     key = f"uploads/{job_id}/video.mp4"
     store.put(key, upload["required_headers"], b"non-empty")
-    filename = "nested/recording.mp4" if invalid_field == "source_filename" else "recording.mp4"
     assert_problem(complete_upload(client, job_id, filename), 400, code)
     assert client.get("/api/v1/jobs").json() == []
     assert producer.messages == []
