@@ -216,10 +216,16 @@ def _snapshot(resources: ApiResources, connect_snapshot: str | None = None) -> d
 def _frame(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
 
-def _clips_updated_frame(state: dict[str, Any], new_clips: list[_ClipInfo]) -> str:
-    batch_seq = new_clips[-1].batch_seq if new_clips else None
-    new_ids = [clip.clip_id for clip in new_clips]
-    return _frame("job.clips_updated", {**state, "batch_seq": batch_seq, "new_clip_ids": new_ids})
+def _clips_updated_frames(state: dict[str, Any], new_clips: list[_ClipInfo]) -> list[str]:
+    if not new_clips:
+        return [_frame("job.clips_updated", {**state, "batch_seq": None, "new_clip_ids": []})]
+    grouped: dict[int, list[str]] = {}
+    for clip in sorted(new_clips, key=lambda item: item.batch_seq):
+        grouped.setdefault(clip.batch_seq, []).append(clip.clip_id)
+    return [
+        _frame("job.clips_updated", {**state, "batch_seq": batch_seq, "new_clip_ids": clip_ids})
+        for batch_seq, clip_ids in grouped.items()
+    ]
 
 
 def _clip_is_new(clip: _ClipInfo, *, missing_baseline: bool, connected_at: datetime) -> bool:
@@ -284,14 +290,14 @@ def _reconcile_snapshot(
                 if should_emit:
                     frames.append(_frame("job.progress", state))
                 if clip_should_emit and (new_clips or count > prior_count):
-                    frames.append(_clips_updated_frame(state, new_clips))
+                    frames.extend(_clips_updated_frames(state, new_clips))
         else:
             new_clips = [clip for clip in entry.clips if clip.clip_id not in seen]
             seen.update(clip.clip_id for clip in new_clips)
             if not terminal and state != old:
                 frames.append(_frame("job.progress", state))
             if status != "READY" and (new_clips or (not entry.clips and count > prior_count)):
-                frames.append(_clips_updated_frame(state, new_clips))
+                frames.extend(_clips_updated_frames(state, new_clips))
             if terminal and acknowledged.get(job_id) != status:
                 acknowledged[job_id] = status
                 frames.append(_frame("job.completed" if status == "READY" else "job.failed", state))
