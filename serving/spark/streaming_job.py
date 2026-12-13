@@ -4,13 +4,13 @@ import json
 import logging
 import os
 from collections.abc import Iterator, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from math import isfinite
 from typing import TYPE_CHECKING, Any, Literal
 
 from serving.common.config import Settings, get_settings
 from serving.common.inference import HighlightPredictor, PredictRequest, PredictResponse
-from serving.spark.interval_decoder import DecoderConfig, JobStreamState
+from serving.spark.interval_decoder import CHUNK_OVERLAP_ERROR_CODE, ChunkGeometryError, DecoderConfig, JobStreamState
 from serving.spark.model_client import worker_model_client
 from serving.spark.sinks import SparkSinkWriter
 from serving.spark.stt_udf import make_stt_pandas_udf
@@ -30,6 +30,8 @@ class SparkRuntimeConfig:
     starting_offsets: str = "earliest"
     model_timeout_sec: float = 30.0
     model_max_retries: int = 3
+    completed_state_ttl_sec: int = 3600
+    stalled_state_ttl_sec: int = 86400
 
     def __post_init__(self) -> None:
         if min(self.max_offsets_per_trigger, self.stt_concurrency) < 1:
@@ -38,6 +40,8 @@ class SparkRuntimeConfig:
             raise ValueError("model timeout must be finite and positive and retries non-negative")
         if not self.starting_offsets:
             raise ValueError("Spark starting offsets cannot be empty")
+        if min(self.completed_state_ttl_sec, self.stalled_state_ttl_sec) < 1:
+            raise ValueError("Spark state TTLs must be positive")
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "SparkRuntimeConfig":
@@ -52,6 +56,8 @@ class SparkRuntimeConfig:
             starting_offsets=values.get("SPARK_STARTING_OFFSETS", "earliest"),
             model_timeout_sec=float(values.get("MODEL_REQUEST_TIMEOUT_SEC", "30")),
             model_max_retries=int(values.get("MODEL_MAX_RETRIES", "3")),
+            completed_state_ttl_sec=int(values.get("SPARK_COMPLETED_STATE_TTL_SEC", "3600")),
+            stalled_state_ttl_sec=int(values.get("SPARK_STALLED_STATE_TTL_SEC", "86400")),
         )
 
 
@@ -136,12 +142,18 @@ def build_streaming_dataframe(
             if state.expires_at_ms:
                 group.setTimeoutDuration(state.expires_at_ms - now_ms)
             return
+        while True:
+            try:
+                batches = state.ingest_chunks(tuple(fresh.values()), predictor, config)
+                break
+            except ChunkGeometryError as error:
+                fresh[error.chunk.chunk_index] = replace(
+                    error.chunk, segments=(), failed=True,
+                    error_code=CHUNK_OVERLAP_ERROR_CODE, error_message=str(error),
+                )
         output = [{"kind": "chunk", "payload": asdict(chunk)} for chunk in fresh.values()]
-        output.extend(
-            {"kind": "decoded", "payload": asdict(batch)}
-            for batch in state.ingest_chunks(tuple(fresh.values()), predictor, config)
-        )
-        ttl_sec = settings.spark_completed_state_ttl_sec if state.complete else settings.spark_stalled_state_ttl_sec
+        output.extend({"kind": "decoded", "payload": asdict(batch)} for batch in batches)
+        ttl_sec = runtime.completed_state_ttl_sec if state.complete else runtime.stalled_state_ttl_sec
         state.expires_at_ms = now_ms + ttl_sec * 1000
         group.update((state.to_json(),))
         group.setTimeoutDuration(ttl_sec * 1000)

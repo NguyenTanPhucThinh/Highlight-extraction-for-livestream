@@ -16,7 +16,10 @@ Furthermore, enforcing `UNIQUE (job_id, rank)` on `highlights` and marking `jobs
 1. **Safe-to-Finalize Frontier in Spark:**
    - Spark's `applyInPandasWithState` operator buffers deduplicated transcript segments per `job_id` keyed by `chunk_index` until contiguous prefix coverage exists.
    - A segment `s` at global index `idx` has finalized `p_mean(s)` once all sliding windows covering `idx` have been scored (`idx < next_unscored_win_start`).
-   - Let `F` (`finalized_until_sec`) denote the `global_end_sec` of the last finalized segment before `next_unscored_win_start` (or video duration `D` once all chunks `0..total_chunks-1` are accounted for).
+   - While streaming, publish `F` (`finalized_until_sec`) as the minimum of the last finalized segment's `end_sec` and the lower bound on future segment starts.
+   - That lower bound is the minimum of the earliest `start_sec` of any buffered, unscored, or held segment and `chunk_end_sec - CHUNK_OVERLAP_SEC` for every non-final chunk awaiting its successor, clamped to zero for the video timeline.
+   - A geometry-failed chunk contributes no transcript or trusted overlap bound.
+   - Once all chunks `0..total_chunks-1` are accounted for and the tail is scored, publish `F = max(max_chunk_end_sec, last_segment_end_sec)`.
    - A merged candidate highlight interval `[start_sec, end_sec]` (`duration >= CLIP_MIN_DURATION_SEC`) is emitted mid-video as soon as `F - end_sec > CLIP_MERGE_GAP_SEC` (strictly greater), guaranteeing no later segment can merge into it.
    - Trailing intervals within `CLIP_MERGE_GAP_SEC` of `F` stay in Spark state until `F` advances or all chunks `0..total_chunks-1` (including `is_last_chunk = true`) finish and flush the tail.
    - Spark evicts finalized segments strictly prior to the active window overlap tail and trailing open interval after each committed batch to keep state memory bounded.

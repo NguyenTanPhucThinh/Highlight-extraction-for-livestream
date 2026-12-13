@@ -26,6 +26,7 @@ from serving.common.events import (
 from serving.common.kafka import create_producer, publish_event
 from serving.common.storage import analytics_metrics_key, create_s3_client, transcript_jsonl_key, transcript_parquet_key
 
+from .interval_decoder import CHUNK_OVERLAP_ERROR_CODE
 from .transcript_merger import GlobalTranscriptSegment, to_transcript_jsonl_line
 
 Record = Mapping[str, Any]
@@ -119,18 +120,21 @@ class SparkSinkWriter:
 
     def _write_chunk(self, conn: Connection, chunk: Record, current_status: str | None) -> PipelineDlqEvent | None:
         job_id, index = chunk["job_id"], chunk["chunk_index"]
-        if current_status in (None, "PENDING"):
+        geometry_failure = chunk["error_code"] == CHUNK_OVERLAP_ERROR_CODE
+        new_chunk = current_status in (None, "PENDING")
+        if new_chunk or geometry_failure:
             upsert_video_chunk(conn, {
                 "job_id": job_id, "chunk_index": index, "chunk_start_sec": chunk["chunk_start_sec"],
                 "chunk_end_sec": chunk["chunk_end_sec"], "overlap_sec": chunk["overlap_sec"],
                 "audio_minio_uri": chunk["audio_minio_uri"], "status": "FAILED" if chunk["failed"] else "TRANSCRIBED",
                 "stt_latency_ms": chunk["stt_latency_ms"], "error_message": chunk["error_message"],
             })
-            if chunk["stt_latency_ms"] is not None:
+            if new_chunk and chunk["stt_latency_ms"] is not None:
                 self._metric(conn, "stt_api", chunk["stt_latency_ms"], job_id=job_id)
         if chunk["failed"]:
             return PipelineDlqEvent(
-                job_id=job_id, chunk_index=index, stage="stt", error_code=chunk["error_code"],
+                job_id=job_id, chunk_index=index, stage="stateful_decode" if geometry_failure else "stt",
+                error_code=chunk["error_code"],
                 error_message=chunk["error_message"], original_payload={"audio_minio_uri": chunk["audio_minio_uri"]},
             )
         return None

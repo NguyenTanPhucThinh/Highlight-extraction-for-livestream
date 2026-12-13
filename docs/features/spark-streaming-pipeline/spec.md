@@ -61,11 +61,17 @@ sequenceDiagram
 - **Seam Ownership:** The ingest and Spark `CHUNK_OVERLAP_SEC` values must agree on the maximum seam width.
   Spark can index an unambiguous ordered prefix before the successor arrives, but resolves the remaining seam from the successor's declared start and overlap.
   A failed successor does not trim the preceding transcript.
+  Spark quarantines a chunk that exceeds the declared or trusted overlap bound and reports a claim-check-only `stateful_decode` DLQ event with code `CHUNK_OVERLAP_EXCEEDS_CONFIG`.
 - **State Retention:** `SPARK_COMPLETED_STATE_TTL_SEC` keeps a duplicate-suppression tombstone for one hour by default, and `SPARK_STALLED_STATE_TTL_SEC` expires incomplete groups after 24 hours without a new distinct chunk by default.
   Duplicate chunks do not extend these deadlines.
   After expiration, recovery requires replaying all chunks for the job; Kafka outputs remain at-least-once and persistence uses deterministic keys.
-  Use a fresh checkpoint when migrating from the pre-timeout operator and replay retained source data as needed.
-- **Safe-to-Finalize Frontier & State Eviction:** Candidate intervals `[start_sec, end_sec]` are emitted mid-video only when `F - end_sec > CLIP_MERGE_GAP_SEC`; trailing open intervals stay in state until `F` advances or all chunks `0..total_chunks-1` (including `is_last_chunk = true`) finish, while finalized prefixes prior to the window overlap tail and open trailing interval are evicted to bound memory.
+  Use a fresh checkpoint when migrating from the previous state format and replay retained source data as needed.
+- **Safe-to-Finalize Frontier & State Eviction:** While streaming, publish `F` as the minimum of the last finalized segment's `end_sec` and the lower bound on future segment starts.
+  That bound is the minimum of the earliest `start_sec` of any buffered, unscored, or held segment and `chunk_end_sec - CHUNK_OVERLAP_SEC` for every non-final chunk awaiting its successor, clamped to zero for the video timeline.
+  A geometry-failed chunk contributes no transcript or trusted overlap bound.
+  Emit a qualifying candidate mid-video only when the published `F - end_sec > CLIP_MERGE_GAP_SEC`.
+  Keep trailing candidates in state and evict finalized transcript prefixes.
+  Once all chunks `0..total_chunks-1` are accounted for and the tail is scored, publish `F = max(max_chunk_end_sec, last_segment_end_sec)` and flush the remaining qualifying candidates.
 - **Final Sentinel & Zero-Highlight Video:** Once all `0..total_chunks-1` chunks are finalized, Spark sets `jobs.highlights_finalized = TRUE`, `jobs.expected_clips`, transitions `jobs.status = 'CUTTING'` (where `STREAMING`), and always emits `livestream.highlights.ready` with `is_final_batch = true` (with `highlights: []` on zero-highlight videos or empty tails) rather than setting `jobs.status = 'READY'` directly.
 - **Poison Chunk Isolation:** Repeated STT failures after `STT_MAX_RETRIES` emit `livestream.pipeline.dlq` and mark the chunk `FAILED` without crashing the streaming query.
 - **Embedded vs. Served Parity:** Both inference paths invoke the shared `HighlightPredictor` contract so accuracy remains identical during SE363 latency/RAM benchmarks.

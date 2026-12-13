@@ -1,7 +1,8 @@
 """Checkpointable transcript assembly, window scoring, and interval decoding."""
 
 import json
-from collections.abc import Sequence
+from collections import ChainMap
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
@@ -19,6 +20,12 @@ from .transcript_merger import (
 )
 
 _HIGHLIGHTS_PER_EVENT = 128
+CHUNK_OVERLAP_ERROR_CODE = "CHUNK_OVERLAP_EXCEEDS_CONFIG"
+
+class ChunkGeometryError(ValueError):
+    def __init__(self, chunk: ChunkTranscript) -> None:
+        super().__init__("successor exceeds the configured chunk overlap")
+        self.chunk = chunk
 
 
 @dataclass(frozen=True)
@@ -96,20 +103,49 @@ class JobStreamState:
     segments: list[_ScoredSegment] = field(default_factory=list)
     candidates: list[_Candidate] = field(default_factory=list)
     pending_chunks: set[int] = field(default_factory=set)
-    next_chunk_start: float = 0
+    last_finalized_segment_end_sec: float = 0
+    max_chunk_end_sec: float = 0
+    max_trusted_chunk_end_sec: float = 0
     expires_at_ms: int = 0
+
+    def _validate_geometry(self, incoming: Mapping[int, ChunkTranscript], config: DecoderConfig) -> None:
+        for chunk in incoming.values():
+            if chunk.error_code != CHUNK_OVERLAP_ERROR_CODE and chunk.overlap_sec > config.chunk_overlap_sec:
+                raise ChunkGeometryError(chunk)
+        pending = ChainMap(incoming, self.chunks)
+        index = self.next_chunk
+        trusted_end = self.max_trusted_chunk_end_sec
+        while (chunk := pending.get(index)) is not None:
+            if chunk.error_code != CHUNK_OVERLAP_ERROR_CODE:
+                if (
+                    chunk.overlap_sec > config.chunk_overlap_sec
+                    or chunk.chunk_start_sec < trusted_end - config.chunk_overlap_sec
+                ):
+                    raise ChunkGeometryError(chunk)
+                trusted_end = max(trusted_end, chunk.chunk_end_sec)
+            if chunk.is_last_chunk:
+                break
+            index += 1
+
+    def _trusted_end(self, chunk: ChunkTranscript) -> float:
+        if chunk.error_code == CHUNK_OVERLAP_ERROR_CODE:
+            return self.max_trusted_chunk_end_sec
+        return max(self.max_trusted_chunk_end_sec, chunk.chunk_end_sec)
 
     def _assemble(self, config: DecoderConfig) -> list[GlobalTranscriptSegment]:
         indexed: list[GlobalTranscriptSegment] = []
         while self.next_chunk in self.chunks:
             chunk = self.chunks[self.next_chunk]
             successor = None if chunk.is_last_chunk else self.chunks.get(self.next_chunk + 1)
-            overlap_start = round(chunk.chunk_end_sec - config.chunk_overlap_sec, 3)
+            trusted_end = self._trusted_end(chunk)
+            overlap_start = trusted_end - config.chunk_overlap_sec
             owned = deduplicate_chunk_pair(chunk, next_chunk=successor)
-            if successor:
-                if successor.overlap_sec > config.chunk_overlap_sec or successor.chunk_start_sec < overlap_start:
-                    raise ValueError("successor exceeds the configured chunk overlap")
+            if successor and successor.error_code != CHUNK_OVERLAP_ERROR_CODE:
                 cutoff = successor.chunk_start_sec
+                if not successor.is_last_chunk:
+                    cutoff = min(cutoff, max(trusted_end, successor.chunk_end_sec) - config.chunk_overlap_sec)
+            elif successor:
+                cutoff = overlap_start
             elif chunk.is_last_chunk:
                 cutoff = float("inf")
             else:
@@ -138,11 +174,12 @@ class JobStreamState:
                 break
             del self.chunks[self.next_chunk]
             self.next_chunk += 1
+            self.max_chunk_end_sec = max(self.max_chunk_end_sec, chunk.chunk_end_sec)
+            self.max_trusted_chunk_end_sec = trusted_end
             if not chunk.failed:
                 self.pending_chunks.add(chunk.chunk_index)
             self.complete = chunk.is_last_chunk
             if self.complete:
-                self.next_chunk_start = chunk.chunk_end_sec
                 self.chunks.clear()
                 break
         return indexed
@@ -181,12 +218,12 @@ class JobStreamState:
     def _finalize_prefix(self, count: int, config: DecoderConfig) -> None:
         for entry in self.segments[:count]:
             segment = entry.segment
-            self.finalized_until_sec = max(self.finalized_until_sec, segment.end_sec)
+            self.last_finalized_segment_end_sec = segment.end_sec
             score = entry.total / entry.count if entry.count else 0.0
             if entry.failed or not entry.count or score < config.confidence_threshold:
                 continue
             previous = self.candidates[-1] if self.candidates else None
-            if previous and round(segment.start_sec - previous.end_sec, 3) <= config.merge_gap_sec:
+            if previous and segment.start_sec <= previous.end_sec + config.merge_gap_sec:
                 previous.end_sec = max(previous.end_sec, segment.end_sec)
                 previous.confidence_sum += score
                 previous.count += 1
@@ -194,11 +231,32 @@ class JobStreamState:
                 self.candidates.append(_Candidate(segment.start_sec, segment.end_sec, score))
         del self.segments[:count]
 
+    def _update_frontier(self, config: DecoderConfig) -> None:
+        if self.complete:
+            self.finalized_until_sec = max(self.max_chunk_end_sec, self.last_finalized_segment_end_sec)
+            return
+        frontier = self.last_finalized_segment_end_sec
+        if self.segments:
+            frontier = min(frontier, self.segments[0].segment.start_sec)
+        if self.seam_tail:
+            frontier = min(frontier, self.seam_tail[0].start_sec)
+        for chunk in self.chunks.values():
+            if chunk.segments:
+                frontier = min(frontier, min(segment.start_sec for segment in chunk.segments))
+            if not chunk.is_last_chunk and chunk.chunk_index + 1 not in self.chunks:
+                end = chunk.chunk_end_sec
+                if chunk.error_code == CHUNK_OVERLAP_ERROR_CODE:
+                    if chunk.chunk_index != self.next_chunk:
+                        continue
+                    end = self.max_trusted_chunk_end_sec
+                frontier = min(frontier, max(0.0, end - config.chunk_overlap_sec))
+        self.finalized_until_sec = frontier
+
     def _emit(self, config: DecoderConfig, *, final: bool = False) -> list[EmittedHighlight]:
         highlights = []
         waiting = []
         for candidate in self.candidates:
-            if not final and round(self.finalized_until_sec - candidate.end_sec, 3) <= config.merge_gap_sec:
+            if not final and self.finalized_until_sec <= candidate.end_sec + config.merge_gap_sec:
                 waiting.append(candidate)
             elif round(candidate.end_sec - candidate.start_sec, 3) >= config.min_duration_sec:
                 highlights.append(EmittedHighlight(
@@ -214,25 +272,28 @@ class JobStreamState:
     ) -> list[HighlightBatchOutput]:
         if self.complete:
             return []
+        incoming: dict[int, ChunkTranscript] = {}
         for chunk in incoming_chunks:
             if chunk.job_id != self.job_id:
                 raise ValueError("chunk does not belong to this job")
-            if chunk.chunk_index >= self.next_chunk:
-                self.chunks.setdefault(chunk.chunk_index, chunk)
+            if chunk.chunk_index >= self.next_chunk and (
+                chunk.chunk_index not in self.chunks or chunk.error_code == CHUNK_OVERLAP_ERROR_CODE
+            ):
+                incoming.setdefault(chunk.chunk_index, chunk)
+        self._validate_geometry(incoming, config)
+        self.chunks.update(incoming)
         new_segments = self._assemble(config)
         latency_ms = 0
         failed_chunks: set[int] = set()
-        highlights: list[EmittedHighlight] = []
         while len(self.segments) >= config.window_segments:
             latency_ms += self._score_window(self.segments[:config.window_segments], predictor, failed_chunks)
             self._finalize_prefix(config.window_stride, config)
-            highlights.extend(self._emit(config))
         if self.complete:
             if any(not entry.count and not entry.failed for entry in self.segments):
                 latency_ms += self._score_window(self.segments, predictor, failed_chunks)
             self._finalize_prefix(len(self.segments), config)
-            self.finalized_until_sec = max(self.finalized_until_sec, self.next_chunk_start)
-            highlights.extend(self._emit(config, final=True))
+        self._update_frontier(config)
+        highlights = self._emit(config, final=self.complete)
         retained = {entry.segment.chunk_index for entry in self.segments}
         retained.update(segment.chunk_index for segment in self.seam_tail)
         classified = self.pending_chunks - retained
