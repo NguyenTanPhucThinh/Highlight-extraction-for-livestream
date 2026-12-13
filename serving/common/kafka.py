@@ -1,44 +1,56 @@
 """Broker clients, delivery, and idempotent topic initialization."""
 
+import logging
+import subprocess
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
+from threading import Lock
+from time import monotonic
 from typing import Any
 
 from confluent_kafka import (
     Consumer,
-    ConsumerGroupTopicPartitions,
-    IsolationLevel,
     KafkaError,
     KafkaException,
     Message,
     Producer,
 )
-from confluent_kafka.admin import AdminClient, NewTopic, OffsetSpec
+from confluent_kafka.admin import AdminClient, NewTopic
 
 from .config import Settings
 from .events import KafkaEventBase
 
 MAX_EVENT_BYTES = 64 * 1024
+_logger = logging.getLogger(__name__)
+_lag_lock = Lock()
+_lag_sample: tuple[tuple[str, str, float], float, int | None] | None = None
 
 def get_consumer_lag_total(settings: Settings, timeout_sec: float = 1.0) -> int | None:
-    """Read lag for the Spark consumer's committed partitions without joining its group."""
-    group_id = "spark-highlight-consumer"
+    """Share a short-lived lag sample across concurrent telemetry requests."""
+    global _lag_sample
+    key = (settings.kafka_bootstrap_servers, settings.kafka_topic_audio_chunks, timeout_sec)
+    with _lag_lock:
+        if _lag_sample is not None and _lag_sample[0] == key and monotonic() < _lag_sample[1]:
+            return _lag_sample[2]
+        lag = _run_lag_probe(*key)
+        _lag_sample = (key, monotonic() + 1.0, lag)
+        return lag
+
+def _run_lag_probe(broker: str, topic: str, timeout_sec: float) -> int | None:
+    """Isolate librdkafka so a native fault cannot terminate the API process."""
     try:
-        admin = AdminClient({"bootstrap.servers": settings.kafka_bootstrap_servers})
-        request = ConsumerGroupTopicPartitions(group_id)
-        committed = admin.list_consumer_group_offsets([request], request_timeout=timeout_sec)[group_id].result()
-        partitions = [
-            part for part in committed.topic_partitions or () if part.topic == settings.kafka_topic_audio_chunks
-        ]
-        if not partitions or any(part.error is not None or part.offset < 0 for part in partitions):
-            return None
-        latest = admin.list_offsets(
-            {part: OffsetSpec.latest() for part in partitions},
-            isolation_level=IsolationLevel.READ_COMMITTED,
-            request_timeout=timeout_sec,
+        result = subprocess.run(
+            [sys.executable, "-m", "serving.common.kafka_lag_probe", broker, topic, str(timeout_sec)],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            timeout=3 * timeout_sec + 1, check=False,
         )
-        return sum(max(0, latest[part].result().offset - part.offset) for part in partitions)
-    except (KafkaException, TimeoutError):
+        if result.returncode:
+            _logger.warning("Kafka lag helper exited with status %d", result.returncode)
+            return None
+        value = result.stdout.strip()
+        return int(value) if value.isascii() and value.isdecimal() else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
         return None
 
 
