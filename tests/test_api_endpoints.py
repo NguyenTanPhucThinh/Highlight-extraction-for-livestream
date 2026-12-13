@@ -112,13 +112,14 @@ def insert_job(engine, status="STREAMING", days_ago=0):
     return job_id
 
 
-def insert_highlight(engine, job_id, start, confidence):
+def insert_highlight(engine, job_id, start, confidence, batch_seq=0):
     highlight_id = str(uuid4())
     with engine.begin() as connection:
         connection.execute(text("""
-            INSERT INTO highlights (id, job_id, start_sec, end_sec, confidence, model_version)
-            VALUES (:id, :job, :start, :end, :confidence, 'mock-v1')
-        """), {"id": highlight_id, "job": job_id, "start": start, "end": start + 5, "confidence": confidence})
+            INSERT INTO highlights (id, job_id, batch_seq, start_sec, end_sec, confidence, model_version)
+            VALUES (:id, :job, :batch_seq, :start, :end, :confidence, 'mock-v1')
+        """), {"id": highlight_id, "job": job_id, "batch_seq": batch_seq,
+               "start": start, "end": start + 5, "confidence": confidence})
     return highlight_id
 
 
@@ -819,3 +820,47 @@ def test_sse_fallback_populates_batch_seq_and_deduplicates_clip_ids(stack, monke
     asyncio.run(run())
     assert "pg_visible_in_snapshot" in sse._PG_CLIPS.text
     assert "highlights.batch_seq" in sse._PG_CLIPS.text
+
+
+@pytest.mark.parametrize("second_batch", [7, 8], ids=["same-batch", "distinct-batches"])
+def test_sse_fallback_keeps_clip_ids_in_their_own_batch(stack, second_batch):
+    engine, settings, store, app = stack
+    job = insert_job(engine)
+    first_highlight = insert_highlight(engine, job, 12, 0.9, batch_seq=7)
+    second_highlight = insert_highlight(engine, job, 22, 0.9, batch_seq=second_batch)
+    entered = threading.Event()
+    release = threading.Event()
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def block_first_read(_connection, _cursor, statement, _parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT") and not entered.is_set():
+            entered.set()
+            assert release.wait(timeout=3)
+
+    def offline(*_args, **_kwargs):
+        raise KafkaException("broker offline")
+
+    async def run():
+        async with open_sse(app(kafka_consumer_factory=offline)) as frame:
+            try:
+                assert await asyncio.to_thread(entered.wait, 3)
+                first_clip = insert_clip(engine, settings, store, job, first_highlight)
+                second_clip = insert_clip(engine, settings, store, job, second_highlight)
+            finally:
+                release.set()
+
+            expected = {7: {first_clip}}
+            expected.setdefault(second_batch, set()).add(second_clip)
+            observed = {}
+            for _batch in expected:
+                payload = await frame("job.clips_updated")
+                assert payload["job_id"] == job
+                assert payload["status"] == "STREAMING"
+                batch = payload["batch_seq"]
+                clip_ids = payload["new_clip_ids"]
+                assert batch in expected and batch not in observed, payload
+                assert set(clip_ids) == expected[batch] and len(clip_ids) == len(expected[batch]), payload
+                observed[batch] = set(clip_ids)
+            assert observed == expected
+
+    asyncio.run(run())
