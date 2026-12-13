@@ -14,7 +14,6 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.exc import OperationalError
 
-from serving.api import sse
 from serving.api.main import create_app
 from serving.api.schemas import DependencyCheck
 from serving.common.config import Settings
@@ -201,6 +200,19 @@ def test_jobs_rank_transcripts_and_delete_cascade(stack):
         for table in ("highlights", "clips", "transcript_segments"):
             assert connection.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar_one() == 0
 
+
+@pytest.mark.parametrize("status", ["UPLOADED", "CHUNKING", "STREAMING", "CUTTING"])
+def test_delete_active_job_preserves_job_and_objects(stack, status):
+    engine, _, store, app = stack
+    job = insert_job(engine, status)
+    objects = {f"{prefix}/{job}/media": b"item" for prefix in ("uploads", "chunks", "transcripts", "clips")}
+    store.objects.update(objects)
+
+    with TestClient(app()) as client:
+        assert_problem(client.delete(f"/api/v1/jobs/{job}"), 409, "JOB_ACTIVE_CONFLICT")
+        detail = client.get(f"/api/v1/jobs/{job}")
+        assert detail.status_code == 200 and detail.json()["status"] == status
+        assert store.objects == objects
 
 def test_clip_stream_ranges_download_and_cors(stack):
     engine, settings, store, app = stack
@@ -475,29 +487,33 @@ def test_sse_reconciles_postgres_deltas_without_kafka(stack):
     asyncio.run(run())
 
 
-def test_sse_replays_terminal_transition_after_delayed_snapshot(stack, monkeypatch):
+@pytest.mark.parametrize(("status", "event_name"), [("READY", "job.completed"), ("FAILED", "job.failed")])
+def test_sse_replays_terminal_transition_after_delayed_snapshot(stack, status, event_name):
     engine, _, _, app = stack
     job = insert_job(engine)
-    real_snapshot = sse._snapshot
-    gated = {"open": False}
+    database_available = False
+    failed_reads = 0
 
-    def delayed(resources):
-        if not gated["open"]:
-            raise OperationalError("SELECT 1", {}, RuntimeError("database is restarting"))
-        return real_snapshot(resources)
-
-    monkeypatch.setattr(sse, "_snapshot", delayed)
+    @event.listens_for(engine, "before_cursor_execute")
+    def delay_reads(_connection, _cursor, statement, parameters, _context, _executemany):
+        nonlocal failed_reads
+        if not database_available and statement.lstrip().upper().startswith("SELECT"):
+            failed_reads += 1
+            raise OperationalError(statement, parameters, RuntimeError("database is restarting"))
 
     def offline(*_args, **_kwargs):
         raise KafkaException("broker offline")
 
     async def run():
+        nonlocal database_available
         async with open_sse(app(kafka_consumer_factory=offline)) as frame:
+            assert failed_reads > 0
             with engine.begin() as connection:
                 connection.execute(text("""
-                    UPDATE jobs SET status = 'READY', completed_at = :at, updated_at = :at WHERE id = :id
-                """), {"at": (datetime.now(UTC) + timedelta(seconds=1)).isoformat(), "id": job})
-            gated["open"] = True
-            assert (await frame("job.completed"))["job_id"] == job
+                    UPDATE jobs SET status = :status, completed_at = :at, updated_at = :at WHERE id = :id
+                """), {"status": status, "at": datetime.now(UTC).isoformat(), "id": job})
+            database_available = True
+            payload = await frame(event_name)
+            assert payload["job_id"] == job and payload["status"] == status
 
     asyncio.run(run())
