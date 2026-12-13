@@ -46,8 +46,9 @@ Confirmed originals are outside the one-day rule and follow their separate reten
 
 The `app` profile declares API, ingest, model service, Spark streaming, and cutter build targets.
 The `web` profile declares the React workspace build target.
-These profiles validate now, but only enable them after their corresponding Dockerfiles land.
-Once available, launch both with `docker compose --env-file .env -f serving/docker-compose.yml --profile app --profile web up -d --build`.
+To run the implemented API and ingest targets with their dependencies, use `docker compose --env-file .env -f serving/docker-compose.yml up -d --build api ingest`.
+Set `INGEST_MAX_WORKERS` in the Compose environment to change the default of two concurrent ingest jobs.
+Enable the full `app` and `web` profiles only after the remaining Dockerfiles land.
 The example configuration uses mock speech-to-text and inference and does not require commercial credentials or model weights.
 
 ## Verify Locally

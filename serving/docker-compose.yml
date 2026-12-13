@@ -212,10 +212,24 @@ services:
       dockerfile: serving/api/Dockerfile
     ports:
       - '127.0.0.1:${API_PORT:-8000}:${API_PORT:-8000}'
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          python -c 'import os, urllib.request;
+          urllib.request.urlopen("http://127.0.0.1:" + os.getenv("API_PORT", "8000") + "/health", timeout=2).close()'
+      interval: 5s
+      timeout: 3s
+      retries: 12
 
   ingest:
     <<: *app
     mem_limit: 512m
+    restart: on-failure
+    environment:
+      INGEST_MAX_WORKERS: ${INGEST_MAX_WORKERS:-2}
+      INGEST_UPLOAD_RECOVERY_INTERVAL_SEC: ${INGEST_UPLOAD_RECOVERY_INTERVAL_SEC:-5}
+      INGEST_UPLOAD_RECOVERY_GRACE_SEC: ${INGEST_UPLOAD_RECOVERY_GRACE_SEC:-15}
     build:
       context: ..
       dockerfile: serving/ingest/Dockerfile
