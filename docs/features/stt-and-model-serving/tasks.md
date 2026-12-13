@@ -20,4 +20,5 @@
 ## Phase 3: Tests & Verification
 - [x] Unit test word-to-segment grouping, retry handling on mocked `429`/`503` responses, and `DeepgramSTTProvider` response parsing.
 - [x] Unit test `POST /v1/predict` contract validation and score bounds `[0.0, 1.0]`.
+- [x] Verify mock STT cues clear the default five-second clip minimum through the real interval decoder.
 - [x] Run `python3 scripts/check_guardrails.py` and `pytest`.

@@ -504,3 +504,29 @@ def test_compose_profiles_memory_healthchecks_and_wiring():
             assert svc["healthcheck"]["test"][-1] == "http://127.0.0.1:5173/health"
         assert svc["build"] == build
     assert services["ingest"]["depends_on"]["kafka-init"]["condition"] == "service_completed_successfully"
+    bindings = {
+        "postgres": ["127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"],
+        "minio": ["127.0.0.1:${MINIO_HOST_PORT:-9000}:9000", "127.0.0.1:${MINIO_CONSOLE_HOST_PORT:-9001}:9001"],
+        "kafka": ["127.0.0.1:${KAFKA_HOST_PORT:-29092}:29092"],
+        "spark-master": ["127.0.0.1:${SPARK_UI_HOST_PORT:-8080}:8080"],
+        "model-service": ["127.0.0.1:${MODEL_SERVICE_HOST_PORT:-8001}:8001"],
+        "api": ["127.0.0.1:${API_HOST_PORT:-8000}:${API_PORT:-8000}"],
+        "web": ["127.0.0.1:${WEB_HOST_PORT:-5173}:5173"],
+    }
+    for name, ports in bindings.items():
+        assert services[name]["ports"] == ports
+    assert services["kafka"]["environment"]["KAFKA_ADVERTISED_LISTENERS"].endswith(
+        "HOST://127.0.0.1:${KAFKA_HOST_PORT:-29092}"
+    )
+    assert services["api"]["environment"] == {
+        "MINIO_PUBLIC_ENDPOINT": "${MINIO_PUBLIC_ENDPOINT:-http://localhost:9000}",
+        "CORS_ORIGINS": "${CORS_ORIGINS:-http://localhost:5173}",
+        "MODEL_SERVICE_URL": "${MODEL_SERVICE_URL:-http://model-service:8001}",
+    }
+    assert services["spark-streaming"]["environment"]["STT_PROVIDER"] == "${STT_PROVIDER:-mock}"
+    assert services["spark-streaming"]["environment"]["MODEL_INFERENCE_MODE"] == "${MODEL_INFERENCE_MODE:-mock}"
+    assert services["spark-streaming"]["environment"]["MODEL_SERVICE_URL"] == (
+        "${MODEL_SERVICE_URL:-http://model-service:8001}"
+    )
+    assert "environment" not in services["model-service"]
+    assert services["spark-worker"]["volumes"] == services["spark-streaming"]["volumes"]

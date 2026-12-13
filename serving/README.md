@@ -48,8 +48,51 @@ The `app` profile declares API, ingest, model service, Spark streaming, and cutt
 The `web` profile declares the React workspace build target.
 To run the implemented API and ingest targets with their dependencies, use `docker compose --env-file .env -f serving/docker-compose.yml up -d --build api ingest`.
 Set `INGEST_MAX_WORKERS` in the Compose environment to change the default of two concurrent ingest jobs.
-Enable the full `app` and `web` profiles only after the remaining Dockerfiles land.
 The example configuration uses mock speech-to-text and inference and does not require commercial credentials or model weights.
+Start every service with `docker compose --env-file .env -f serving/docker-compose.yml --profile app --profile web up -d --build`.
+
+Host bindings are loopback-only and configurable independently of container ports.
+Set these variables in the shell or the Compose `--env-file` when defaults conflict with another project:
+
+| Variable | Default |
+| --- | --- |
+| `POSTGRES_HOST_PORT` | `5432` |
+| `MINIO_HOST_PORT` | `9000` |
+| `MINIO_CONSOLE_HOST_PORT` | `9001` |
+| `KAFKA_HOST_PORT` | `29092` |
+| `SPARK_UI_HOST_PORT` | `8080` |
+| `MODEL_SERVICE_HOST_PORT` | `8001` |
+| `API_HOST_PORT` | `8000` |
+| `WEB_HOST_PORT` | `5173` |
+
+Keep `MINIO_PUBLIC_ENDPOINT` aligned with `MINIO_HOST_PORT`, `VITE_API_BASE_URL` aligned with `API_HOST_PORT`, and `CORS_ORIGINS` aligned with the browser's web origin.
+Kafka's host advertised listener follows `KAFKA_HOST_PORT` automatically.
+Internal service addresses continue to use container ports.
+The Spark worker and streaming driver share the checkpoint volume so state survives worker container recreation.
+
+For an isolated mock-STT run that exercises Spark's HTTP model-service boundary, use:
+
+```sh
+export COMPOSE_PROJECT_NAME=highlight-e2e-task07
+export MINIO_HOST_PORT=19000 MINIO_CONSOLE_HOST_PORT=19001 SPARK_UI_HOST_PORT=18080
+export MINIO_PUBLIC_ENDPOINT=http://localhost:19000
+export STT_PROVIDER=mock MODEL_INFERENCE_MODE=http MODEL_SERVICE_URL=http://model-service:8001
+docker compose --env-file .env.example -f serving/docker-compose.yml --profile app --profile web up -d --build
+python scripts/e2e_docker_smoke.py --video-path /path/to/recorded.mp4
+RUN_DOCKER_E2E=1 pytest -v tests/e2e/test_docker_stack.py
+docker compose --env-file .env.example -f serving/docker-compose.yml --profile app --profile web down --volumes --remove-orphans
+```
+
+`MODEL_INFERENCE_MODE=http` in the shell selects HTTP inference for Spark, while the model service reads its predictor configuration from `.env.example` and optional `.env`.
+Leave the model service in mock mode for this credential-free check.
+The smoke runner checks health, signed direct upload, live SSE completion, highlights, ranged playback, FFprobe-verified downloads, stage telemetry, and web route HTTP responses.
+Override endpoints with `--api-url`, `--model-url`, and `--web-url`, or `E2E_API_URL`, `E2E_MODEL_URL`, and `E2E_WEB_URL`.
+Set `E2E_VIDEO_PATH` to reuse a local video; otherwise the opt-in pytest test generates a temporary 45-second synthetic MP4.
+The standalone runner requires `--video-path` or `E2E_VIDEO_PATH` and accepts health/job deadlines and a polling interval in seconds.
+An empty `--web-url` skips web checks when only the app profile is running.
+FFmpeg and FFprobe must be available on the host for live verification.
+The smoke runner creates jobs in the selected workspace; use an isolated Compose project and tear it down afterward to remove test data.
+Ordinary `pytest` skips the Docker test unless `RUN_DOCKER_E2E=1`.
 
 ## Verify Locally
 

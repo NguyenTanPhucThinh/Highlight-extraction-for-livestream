@@ -676,7 +676,7 @@ print(predictor.predict_window(PredictRequest.model_validate_json(sys.stdin.read
 def test_compose_exposes_model_and_gates_spark_on_model_readiness():
     compose = yaml.safe_load((Path(__file__).parents[1] / "serving/docker-compose.yml").read_text())
     model = compose["services"]["model-service"]
-    assert model["ports"] == ["127.0.0.1:8001:8001"]
+    assert model["ports"] == ["127.0.0.1:${MODEL_SERVICE_HOST_PORT:-8001}:8001"]
     assert model["mem_limit"] == "1536m" and model["profiles"] == ["app"]
     assert model["depends_on"]["minio-init"] == {"condition": "service_completed_successfully"}
     assert any("http://127.0.0.1:8001/health" in part for part in model["healthcheck"]["test"])
