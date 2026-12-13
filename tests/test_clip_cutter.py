@@ -5,7 +5,7 @@ import os
 import re
 import subprocess
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -167,6 +167,85 @@ class RecordingProducer:
     def flush(self, timeout: float) -> int:
         self.timeline.append("flush")
         return int(self.fail_flush)
+
+
+@dataclass
+class TransactionLog:
+    owners: dict[str, object] = field(default_factory=dict)
+    events: list[tuple[str, bytes, bytes]] = field(default_factory=list)
+    offsets: list[tuple[bytes, list[TopicPartition]]] = field(default_factory=list)
+
+
+class RecordingTransaction:
+    def __init__(self, transaction_id: str, broker: TransactionLog) -> None:
+        self.transaction_id = transaction_id
+        self.broker = broker
+        self.timeline: list[str] = []
+        self.pending: list[tuple[str, bytes, bytes]] = []
+        self.offsets: tuple[bytes, list[TopicPartition]] | None = None
+        self.before_commit: Callable[[], None] = lambda: None
+        self.after_commit: Callable[[], None] = lambda: None
+        self.fail_commit = False
+
+    def init_transactions(self, _timeout):
+        self.broker.owners[self.transaction_id] = self
+        self.timeline.append("init")
+
+    def _check_epoch(self):
+        if self.broker.owners[self.transaction_id] is not self:
+            raise KafkaException(KafkaError(KafkaError.PRODUCER_FENCED))
+
+    def begin_transaction(self):
+        self._check_epoch()
+        self.timeline.append("begin")
+
+    def produce(self, topic, *, key, value):
+        self._check_epoch()
+        self.pending.append((topic, key, value))
+        self.timeline.append("produce")
+
+    def poll(self, _timeout):
+        pass
+
+    def send_offsets_to_transaction(self, offsets, metadata, _timeout):
+        self._check_epoch()
+        self.offsets = metadata, offsets
+        self.timeline.append("stage offset")
+
+    def commit_transaction(self, _timeout):
+        self.before_commit()
+        self._check_epoch()
+        if self.fail_commit:
+            raise TimeoutError("transaction timed out")
+        assert self.offsets is not None
+        self.broker.offsets.append(self.offsets)
+        self.broker.events.extend(self.pending)
+        self.pending.clear()
+        self.timeline.append("commit")
+        self.after_commit()
+
+    def abort_transaction(self, _timeout):
+        self.pending.clear()
+        self.timeline.append("abort")
+
+
+def _message(worker: CutterWorker, event: HighlightsReadyEvent, offset: int = 0, payload: bytes | None = None):
+    message = Mock()
+    message.error.return_value = None
+    message.topic.return_value = worker.settings.kafka_topic_highlights_ready
+    message.partition.return_value = 0
+    message.offset.return_value = offset
+    message.value.return_value = event.model_dump_json().encode() if payload is None else payload
+    message.key.return_value = event.job_id.encode()
+    return message
+
+
+def _assign_for_test(consumer: Mock) -> None:
+    def subscribe(topics, *, on_assign, **_callbacks):
+        on_assign(consumer, [TopicPartition(topics[0], 0)])
+
+    consumer.subscribe.side_effect = subscribe
+
 
 
 @pytest.fixture
@@ -455,15 +534,21 @@ def test_process_message_rejects_negative_batch_sequence(engine, tmp_path) -> No
 @pytest.mark.parametrize("failure", [None, "malformed", "delivery", "storage", "database"])
 def test_kafka_offset_is_committed_only_after_successful_delivery(engine, source_video, tmp_path, failure) -> None:
     consumer = Mock()
+    _assign_for_test(consumer)
     store = LocalStore(source_video.read_bytes())
-    worker = _make_worker(engine, store, tmp_path, consumer=consumer)
+    broker = TransactionLog()
+    transaction = RecordingTransaction("test", broker)
+    worker = _make_worker(
+        engine, store, tmp_path, consumer=consumer, transactional_producer_factory=lambda _: transaction,
+    )
+    transaction.after_commit = worker.stop
     job_id = _seed_job(engine)
     intervals = [(0.0, 2.0)] if failure == "storage" else []
     batch = _batch(worker, job_id, *intervals)
     payload = _malformed_batch(batch) if failure == "malformed" else batch.model_dump_json().encode()
     error_type = None
     if failure == "delivery":
-        worker.producer.fail_flush = True
+        transaction.fail_commit = True
         error_type = TimeoutError
     elif failure == "storage":
         store.download_error = ClientError({"Error": {"Code": "503"}}, "GetObject")
@@ -473,12 +558,7 @@ def test_kafka_offset_is_committed_only_after_successful_delivery(engine, source
             connection.execute(text("DROP TABLE jobs"))
         error_type = OperationalError
 
-    message = Mock()
-    message.error.return_value = None
-    message.topic.return_value = worker.settings.kafka_topic_highlights_ready
-    message.partition.return_value = 0
-    message.value.return_value = payload
-    message.key.return_value = job_id.encode()
+    message = _message(worker, batch, offset=7, payload=payload)
     deadline = monotonic() + 5
     messages = iter([message])
 
@@ -487,32 +567,30 @@ def test_kafka_offset_is_committed_only_after_successful_delivery(engine, source
         sleep(0.001)
         return next(messages, None)
 
-    def commit(**_kwargs):
-        worker.producer.timeline.append("commit")
-        worker.stop()
-        return []
-
     consumer.poll.side_effect = poll
-    consumer.commit.side_effect = commit
+    consumer.consumer_group_metadata.return_value = b"generation"
     if error_type is None:
         worker.run_forever()
-        consumer.commit.assert_called_once_with(message=message, asynchronous=False)
-        assert worker.producer.timeline == ["produce", "flush", "commit"]
+        assert transaction.timeline == ["init", "begin", "produce", "stage offset", "commit"]
+        assert broker.offsets == [(b"generation", [TopicPartition(message.topic(), 0, 8)])]
     else:
         with pytest.raises(error_type):
             worker.run_forever()
-        consumer.commit.assert_not_called()
+        assert not broker.offsets
     if failure == "malformed":
-        topic, key, value = worker.producer.events[-1]
+        topic, key, value = broker.events[-1]
         assert topic == worker.settings.kafka_topic_dlq and key == job_id.encode()
         assert PipelineDlqEvent.model_validate_json(value).original_payload == {}
-    elif failure in {None, "delivery"}:
-        topic, key, value = worker.producer.events[-1]
+    elif failure is None:
+        topic, key, value = broker.events[-1]
         assert topic == worker.settings.kafka_topic_clips_ready and key == job_id.encode()
         event = ClipsReadyEvent.model_validate_json(value)
         assert (event.job_id, event.status, event.clip_count) == (job_id, "STREAMING", 0)
     else:
-        assert not worker.producer.events
+        assert not broker.events
+    if failure == "delivery":
+        assert transaction.timeline[-1] == "abort" and not transaction.pending
+    consumer.commit.assert_not_called()
     consumer.close.assert_called_once()
 
 
@@ -603,23 +681,23 @@ def test_mismatched_source_is_rejected_before_any_media_access(engine, source_vi
 @pytest.mark.parametrize("callback", ["on_revoke", "on_lost"])
 def test_rebalance_fences_inflight_real_cut(engine, source_video, range_store, tmp_path, monkeypatch, callback) -> None:
     old_consumer = Mock()
+    _assign_for_test(old_consumer)
     old_store, ranges = range_store
     replacement_store = LocalStore(source_video.read_bytes(), url=str(source_video))
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(scratch))
-    old = _make_worker(engine, old_store, tmp_path / "old", consumer=old_consumer)
+    broker = TransactionLog()
+    old = _make_worker(
+        engine, old_store, tmp_path / "old", consumer=old_consumer,
+        transactional_producer_factory=lambda transaction_id: RecordingTransaction(transaction_id, broker),
+    )
     replacement = _make_worker(engine, replacement_store, tmp_path / "replacement")
     job_id = _seed_job(engine)
     initial = _batch(old, job_id, (0.0, 2.0))
     cut_waiting, revoked, release = Event(), Event(), Event()
     old_store.range_gate = cut_waiting, release
-    message = Mock()
-    message.error.return_value = None
-    message.topic.return_value = old.settings.kafka_topic_highlights_ready
-    message.partition.return_value = 0
-    message.value.return_value = initial.model_dump_json().encode()
-    message.key.return_value = job_id.encode()
+    message = _message(old, initial)
     deliveries = iter([message])
 
     def poll(_timeout):
@@ -652,16 +730,107 @@ def test_rebalance_fences_inflight_real_cut(engine, source_video, range_store, t
                 sleep(0.01)
             assert not any(path.exists() for path in original_scratch)
             assert not old_run.done()
-            assert not old_store.upload_paths and not old.producer.events
+            assert not old_store.upload_paths and not broker.events and not broker.offsets
             old_consumer.commit.assert_not_called()
         finally:
             release.set()
             old.stop()
         old_run.result(timeout=5)
 
-    assert not old_store.upload_paths and not old.producer.events
+    assert not old_store.upload_paths and not broker.events and not broker.offsets
     old_consumer.commit.assert_not_called()
     assert len(replacement_store.upload_paths) == 1
     with engine.connect() as connection:
         assert connection.execute(text("SELECT status FROM jobs")).scalar_one() == "READY"
         assert connection.execute(text("SELECT id FROM clips")).scalars().all() == replay.new_clip_ids
+
+
+def test_queued_result_is_fenced_at_handoff(engine, tmp_path) -> None:
+    broker = TransactionLog()
+    old_consumer, replacement_consumer = Mock(), Mock()
+    _assign_for_test(old_consumer)
+    _assign_for_test(replacement_consumer)
+    old_consumer.consumer_group_metadata.return_value = b"old"
+    replacement_consumer.consumer_group_metadata.return_value = b"replacement"
+    queued, revoked, release = Event(), Event(), Event()
+    old_transactions: list[RecordingTransaction] = []
+
+    def gate_commit() -> None:
+        queued.set()
+        assert release.wait(timeout=10)
+
+    def create_old(transaction_id: str) -> RecordingTransaction:
+        producer = RecordingTransaction(transaction_id, broker)
+        producer.before_commit = gate_commit
+        old_transactions.append(producer)
+        return producer
+
+    old = _make_worker(
+        engine, LocalStore(b""), tmp_path / "old", consumer=old_consumer, transactional_producer_factory=create_old,
+    )
+
+    def create_replacement(transaction_id: str) -> RecordingTransaction:
+        producer = RecordingTransaction(transaction_id, broker)
+
+        def stop_after_final() -> None:
+            if len(broker.offsets) == 2:
+                replacement.stop()
+
+        producer.after_commit = stop_after_final
+        return producer
+
+    replacement = _make_worker(
+        engine, LocalStore(b""), tmp_path / "replacement", consumer=replacement_consumer,
+        transactional_producer_factory=create_replacement,
+    )
+    job_id = _seed_job(engine, status="CUTTING", finalized=True)
+    initial = _message(old, _batch(old, job_id), offset=7)
+    final = _message(old, _batch(old, job_id, sequence=1, final=True), offset=8)
+    partition = TopicPartition(initial.topic(), 0)
+
+    def poll_old(_timeout):
+        if not old_consumer.pause.called:
+            return initial
+        if queued.wait(timeout=0.01) and not revoked.is_set():
+            old_consumer.subscribe.call_args.kwargs["on_lost"](old_consumer, [partition])
+            revoked.set()
+        return None
+
+    def poll_replacement(_timeout):
+        sleep(0.001)
+        if not replacement_consumer.pause.called:
+            assert broker.owners[old_transactions[0].transaction_id] is not old_transactions[0]
+            return initial
+        if replacement_consumer.resume.call_count == 1 and replacement_consumer.pause.call_count == 1:
+            return final
+        return None
+
+    old_consumer.poll.side_effect = poll_old
+    replacement_consumer.poll.side_effect = poll_replacement
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        old_run = executor.submit(old.run_forever)
+        try:
+            assert revoked.wait(timeout=5)
+            old_producer, = old_transactions
+            assert old_producer.timeline == ["init", "begin", "produce", "stage offset"]
+            assert len(old_producer.pending) == 1
+            assert not broker.events and not broker.offsets
+            executor.submit(replacement.run_forever).result(timeout=5)
+            with engine.connect() as connection:
+                assert connection.execute(text("SELECT status FROM jobs")).scalar_one() == "READY"
+        finally:
+            release.set()
+            old.stop()
+            replacement.stop()
+        old_run.result(timeout=5)
+
+    assert old_producer.timeline[-1] == "abort"
+    assert not old_producer.pending
+    assert [(metadata, offsets[0].offset) for metadata, offsets in broker.offsets] == [
+        (b"replacement", 8), (b"replacement", 9),
+    ]
+    events = [ClipsReadyEvent.model_validate_json(value) for _, _, value in broker.events]
+    assert [(event.batch_seq, event.status) for event in events] == [(0, "STREAMING"), (1, "READY")]
+    old_consumer.commit.assert_not_called()
+    replacement_consumer.commit.assert_not_called()
+    assert not old.producer.timeline and not replacement.producer.timeline

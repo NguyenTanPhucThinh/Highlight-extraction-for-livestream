@@ -4,7 +4,7 @@ import json
 import logging
 import os
 import signal
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -13,11 +13,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
 from time import monotonic
-from typing import Any
+from typing import Any, Protocol
 from uuid import UUID, uuid4
 
 from botocore.exceptions import ClientError
-from confluent_kafka import KafkaException, Message, TopicPartition
+from confluent_kafka import KafkaException, TopicPartition
 from pydantic import ValidationError
 from sqlalchemy import Connection, Engine, Row, text
 
@@ -41,6 +41,9 @@ from .ffmpeg_cut import (
 
 logger = logging.getLogger(__name__)
 _CACHE_SWEEP_INTERVAL_SEC = 60.0
+_CONSUMER_GROUP = "clip-cutter"
+_TRANSACTION_INIT_TIMEOUT_SEC = 60.0
+_TRANSACTION_CALL_TIMEOUT_SEC = 15.0
 _UNKNOWN_JOB_ID = str(UUID(int=0))
 _JOB = "SELECT status, duration_sec, highlights_finalized, video_minio_uri FROM jobs WHERE id = :job_id"
 _CLIP_ID = text("SELECT id FROM clips WHERE highlight_id = :highlight_id")
@@ -84,16 +87,17 @@ class _PartitionRevoked(RuntimeError):
 class _PartitionLease:
     """Fence a delivery independently of subsequent assignments of its partition."""
 
-    def __init__(self) -> None:
+    def __init__(self, stopping: Event | None = None) -> None:
         self._revoked = Event()
         self._lock = Lock()
+        self._stopping = stopping
 
     def revoke(self) -> None:
         with self._lock:
             self._revoked.set()
 
     def check(self) -> None:
-        if self._revoked.is_set():
+        if self._revoked.is_set() or (self._stopping is not None and self._stopping.is_set()):
             raise _PartitionRevoked("partition ownership ended")
 
     @contextmanager
@@ -101,6 +105,27 @@ class _PartitionLease:
         with self._lock:
             self.check()
             yield
+
+
+class _TransactionalProducer(Protocol):
+    def init_transactions(self, timeout: float, /) -> None: ...
+    def begin_transaction(self) -> None: ...
+    def send_offsets_to_transaction(
+        self, offsets: list[TopicPartition], metadata: bytes, timeout: float, /,
+    ) -> None: ...
+    def commit_transaction(self, timeout: float, /) -> None: ...
+    def abort_transaction(self, timeout: float, /) -> None: ...
+
+
+_Outcome = ClipsReadyEvent | PipelineDlqEvent | None
+
+
+@dataclass(frozen=True)
+class _Delivery:
+    value: bytes | None
+    key: bytes | None
+    next_offset: TopicPartition
+    group_metadata: bytes
 
 
 def _permanent_error_code(error: CutterError) -> str:
@@ -142,8 +167,9 @@ class CutterWorker:
         *,
         db_engine: Engine,
         s3_client: Any,
-        producer: Any,
+        producer: Any | None = None,
         consumer: Any | None = None,
+        transactional_producer_factory: Callable[[str], _TransactionalProducer] | None = None,
         cache: VideoInputCache | None = None,
         policy: CutSubprocessPolicy = DEFAULT_CUT_POLICY,
         presigned_expiry_sec: int | None = None,
@@ -154,6 +180,7 @@ class CutterWorker:
         self.s3_client = s3_client
         self.producer = producer
         self.consumer = consumer
+        self._transactional_producer_factory = transactional_producer_factory or self._create_transactional_producer
         self.cache = cache if cache is not None else VideoInputCache(
             Path(os.getenv("CUTTER_CACHE_DIR", "/tmp/cutter")),
             ttl_sec=float(os.getenv("CUTTER_CACHE_TTL_SEC", "3600")),
@@ -179,16 +206,21 @@ class CutterWorker:
             self.cache.sweep_stale(active_job_ids={active_job_id} if active_job_id is not None else None)
             self._next_sweep = now + _CACHE_SWEEP_INTERVAL_SEC
 
-    def _publish_failure(
-        self, lease: _PartitionLease, job_id: str, code: str, message: str, video_uri: str | None = None,
-    ) -> None:
+    def _failure(self, job_id: str, code: str, message: str, video_uri: str | None = None) -> PipelineDlqEvent:
         logger.warning("Cutter rejected job %s (%s)", job_id, code)
-        event = PipelineDlqEvent(
+        return PipelineDlqEvent(
             job_id=job_id, stage="clip_cut", error_code=code, error_message=message,
             original_payload={"video_minio_uri": video_uri} if video_uri is not None else {},
         )
-        with lease.fence():
-            publish_event(self.producer, self.settings.kafka_topic_dlq, dlq_key(job_id), event, flush=True)
+
+    def _publish_outcome(
+        self, producer: Any, event: ClipsReadyEvent | PipelineDlqEvent, *, flush: bool,
+    ) -> None:
+        if isinstance(event, PipelineDlqEvent):
+            topic, key = self.settings.kafka_topic_dlq, dlq_key(event.job_id)
+        else:
+            topic, key = self.settings.kafka_topic_clips_ready, clips_ready_key(event.job_id)
+        publish_event(producer, topic, key, event, flush=flush)
 
     def _job(self, connection: Connection, event: HighlightsReadyEvent, *, lock: bool = False) -> Row:
         clause = " FOR UPDATE" if lock and connection.dialect.name == "postgresql" else ""
@@ -305,11 +337,7 @@ class CutterWorker:
             new_clip_ids=list(dict.fromkeys(clip_ids)), clip_count=count,
         )
 
-    def process_highlights_ready(
-        self, event: HighlightsReadyEvent, *, lease: _PartitionLease | None = None,
-    ) -> ClipsReadyEvent | None:
-        """Cut, persist, and publish a batch or send a claim-check dead letter."""
-        lease = lease if lease is not None else _PartitionLease()
+    def _process_highlights_ready(self, event: HighlightsReadyEvent, lease: _PartitionLease) -> _Outcome:
         source_mismatch = False
         try:
             lease.check()
@@ -321,71 +349,108 @@ class CutterWorker:
             with TemporaryDirectory(prefix="cutter-batch-") as scratch:
                 prepared = self._cut_batch(event, job.duration_sec, Path(scratch), lease)
                 result = self._persist_batch(event, prepared, lease)
-            if result is None:
-                return None
-            lease.check()
-            with self.db_engine.begin() as connection:
-                current = self._job(connection, event, lock=True)
-                if current.status == "READY" and not event.is_final_batch:
-                    return None
-                with lease.fence():
-                    publish_event(
-                        self.producer, self.settings.kafka_topic_clips_ready,
-                        clips_ready_key(event.job_id), result, flush=True,
-                    )
+            return result
         except CutterError as error:
             source_mismatch = isinstance(error, _SourceMismatch)
             video_uri = None if source_mismatch else event.video_minio_uri
-            self._publish_failure(lease, event.job_id, _permanent_error_code(error), str(error), video_uri)
-            return None
+            return self._failure(event.job_id, _permanent_error_code(error), str(error), video_uri)
         except ClientError as error:
             code = error.response.get("Error", {}).get("Code")
             status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
             if code not in {"404", "NoSuchKey", "NotFound"} and status != 404:
                 raise
-            self._publish_failure(
-                lease, event.job_id, "OBJECT_NOT_FOUND", "source object not found", event.video_minio_uri,
-            )
-            return None
+            return self._failure(event.job_id, "OBJECT_NOT_FOUND", "source object not found", event.video_minio_uri)
         finally:
             if event.is_final_batch and not source_mismatch:
                 with lease.fence():
                     self.cache.cleanup_job(event.job_id)
-        return result
 
-    def process_message(
-        self, raw_value: bytes | None, *, key: bytes | None = None, lease: _PartitionLease | None = None,
-    ) -> ClipsReadyEvent | None:
-        """Validate Kafka JSON before handing off to the clip worker."""
+    def _process_message(self, raw_value: bytes | None, key: bytes | None, lease: _PartitionLease) -> _Outcome:
+        lease.check()
         try:
             event = HighlightsReadyEvent.model_validate_json(raw_value)
         except ValidationError:
             job_id = _invalid_message_job_id(raw_value, key)
-            self._publish_failure(lease or _PartitionLease(), job_id, "INVALID_HIGHLIGHTS_EVENT",
-                                  "invalid highlights-ready message")
-            return None
-        return self.process_highlights_ready(event, lease=lease)
+            return self._failure(job_id, "INVALID_HIGHLIGHTS_EVENT", "invalid highlights-ready message")
+        return self._process_highlights_ready(event, lease)
+
+    def _publish_direct(self, outcome: _Outcome) -> ClipsReadyEvent | None:
+        if outcome is not None:
+            self._publish_outcome(self.producer, outcome, flush=True)
+        return outcome if isinstance(outcome, ClipsReadyEvent) else None
+
+    def process_highlights_ready(self, event: HighlightsReadyEvent) -> ClipsReadyEvent | None:
+        """Process a stand-alone batch with the explicitly injected producer."""
+        if self.producer is None:
+            raise RuntimeError("stand-alone batch processing requires an injected producer")
+        return self._publish_direct(self._process_highlights_ready(event, _PartitionLease()))
+
+    def process_message(self, raw_value: bytes | None, *, key: bytes | None = None) -> ClipsReadyEvent | None:
+        """Process a stand-alone message with the explicitly injected producer."""
+        if self.producer is None:
+            raise RuntimeError("stand-alone message processing requires an injected producer")
+        return self._publish_direct(self._process_message(raw_value, key, _PartitionLease()))
+
+    def _create_transactional_producer(self, transaction_id: str) -> _TransactionalProducer:
+        return create_producer(self.settings, **{"transactional.id": transaction_id, "transaction.timeout.ms": 60_000})
+
+    def _run_delivery(self, delivery: _Delivery, lease: _PartitionLease, producer: _TransactionalProducer) -> None:
+        outcome = self._process_message(delivery.value, delivery.key, lease)
+        lease.check()
+        timeout = _TRANSACTION_CALL_TIMEOUT_SEC
+        producer.begin_transaction()
+        try:
+            lease.check()
+            if outcome is not None:
+                self._publish_outcome(producer, outcome, flush=False)
+            lease.check()
+            producer.send_offsets_to_transaction([delivery.next_offset], delivery.group_metadata, timeout)
+            lease.check()
+            producer.commit_transaction(timeout)
+        except BaseException:
+            try:
+                producer.abort_transaction(timeout)
+            except KafkaException:
+                logger.warning("Could not abort cutter transaction; discarding the producer", exc_info=True)
+            raise
 
     def stop(self) -> None:
-        """Stop accepting new messages and finish in-flight work."""
+        """Stop accepting messages and abandon unsettled Kafka transactions."""
         self._stopping.set()
 
     def run_forever(self) -> None:
-        """Keep polling during long cuts and commit only delivered results or dead letters."""
-        consumer = self.consumer if self.consumer is not None else create_consumer(self.settings, "clip-cutter")
-        active: dict[Future[ClipsReadyEvent | None], Message] = {}
-        owned: dict[tuple[str, int], tuple[_PartitionLease, Future[ClipsReadyEvent | None]]] = {}
+        """Keep polling and atomically commit Kafka outcomes with their input offsets."""
+        consumer = self.consumer if self.consumer is not None else create_consumer(self.settings, _CONSUMER_GROUP)
+        active: dict[Future[None], tuple[str, int]] = {}
+        owned: dict[tuple[str, int], tuple[_PartitionLease, Future[None]]] = {}
+        producers: dict[tuple[str, int], _TransactionalProducer] = {}
+
+        def assign(_consumer: Any, partitions: list[TopicPartition]) -> None:
+            """Fence previous transactions before Kafka fetches stable group offsets."""
+            for partition in partitions:
+                if self._stopping.is_set():
+                    return
+                topic, partition_id = partition.topic, partition.partition
+                partition_key = (topic, partition_id)
+                if partition_key not in producers:
+                    producer = self._transactional_producer_factory(f"{_CONSUMER_GROUP}:{topic}:{partition_id}")
+                    producer.init_transactions(_TRANSACTION_INIT_TIMEOUT_SEC)
+                    producers[partition_key] = producer
 
         def revoke(_consumer: Any, partitions: list[TopicPartition]) -> None:
             for partition in partitions:
-                delivery = owned.pop((partition.topic, partition.partition), None)
+                partition_key = (partition.topic, partition.partition)
+                producers.pop(partition_key, None)
+                delivery = owned.pop(partition_key, None)
                 if delivery is not None:
                     lease, future = delivery
                     lease.revoke()
                     future.cancel()
 
         try:
-            consumer.subscribe([self.settings.kafka_topic_highlights_ready], on_revoke=revoke, on_lost=revoke)
+            consumer.subscribe(
+                [self.settings.kafka_topic_highlights_ready], on_assign=assign, on_revoke=revoke, on_lost=revoke,
+            )
             with ThreadPoolExecutor(max_workers=1) as executor, ExitStack() as delivery_cleanup:
                 def discard_unfinished() -> None:
                     for lease, future in owned.values():
@@ -393,35 +458,35 @@ class CutterWorker:
                         future.cancel()
 
                 delivery_cleanup.callback(discard_unfinished)
-                while not self._stopping.is_set() or active:
+                while not self._stopping.is_set():
                     if not active:
                         self._sweep_cache()
                     message = consumer.poll(0.25)
                     if message is not None and message.error() is not None:
                         raise KafkaException(message.error())
                     if message is not None and not self._stopping.is_set():
-                        topic_partition = (message.topic(), message.partition())
-                        consumer.pause([TopicPartition(*topic_partition)])
-                        lease = _PartitionLease()
-                        future = executor.submit(self.process_message, message.value(), key=message.key(), lease=lease)
-                        active[future] = message
-                        owned[topic_partition] = (lease, future)
-                    for future, finished in list(active.items()):
+                        topic, partition = message.topic(), message.partition()
+                        partition_key = (topic, partition)
+                        producer = producers.get(partition_key)
+                        if producer is None:
+                            continue
+                        consumer.pause([TopicPartition(topic, partition)])
+                        delivery = _Delivery(
+                            message.value(), message.key(), TopicPartition(topic, partition, message.offset() + 1),
+                            consumer.consumer_group_metadata(),
+                        )
+                        lease = _PartitionLease(self._stopping)
+                        future = executor.submit(self._run_delivery, delivery, lease, producer)
+                        active[future] = partition_key
+                        owned[partition_key] = (lease, future)
+                    for future, partition_key in list(active.items()):
                         if not future.done():
                             continue
-                        topic_partition = (finished.topic(), finished.partition())
-                        delivery = owned.get(topic_partition)
-                        if delivery is not None and delivery[1] is future:
-                            lease = delivery[0]
-                            lease.check()
+                        current = owned.get(partition_key)
+                        if current is not None and current[1] is future and not self._stopping.is_set():
                             future.result()
-                            offsets = consumer.commit(message=finished, asynchronous=False)
-                            for offset in offsets:
-                                if offset.error is not None:
-                                    raise KafkaException(offset.error)
-                            if not self._stopping.is_set():
-                                consumer.resume([TopicPartition(*topic_partition)])
-                            del owned[topic_partition]
+                            consumer.resume([TopicPartition(*partition_key)])
+                            del owned[partition_key]
                         del active[future]
         finally:
             consumer.close()
@@ -436,9 +501,7 @@ def main() -> None:
         cleanup.callback(engine.dispose)
         store = create_s3_client(settings, public=False)
         cleanup.callback(store.close)
-        producer = create_producer(settings)
-        cleanup.callback(producer.flush, 15.0)
-        worker = CutterWorker(settings, db_engine=engine, s3_client=store, producer=producer)
+        worker = CutterWorker(settings, db_engine=engine, s3_client=store)
 
         def stop(_signal: int, _frame: object) -> None:
             worker.stop()
