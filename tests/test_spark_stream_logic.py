@@ -1,11 +1,13 @@
 """Contract tests for Task 04's public Spark Python and packaging surfaces."""
 
 import json
+from dataclasses import asdict
 from importlib import import_module
 from importlib.util import find_spec
 from io import BytesIO
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock, Mock
 from uuid import UUID
 
 import httpx
@@ -14,7 +16,7 @@ import yaml
 from botocore.stub import Stubber
 
 from serving.common.config import Settings
-from serving.common.events import AudioChunkEvent, make_highlight_id
+from serving.common.events import AudioChunkEvent, HighlightsReadyEvent, make_highlight_id
 from serving.common.inference import PredictRequest, PredictResponse, SegmentScore
 from serving.common.storage import create_s3_client
 from serving.common.stt import STTRequest, STTResponse, TranscriptSegment
@@ -94,6 +96,102 @@ def test_align_drops_one_invalid_segment_and_preserves_valid_sibling(start, end,
     merger = spark_api("transcript_merger")
     aligned = merger.align_chunk_segments(JOB, 1, 25, 55, [transcript(start, end, text), transcript(8, 9, "keep")])
     assert [(item.start_sec, item.end_sec, item.text) for item in aligned] == [(33, 34, "keep")]
+
+def test_adr007_emits_at_scored_frontier_without_successor():
+    merger = spark_api("transcript_merger")
+    decoder = spark_api("interval_decoder")
+    state = decoder.JobStreamState(job_id=JOB)
+    config = decoder.DecoderConfig(window_segments=2, window_stride=2, merge_gap_sec=10)
+    predictor = WindowScores([{0: 0.9, 1: 0.1}])
+    first = chunk(merger, 0, [transcript(10, 16, "positive"), transcript(17, 30, "negative")])
+
+    batches = state.ingest_chunks([first], predictor, config)
+
+    assert predictor.calls == [(0, 1)]
+    assert [(batch.is_final_batch, batch.finalized_until_sec, batch.total_highlights_emitted) for batch in batches] == [
+        (False, 30, 1),
+    ]
+    assert [(item.start_sec, item.end_sec, item.highlight_id) for item in batches[0].highlights] == [
+        (10, 16, make_highlight_id(JOB, 10, 16)),
+    ]
+
+def wide_seam_chunks(merger):
+    first = chunk(merger, 0, [
+        transcript(10, 16, "opening"), transcript(21, 23, "earlier"), transcript(24, 28, "earlier copy"),
+    ], total=2)
+    last = merger.ChunkTranscript(
+        job_id=JOB, chunk_index=1, total_chunks=2, is_last_chunk=True,
+        chunk_start_sec=20, chunk_end_sec=50, overlap_sec=10,
+        segments=tuple(merger.align_chunk_segments(JOB, 1, 20, 50, [
+            transcript(4, 8, "later copy"), transcript(15, 22, "closing"),
+        ])),
+    )
+    return first, last
+
+@pytest.mark.parametrize("microbatches", [((0, 1),), ((1, 0),), ((0,), (1,)), ((1,), (0,))])
+@pytest.mark.parametrize("restore_checkpoint", [False, True])
+def test_wide_seam_ownership_matches_merger_across_microbatches(microbatches, restore_checkpoint):
+    merger = spark_api("transcript_merger")
+    decoder = spark_api("interval_decoder")
+    chunks = wide_seam_chunks(merger)
+    state = decoder.JobStreamState(job_id=JOB)
+    config = decoder.DecoderConfig(
+        window_segments=1, window_stride=1, chunk_overlap_sec=10, merge_gap_sec=1, min_duration_sec=1,
+    )
+    predictor = WindowScores([{index: 0.9} for index in range(4)])
+    batches = []
+    for indices in microbatches:
+        if restore_checkpoint:
+            state = decoder.JobStreamState.from_json(state.to_json())
+        batches.extend(state.ingest_chunks([chunks[index] for index in indices], predictor, config))
+
+    expected, _ = merger.merge_contiguous_chunks(dict(enumerate(chunks)))
+    assert [segment for batch in batches for segment in batch.new_segments] == expected
+    assert [(segment.segment_index, segment.chunk_index, segment.text) for segment in expected] == [
+        (0, 0, "opening"), (1, 0, "earlier"), (2, 1, "later copy"), (3, 1, "closing"),
+    ]
+    intervals = [(10, 16), (21, 28), (35, 42)]
+    assert [(item.start_sec, item.end_sec, item.highlight_id) for batch in batches for item in batch.highlights] == [
+        (start, end, make_highlight_id(JOB, start, end)) for start, end in intervals
+    ]
+    published = [batch for batch in batches if batch.highlights or batch.is_final_batch]
+    assert [batch.batch_seq for batch in published] == list(range(len(published)))
+    assert batches[-1].is_final_batch and batches[-1].total_highlights_emitted == len(intervals)
+
+def test_successor_cannot_exceed_configured_overlap():
+    merger = spark_api("transcript_merger")
+    decoder = spark_api("interval_decoder")
+    config = decoder.DecoderConfig(chunk_overlap_sec=9)
+    with pytest.raises(ValueError, match="successor exceeds the configured chunk overlap"):
+        decoder.JobStreamState(job_id=JOB).ingest_chunks(wide_seam_chunks(merger), WindowScores(), config)
+
+def test_sink_hot_path_persists_incremental_event_without_canonical_snapshot_reads():
+    sinks = spark_api("sinks")
+    decoder = spark_api("interval_decoder")
+    engine = MagicMock()
+    transaction = engine.begin.return_value.__enter__.return_value
+    transaction.execute.return_value.scalar_one_or_none.return_value = f"s3://highlight-lake/uploads/{JOB}/video.mp4"
+    storage = Mock()
+    producer = Mock()
+    producer.flush.return_value = 0
+    settings = Settings(_env_file=None)
+    writer = sinks.SparkSinkWriter(settings, engine=engine, s3_client=storage, producer=producer)
+    highlight = decoder.EmittedHighlight(make_highlight_id(JOB, 10, 16), 10, 16, 0.9)
+    intermediate = decoder.HighlightBatchOutput(JOB, 0, False, 30, 1, "test-model", (highlight,), (), ())
+    empty = decoder.HighlightBatchOutput(JOB, 1, False, 30, 1, "test-model", (), (), ())
+
+    assert writer.write_batch(0, [{"kind": "decoded", "payload": asdict(intermediate)}])["highlights_ready"] == 1
+    assert writer.write_batch(1, [{"kind": "decoded", "payload": asdict(empty)}])["highlights_ready"] == 0
+    assert writer.write_batch(2, [])["jobs"] == 0
+    engine.connect.assert_not_called()
+    storage.put_object.assert_not_called()
+    producer.produce.assert_called_once()
+    assert producer.produce.call_args.args == (settings.kafka_topic_highlights_ready,)
+    event = HighlightsReadyEvent.model_validate_json(producer.produce.call_args.kwargs["value"])
+    assert not event.is_final_batch
+    assert [(item.highlight_id, item.start_sec, item.end_sec) for item in event.highlights] == [
+        (highlight.highlight_id, 10, 16),
+    ]
 
 
 @pytest.mark.parametrize("poison_middle", [False, True])

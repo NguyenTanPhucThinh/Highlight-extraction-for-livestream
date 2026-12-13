@@ -20,6 +20,10 @@ from serving.common.storage import create_s3_client, transcript_jsonl_key, trans
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL_COMPOSE = """\
 services:
+  postgres:
+    ports: !override ['127.0.0.1::5432']
+  minio:
+    ports: !override ['127.0.0.1::9000']
   model-service:
     environment:
       MODEL_INFERENCE_MODE: mock
@@ -42,8 +46,76 @@ services:
       MODEL_SERVICE_URL: http://model-service:8001
       DEPLOYMENT_MODE: served_ai
       MODEL_CONFIDENCE_THRESHOLD: '0'
+      MODEL_WINDOW_SEGMENTS: '1'
+      MODEL_WINDOW_STRIDE: '1'
       CLIP_MIN_DURATION_SEC: '0.1'
-      CLIP_MERGE_GAP_SEC: '60'
+      CLIP_MERGE_GAP_SEC: '0.2'
+"""
+
+TIMEOUT_PROBE = """\
+import json
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep
+
+from serving.common.config import Settings
+from serving.spark.streaming_job import SparkRuntimeConfig, build_spark_session, build_streaming_dataframe
+
+completed, stalled = map(json.loads, sys.argv[1:])
+settings = Settings(spark_completed_state_ttl_sec=10, spark_stalled_state_ttl_sec=10)
+runtime = SparkRuntimeConfig.from_env()
+spark = build_spark_session(settings, runtime, master_override='local[2]')
+
+def await_result(predicate, description, seconds=120):
+    deadline = monotonic() + seconds
+    while monotonic() < deadline:
+        if predicate():
+            return
+        sleep(0.5)
+    raise AssertionError(f'{description}: {query.recentProgress}')
+
+def final_jobs():
+    payloads = (json.loads(row.record)['payload'] for row in spark.table('state_timeout_probe').collect())
+    return [payload['job_id'] for payload in payloads if payload.get('is_final_batch')]
+
+def add_batch(name, events):
+    staged = root / name
+    staged.write_text(''.join(json.dumps({'value': json.dumps(event)}) + '\\n' for event in events))
+    staged.rename(source / name)
+
+try:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        source = root / 'source'
+        source.mkdir()
+        add_batch('initial.json', [completed, stalled])
+        incoming = spark.readStream.schema('value string').json(str(source))
+        output = build_streaming_dataframe(spark, incoming, settings, runtime)
+        query = (
+            output.writeStream.format('memory').queryName('state_timeout_probe')
+            .trigger(processingTime='2 seconds').start()
+        )
+        try:
+            await_result(lambda: any(
+                progress['numInputRows'] == 2 and progress['stateOperators'][0]['numRowsTotal'] == 2
+                for progress in query.recentProgress if progress['stateOperators']
+            ), 'completed and stalled state groups were not both retained initially')
+            assert final_jobs() == [completed['job_id']]
+            await_result(lambda: any(
+                progress['numInputRows'] == 0 and progress['stateOperators'][0]['numRowsRemoved'] == 2
+                and progress['stateOperators'][0]['numRowsTotal'] == 0
+                for progress in query.recentProgress if progress['stateOperators']
+            ), 'no-data microbatch did not remove completed and stalled state')
+            add_batch('replay.json', [completed])
+            await_result(
+                lambda: final_jobs() == [completed['job_id']] * 2, 'completed input did not replay after expiry',
+            )
+            print('PASS: no-data microbatch removed 2 state groups; completed input replayed after expiry')
+        finally:
+            query.stop()
+finally:
+    spark.stop()
 """
 
 
@@ -72,17 +144,23 @@ def test_live_spark_local_checkpoint_recovery_and_sink_replay(tmp_path, request)
     ]
     environment = dict(os.environ, SPARK_MASTER_URL="local[2]")
 
-    def docker(*args, module=False, timeout=180, check=True):
+    def docker(*args, module=False, timeout=180, check=True, **options):
         override = ["-f", str(module_override)] if module else []
         return subprocess.run(
-            [*compose, *override, *args], cwd=ROOT, env=environment, check=check, timeout=timeout,
+            [*compose, *override, *args], cwd=ROOT, env=environment, check=check, timeout=timeout, **options,
         )
 
     docker("config", "--quiet")
     request.addfinalizer(lambda: docker("down", "--volumes", "--remove-orphans"))
+    docker("up", "-d", "--build", "spark-streaming", timeout=900)
+
+    def host_port(service, port):
+        binding = docker("port", service, str(port), capture_output=True, text=True).stdout.strip()
+        return int(binding.rsplit(":", 1)[1])
 
     settings = Settings(
-        _env_file=ROOT / ".env.example", postgres_host="127.0.0.1", minio_endpoint="http://127.0.0.1:9000",
+        _env_file=ROOT / ".env.example", postgres_host="127.0.0.1", postgres_port=host_port("postgres", 5432),
+        minio_endpoint=f"http://127.0.0.1:{host_port('minio', 9000)}",
         kafka_bootstrap_servers="127.0.0.1:29092",
     )
     engine = create_db_engine(settings)
@@ -149,28 +227,34 @@ def test_live_spark_local_checkpoint_recovery_and_sink_replay(tmp_path, request)
             rows("SELECT id, start_sec, end_sec FROM highlights WHERE job_id = :job ORDER BY start_sec", job=job_id),
         )
 
+    def read_event():
+        message = consumer.poll(1)
+        if message is None:
+            return None
+        assert message.error() is None, str(message.error())
+        assert len(message.value()) <= 64 * 1024
+        if message.topic() == settings.kafka_topic_dlq:
+            return PipelineDlqEvent.model_validate_json(message.value())
+        return HighlightsReadyEvent.model_validate_json(message.value())
+
     def received_finals(expected_jobs, expected_dlq=()):
         finals = {}
         dead_letters = []
 
         def poll():
-            message = consumer.poll(1)
-            if message is None:
-                return None
-            assert message.error() is None, str(message.error())
-            assert len(message.value()) <= 64 * 1024
-            if message.topic() == settings.kafka_topic_dlq:
-                dead_letters.append(PipelineDlqEvent.model_validate_json(message.value()))
-            else:
-                batch = HighlightsReadyEvent.model_validate_json(message.value())
-                if batch.is_final_batch:
-                    jobs, _, segments, highlights = snapshot(batch.job_id)
-                    assert jobs[0][1] and jobs[0][2] == batch.total_highlights_emitted == len(highlights)
-                    transcript_lines = get_object(transcript_jsonl_key(batch.job_id)).splitlines()
-                    assert [json.loads(line) for line in transcript_lines] == [
-                        {"start": start, "end": end, "text": words} for _, start, end, words in segments
-                    ]
-                    finals[batch.job_id] = batch
+            batch = read_event()
+            if isinstance(batch, PipelineDlqEvent):
+                dead_letters.append(batch)
+            elif isinstance(batch, HighlightsReadyEvent) and batch.is_final_batch:
+                jobs, _, segments, highlights = snapshot(batch.job_id)
+                assert jobs[0][1] and jobs[0][2] == batch.total_highlights_emitted == len(highlights)
+                transcript_lines = get_object(transcript_jsonl_key(batch.job_id)).splitlines()
+                assert [json.loads(line) for line in transcript_lines] == [
+                    {"start": start, "end": end, "text": words} for _, start, end, words in segments
+                ]
+                parquet = get_object(transcript_parquet_key(batch.job_id))
+                assert parquet[:4] == parquet[-4:] == b"PAR1"
+                finals[batch.job_id] = batch
             if expected_jobs <= finals.keys() and set(expected_dlq) <= {
                 (event.job_id, event.chunk_index) for event in dead_letters
             }:
@@ -180,7 +264,6 @@ def test_live_spark_local_checkpoint_recovery_and_sink_replay(tmp_path, request)
         return wait_until(poll, f"final Kafka events for {sorted(expected_jobs)}")
 
     try:
-        docker("up", "-d", "--build", "spark-streaming", timeout=900)
         consumer.subscribe([settings.kafka_topic_highlights_ready, settings.kafka_topic_dlq])
         job, sentinel, ready, barrier = (str(uuid4()) for _ in range(4))
         seed(job, 3)
@@ -191,6 +274,23 @@ def test_live_spark_local_checkpoint_recovery_and_sink_replay(tmp_path, request)
         for message in (first, last):
             upload(message)
         publish(first)
+
+        def receive_early():
+            batch = read_event()
+            if isinstance(batch, HighlightsReadyEvent) and batch.job_id == job:
+                assert not batch.is_final_batch and batch.highlights
+                return batch
+            return None
+
+        early = wait_until(receive_early, "non-empty Kafka highlight batch while the tail is withheld")
+        early_job, early_chunks, _, early_highlights = snapshot(job)
+        assert early_job == [("STREAMING", False, None, 1)]
+        assert [index for index, _ in early_chunks] == [first.chunk_index]
+        assert {(item.highlight_id, item.start_sec, item.end_sec) for item in early.highlights} <= {
+            (str(identifier), start, end) for identifier, start, end in early_highlights
+        }
+        assert not s3.list_objects_v2(Bucket=settings.minio_bucket, Prefix=f"transcripts/{job}/")["KeyCount"]
+
         wait_until(
             lambda: rows("SELECT 1 FROM video_chunks WHERE job_id = :job AND chunk_index = 0", job=job),
             "first persisted chunk before stopping the original driver",
@@ -260,12 +360,19 @@ def test_live_spark_local_checkpoint_recovery_and_sink_replay(tmp_path, request)
         ])
         module_override.write_text(
             f"{module_compose}    environment:\n      SPARK_CHECKPOINT_DIR: /tmp/spark-checkpoints/replay\n"
+            "      SPARK_MAX_OFFSETS_PER_TRIGGER: '1'\n"
         )
         docker("up", "-d", "--no-deps", "--force-recreate", "spark-streaming", module=True)
         replayed, _ = received_finals({job}, expected_dlq=[(job, 1)])
         assert replayed[job].highlights == original_final.highlights
         assert replayed[job].total_highlights_emitted == original_final.total_highlights_emitted
         assert snapshot(job) == persisted
+
+        docker("stop", "spark-streaming")
+        docker(
+            "run", "--rm", "--no-deps", "-T", "spark-streaming", "python3.11", "-",
+            ready_event.model_dump_json(), last.model_dump_json(), input=TIMEOUT_PROBE, text=True, timeout=240,
+        )
     except Exception:
         docker("logs", "--tail", "70", "spark-streaming", check=False)
         raise
