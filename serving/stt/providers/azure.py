@@ -15,7 +15,7 @@ from ..contracts import (
     TranscriptWord,
     post_json,
 )
-from ..grouping import normalize_segments
+from ..grouping import normalize_segments, require_chunk_duration
 
 
 class AzureSTTProvider:
@@ -38,6 +38,7 @@ class AzureSTTProvider:
     def transcribe(self, request: STTRequest) -> STTResponse:
         """Upload one chunk and translate millisecond offsets to seconds."""
         started = perf_counter()
+        duration = require_chunk_duration(request.audio_bytes, self.name)
         extension = "wav" if request.mime_type in {"audio/wav", "audio/x-wav"} else "flac"
         payload = post_json(
             self._client, self._url, self.name, timeout=self._timeout_sec,
@@ -58,7 +59,8 @@ class AzureSTTProvider:
                         for word in phrase.get("words", [])
                     ],
                 ))
+            normalized = normalize_segments(segments, duration=duration)
         except (KeyError, TypeError, ValueError, AttributeError):
             raise STTError("azure returned invalid timestamps", provider=self.name) from None
         return STTResponse(provider=self.name, language="vi-VN", latency_ms=int((perf_counter() - started) * 1000),
-                           segments=normalize_segments(segments))
+                           segments=normalized)

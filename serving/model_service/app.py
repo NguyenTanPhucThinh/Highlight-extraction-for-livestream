@@ -1,12 +1,14 @@
 """HTTP entrypoints for one loaded highlight model per process."""
 
 import logging
+from asyncio import sleep
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException
+from fastapi.concurrency import run_in_threadpool
 from pydantic import ValidationError
 
 from serving.common.config import Settings, get_settings
@@ -19,10 +21,22 @@ from .schemas import (
     ModelLoadError,
     PredictRequest,
     PredictResponse,
+    TransientModelStorageError,
 )
 
 logger = logging.getLogger(__name__)
 RuntimeMode = Literal["mock", "pytorch", "onnx"]
+_S3_STARTUP_BACKOFF_SEC = (0.5, 1.0, 2.0, 4.0)
+
+
+async def _load_predictor(settings: Settings) -> HighlightPredictor:
+    for delay in _S3_STARTUP_BACKOFF_SEC:
+        try:
+            return await run_in_threadpool(create_predictor, settings)
+        except TransientModelStorageError:
+            logger.warning("Retrying model storage in %.1f seconds", delay)
+            await sleep(delay)
+    return await run_in_threadpool(create_predictor, settings)
 
 
 def create_app(
@@ -39,7 +53,7 @@ def create_app(
         configuration = settings or get_settings()
         if startup_error is None:
             try:
-                loaded = predictor if predictor is not None else create_predictor(configuration)
+                loaded = predictor if predictor is not None else await _load_predictor(configuration)
                 mode = runtime_mode
                 if mode is None:
                     if isinstance(loaded, TorchHighlightPredictor):

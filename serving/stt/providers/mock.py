@@ -1,31 +1,15 @@
 """Offline Vietnamese e-commerce transcripts for local and CI use."""
 
-import io
-import wave
 from hashlib import sha256
 
 from ..contracts import STTRequest, STTResponse, TranscriptSegment
+from ..grouping import audio_duration_sec
 
 _CUES = (
     "Chốt đơn ngay để nhận mã giảm giá hôm nay!",
     "Flash sale, mua một tặng một trong hôm nay!",
     "Ưu đãi đặc biệt, miễn phí vận chuyển cho đơn này!",
 )
-
-
-def _duration(audio: bytes) -> float | None:
-    if audio.startswith(b"fLaC") and len(audio) >= 26 and audio[4] & 0x7F == 0:
-        stream = int.from_bytes(audio[18:26], "big")
-        sample_rate, samples = stream >> 44, stream & ((1 << 36) - 1)
-        if sample_rate and samples:
-            return samples / sample_rate
-    if audio.startswith(b"RIFF"):
-        try:
-            with wave.open(io.BytesIO(audio), "rb") as reader:
-                return reader.getnframes() / reader.getframerate()
-        except (wave.Error, EOFError):
-            return None
-    return None
 
 
 class MockSTTProvider:
@@ -41,7 +25,7 @@ class MockSTTProvider:
             _CUES[digest[0] % len(_CUES)],
             "Mình đọc bình luận của mọi người một chút nhé.",
         )
-        duration = _duration(request.audio_bytes)
+        duration = audio_duration_sec(request.audio_bytes)
         span = 9.0 if duration is None else min(duration, 9.0)
         return STTResponse(provider=self.name, language="vi", latency_ms=0, segments=[
             TranscriptSegment(start_sec=span * start, end_sec=span * end, text=text, confidence=0.95)

@@ -16,7 +16,7 @@ from ..contracts import (
     TranscriptWord,
     post_json,
 )
-from ..grouping import group_words_into_segments
+from ..grouping import group_words_into_segments, require_chunk_duration
 
 
 def _token_provider(credentials_path: str) -> Callable[[], str]:
@@ -71,6 +71,7 @@ class GoogleSTTProvider:
     def transcribe(self, request: STTRequest) -> STTResponse:
         """Convert Google duration strings to chunk-local seconds."""
         started = perf_counter()
+        duration = require_chunk_duration(request.audio_bytes, self.name)
         payload = post_json(
             self._client, "https://speech.googleapis.com/v1/speech:recognize", self.name, timeout=self._timeout_sec,
             headers={"Authorization": f"Bearer {self._token_provider()}"},
@@ -88,7 +89,8 @@ class GoogleSTTProvider:
                         end_sec=float(word["endTime"].removesuffix("s")),
                         text=word["word"], confidence=word.get("confidence"),
                     ) for word in alternatives[0].get("words", []))
+            segments = group_words_into_segments(words, duration=duration)
         except (KeyError, TypeError, ValueError, AttributeError):
             raise STTError("google returned invalid timestamps", provider=self.name) from None
         return STTResponse(provider=self.name, language="vi-VN", latency_ms=int((perf_counter() - started) * 1000),
-                           segments=group_words_into_segments(words))
+                           segments=segments)

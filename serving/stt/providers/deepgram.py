@@ -14,7 +14,7 @@ from ..contracts import (
     TranscriptWord,
     post_json,
 )
-from ..grouping import group_words_into_segments, normalize_segments
+from ..grouping import group_words_into_segments, normalize_segments, require_chunk_duration
 
 
 def _words(items: list[dict[str, Any]]) -> list[TranscriptWord]:
@@ -42,6 +42,7 @@ class DeepgramSTTProvider:
     def transcribe(self, request: STTRequest) -> STTResponse:
         """Prefer utterance timings, falling back to sentence-grouped word timings."""
         started = perf_counter()
+        duration = require_chunk_duration(request.audio_bytes, self.name)
         payload = post_json(
             self._client, "https://api.deepgram.com/v1/listen", self.name, timeout=self._timeout_sec,
             params={"model": "nova-2", "language": "vi", "punctuate": "true", "utterances": "true",
@@ -56,11 +57,12 @@ class DeepgramSTTProvider:
                 segments = normalize_segments([TranscriptSegment(
                     start_sec=item["start"], end_sec=item["end"], text=item["transcript"],
                     confidence=item.get("confidence"), words=_words(item.get("words", [])),
-                ) for item in utterances])
+                ) for item in utterances], duration=duration)
             else:
                 channels = results.get("channels") or []
                 alternatives = (channels[0].get("alternatives") or []) if channels else []
-                segments = group_words_into_segments(_words(alternatives[0].get("words", []))) if alternatives else []
+                words = _words(alternatives[0].get("words", [])) if alternatives else []
+                segments = group_words_into_segments(words, duration=duration)
         except (KeyError, TypeError, ValueError, AttributeError):
             raise STTError("deepgram returned invalid timestamps", provider=self.name) from None
         return STTResponse(provider=self.name, language="vi", latency_ms=int((perf_counter() - started) * 1000),

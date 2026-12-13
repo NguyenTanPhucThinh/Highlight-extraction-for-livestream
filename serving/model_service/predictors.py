@@ -11,6 +11,9 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import Literal, Protocol
 
+from boto3.exceptions import RetriesExceededError
+from botocore.exceptions import ClientError, ConnectionError, HTTPClientError
+
 from serving.common.config import Settings, get_settings
 from serving.common.storage import create_s3_client, parse_s3_uri
 
@@ -22,6 +25,7 @@ from .schemas import (
     PredictRequest,
     PredictResponse,
     SegmentScore,
+    TransientModelStorageError,
 )
 
 _HIGHLIGHT_CUE = re.compile(
@@ -47,8 +51,16 @@ def _local_artifact(artifact_uri: str, s3_client: ArtifactStorage | None) -> Ite
     with TemporaryDirectory(prefix="highlight-model-") as directory:
         artifact = Path(directory) / object_path.name
         config = artifact.with_name("config.json")
-        s3_client.download_file(bucket, str(object_path.with_name(config.name)), str(config))
-        s3_client.download_file(bucket, key, str(artifact))
+        try:
+            s3_client.download_file(bucket, str(object_path.with_name(config.name)), str(config))
+            s3_client.download_file(bucket, key, str(artifact))
+        except (ConnectionError, HTTPClientError, RetriesExceededError):
+            raise TransientModelStorageError("unable to reach S3 model storage") from None
+        except ClientError as error:
+            status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
+            if status in {408, 429, 500, 502, 503, 504}:
+                raise TransientModelStorageError("S3 model storage is temporarily unavailable") from None
+            raise ModelLoadError("S3 model artifact or manifest could not be downloaded") from None
         yield artifact
 
 
@@ -65,8 +77,6 @@ def _score_values(raw_scores: object, count: int) -> list[float]:
         raise ModelInferenceError("model returned the wrong number of scores")
     scores = []
     for value in raw_scores:
-        if isinstance(value, (list, tuple)) and len(value) == 1:
-            value = value[0]
         if (not isinstance(value, (int, float)) or isinstance(value, bool)
                 or not 0.0 <= value <= 1.0 or not isfinite(value)):
             raise ModelInferenceError("model must return a finite probability for each segment")
@@ -164,11 +174,27 @@ class TorchHighlightPredictor(_ArtifactHighlightPredictor):
 
         model = torch.jit.load(str(artifact), map_location="cpu")
         model.eval()
+        schema = model.forward.schema
+        arguments = [str(argument.type) for argument in schema.arguments if argument.name != "self"]
+        if arguments != ["List[str]"] or [str(result.type) for result in schema.returns] != ["Tensor"]:
+            raise ModelLoadError("TorchScript forward must accept List[str] and return a probability Tensor")
 
-        def run(texts: list[str]) -> object:
+        def batch_scores(texts: list[str]) -> torch.Tensor:
             with torch.inference_mode():
                 output = model(texts)
-                return output.tolist() if isinstance(output, torch.Tensor) else output
+            if (not isinstance(output, torch.Tensor) or output.ndim != 1 or len(output) != len(texts)
+                    or not output.is_floating_point()):
+                raise ModelInferenceError("TorchScript must return one floating-point score per input string")
+            return output
+
+        try:
+            batch_scores(["warmup"])
+            batch_scores(["warmup", "warmup"])
+        except Exception:
+            raise ModelLoadError("TorchScript output must be a rank-one floating-point tensor of batch size") from None
+
+        def run(texts: list[str]) -> object:
+            return batch_scores(texts).tolist()
 
         return run
 
@@ -184,18 +210,16 @@ class OnnxHighlightPredictor(_ArtifactHighlightPredictor):
 
         session = onnxruntime.InferenceSession(str(artifact), providers=["CPUExecutionProvider"])
         inputs, outputs = session.get_inputs(), session.get_outputs()
-        if len(inputs) != 1 or inputs[0].type != "tensor(string)" or len(outputs) != 1:
-            raise ModelLoadError("ONNX model must expose one string input and one probability output")
-        input_spec = inputs[0]
-        rank = len(input_spec.shape)
-        if rank not in {1, 2} or (rank == 2 and isinstance(input_spec.shape[1], int) and input_spec.shape[1] != 1):
-            raise ModelLoadError("ONNX string input must have shape [batch] or [batch, 1]")
+        if (len(inputs) != 1 or inputs[0].type != "tensor(string)" or len(inputs[0].shape) != 1
+                or isinstance(inputs[0].shape[0], int)):
+            raise ModelLoadError("ONNX model must expose one tensor(string) input with shape [batch]")
+        if (len(outputs) != 1 or outputs[0].type not in {"tensor(float)", "tensor(double)", "tensor(float16)"}
+                or len(outputs[0].shape) != 1 or isinstance(outputs[0].shape[0], int)):
+            raise ModelLoadError("ONNX model must expose one floating-point output with shape [batch]")
 
         def run(texts: list[str]) -> object:
             values = np.array(texts, dtype=object)
-            if rank == 2:
-                values = values.reshape(-1, 1)
-            return session.run([outputs[0].name], {input_spec.name: values})[0].tolist()
+            return session.run([outputs[0].name], {inputs[0].name: values})[0].tolist()
 
         return run
 

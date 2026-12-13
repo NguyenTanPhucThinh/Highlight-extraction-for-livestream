@@ -25,6 +25,11 @@ class ModelLoadError(Exception):
     """The configured artifact could not be prepared for inference."""
 
 
+class TransientModelStorageError(ModelLoadError):
+    """Object storage is temporarily unavailable and the load may be retried."""
+
+
+
 class ModelInferenceError(Exception):
     """A loaded predictor failed to produce one valid score per segment."""
 
@@ -37,7 +42,7 @@ class ModelArtifactConfig(BaseModel):
     artifact_filename: str = Field(min_length=1)
     window_segments: int = Field(ge=1)
     window_stride: int = Field(ge=1)
-    tokenizer_or_encoder: str = Field(min_length=1)
+    tokenizer_or_encoder: Literal["embedded"]
     requires_word_segmentation: bool
 
     @model_validator(mode="after")
