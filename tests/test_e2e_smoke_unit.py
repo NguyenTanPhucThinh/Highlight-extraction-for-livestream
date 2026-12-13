@@ -29,15 +29,17 @@ def telemetry():
     }
 
 
-def test_health_requires_all_dependencies():
+@pytest.mark.parametrize("dependency", ["postgres", "minio", "kafka", "model_service"])
+@pytest.mark.parametrize("defect", ["missing", "unhealthy"])
+def test_health_requires_all_dependencies(dependency, defect):
     payload = {"status": "ok", "dependencies": {
         name: {"status": "ok"} for name in ("postgres", "minio", "kafka", "model_service")
     }}
     smoke.check_health(payload)
-    payload["dependencies"].pop("kafka")
-    with pytest.raises(smoke.SmokeError, match="dependencies"):
-        smoke.check_health(payload)
-    payload["dependencies"]["kafka"] = {"status": "error"}
+    if defect == "missing":
+        del payload["dependencies"][dependency]
+    else:
+        payload["dependencies"][dependency]["status"] = "error"
     with pytest.raises(smoke.SmokeError):
         smoke.check_health(payload)
 
@@ -69,17 +71,23 @@ def test_sse_frames_comments_multiline_and_job_id():
 
 
 @pytest.mark.parametrize("size", [8, 2048])
-def test_range_checks_status_headers_and_length(size):
+@pytest.mark.parametrize("defect", ["status", "accept_ranges", "content_range", "total_size", "body_length"])
+def test_range_checks_status_headers_and_length(size, defect):
     end = min(1023, size - 1)
     headers = {"Accept-Ranges": "bytes", "Content-Range": f"bytes 0-{end}/{size}"}
-    smoke.check_range(httpx.Response(206, headers=headers, content=b"x" * (end + 1)), size)
-    for response in (
-        httpx.Response(200, headers=headers, content=b"x" * (end + 1)),
-        httpx.Response(206, content=b"x" * (end + 1)),
-        httpx.Response(206, headers=headers, content=b"x"),
-    ):
-        with pytest.raises(smoke.SmokeError):
-            smoke.check_range(response, size)
+    content = b"x" * (end + 1)
+    smoke.check_range(httpx.Response(206, headers=headers, content=content), size)
+    if defect == "accept_ranges":
+        del headers["Accept-Ranges"]
+    elif defect == "content_range":
+        del headers["Content-Range"]
+    elif defect == "total_size":
+        headers["Content-Range"] = f"bytes 0-{end}/{size + 1}"
+    elif defect == "body_length":
+        content = content[:-1]
+    response = httpx.Response(200 if defect == "status" else 206, headers=headers, content=content)
+    with pytest.raises(smoke.SmokeError):
+        smoke.check_range(response, size)
 
 
 @pytest.mark.parametrize("defect", [None, "no_video", "zero_duration", "wrong_container", "ffprobe_error"])
@@ -167,7 +175,7 @@ def test_mock_transcript_produces_clips_with_default_decoder_thresholds():
     assert all(highlight.end_sec - highlight.start_sec >= 5 for highlight in highlights)
 
 
-@pytest.mark.parametrize("failure", [None, "job_failed", "sse_closed", "no_completion"])
+@pytest.mark.parametrize("failure", [None, "job_failed", "sse_closed", "no_completion", "other_job_completion"])
 def test_upload_sse_completion_clip_and_telemetry_flow(monkeypatch, tmp_path, failure):
     job_id, clip_id = str(UUID(int=11)), str(UUID(int=12))
     video = tmp_path / "video.mp4"
@@ -175,6 +183,10 @@ def test_upload_sse_completion_clip_and_telemetry_flow(monkeypatch, tmp_path, fa
     confirmed = asyncio.Event()
     stream_connected = asyncio.Event()
     calls = []
+    health_and_web_routes = {
+        ("GET", "api", "/health"), ("GET", "model", "/health"), ("GET", "web", "/"),
+        ("GET", "web", "/telemetry"), ("GET", "web", f"/jobs/{job_id}"),
+    }
 
     class Events(httpx.AsyncByteStream):
         async def __aiter__(self):
@@ -184,35 +196,40 @@ def test_upload_sse_completion_clip_and_telemetry_flow(monkeypatch, tmp_path, fa
                 return
             await confirmed.wait()
             if failure != "no_completion":
-                yield f'event: job.completed\ndata: {{"job_id":"{job_id}"}}\n\n'.encode()
+                event_job = str(UUID(int=14)) if failure == "other_job_completion" else job_id
+                event_name = "job.failed" if failure == "job_failed" else "job.completed"
+                yield f'event: {event_name}\ndata: {{"job_id":"{event_job}"}}\n\n'.encode()
             await asyncio.Event().wait()
 
     def handle(request):
         path = request.url.path
-        calls.append((request.method, path))
-        if path == "/api/v1/health":
+        route = (request.method, request.url.host, path)
+        calls.append(route)
+        if route in health_and_web_routes:
+            return httpx.Response(200, json={"status": "ok"})
+        if route == ("GET", "api", "/api/v1/health"):
             return httpx.Response(200, json={"status": "ok", "dependencies": {
                 name: {"status": "ok"} for name in ("postgres", "minio", "kafka", "model_service")
             }})
-        if path == "/api/v1/uploads/init":
+        if route == ("POST", "api", "/api/v1/uploads/init"):
             assert json.loads(request.content)["file_size_bytes"] == video.stat().st_size
             return httpx.Response(200, json={
                 "job_id": job_id, "object_key": "uploads/video.mp4", "upload_url": "http://storage/upload",
                 "method": "PUT", "required_headers": {"x-amz-tagging": "upload_state=unconfirmed",
                                                        "If-None-Match": "*"}, "expires_in_sec": 3600,
             })
-        if path == "/upload":
-            assert request.method == "PUT" and request.content == video.read_bytes()
+        if route == ("PUT", "storage", "/upload"):
+            assert request.content == video.read_bytes()
             assert request.headers["if-none-match"] == "*"
             assert request.headers["x-amz-tagging"] == "upload_state=unconfirmed"
             return httpx.Response(200)
-        if path == "/api/v1/jobs/stream":
+        if route == ("GET", "api", "/api/v1/jobs/stream"):
             return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=Events())
-        if path.endswith("/complete"):
+        if route == ("POST", "api", f"/api/v1/uploads/{job_id}/complete"):
             assert stream_connected.is_set()
             confirmed.set()
             return httpx.Response(202, json={})
-        if path == f"/api/v1/jobs/{job_id}":
+        if route == ("GET", "api", f"/api/v1/jobs/{job_id}"):
             return httpx.Response(200, json={
                 "job_id": job_id, "source_filename": video.name,
                 "status": "FAILED" if failure == "job_failed" else "READY",
@@ -227,16 +244,16 @@ def test_upload_sse_completion_clip_and_telemetry_flow(monkeypatch, tmp_path, fa
                              "cut_latency_ms": 1, "stream_url": "unused", "download_url": "unused"},
                 }],
             })
-        if path == f"/api/v1/clips/{clip_id}/stream":
+        if route == ("GET", "api", f"/api/v1/clips/{clip_id}/stream"):
             assert request.headers["Range"] == "bytes=0-1023"
             return httpx.Response(206, headers={"Accept-Ranges": "bytes", "Content-Range": "bytes 0-7/8"},
                                   content=b"clipdata")
-        if path == f"/api/v1/clips/{clip_id}/download":
+        if route == ("GET", "api", f"/api/v1/clips/{clip_id}/download"):
             return httpx.Response(200, headers={"Content-Disposition": 'attachment; filename="clip.mp4"'},
                                   content=b"clipdata")
-        if path == "/api/v1/telemetry/summary":
+        if route == ("GET", "api", "/api/v1/telemetry/summary"):
             return httpx.Response(200, json=telemetry())
-        return httpx.Response(200, json={"status": "ok"})
+        pytest.fail(f"Unexpected request: {route}")
 
     original_client = httpx.AsyncClient
     monkeypatch.setattr(smoke.httpx, "AsyncClient", lambda **kwargs: original_client(
@@ -253,13 +270,21 @@ def test_upload_sse_completion_clip_and_telemetry_flow(monkeypatch, tmp_path, fa
     config = smoke.SmokeConfig("http://api", "http://model", "http://web", video,
                                health_timeout_sec=1, job_timeout_sec=1, poll_interval_sec=0.001)
     if failure:
-        with pytest.raises(smoke.SmokeError, match="FAILED|closed|deadline"):
+        expected_error = {"job_failed": "FAILED|job.failed", "sse_closed": "closed",
+                          "no_completion": "deadline", "other_job_completion": "deadline"}
+        with pytest.raises(smoke.SmokeError, match=expected_error[failure]):
             smoke.run_smoke(config)
     else:
         report = smoke.run_smoke(config)
         assert report["sse_events"] == ["job.completed"] and report["clip_count"] == 1
         assert probes and all(not path.exists() for path in probes)
-        assert ("GET", "/telemetry") in calls and ("GET", f"/jobs/{job_id}") in calls
+        assert set(calls) == health_and_web_routes | {
+            ("GET", "api", "/api/v1/health"), ("POST", "api", "/api/v1/uploads/init"),
+            ("PUT", "storage", "/upload"), ("GET", "api", "/api/v1/jobs/stream"),
+            ("POST", "api", f"/api/v1/uploads/{job_id}/complete"), ("GET", "api", f"/api/v1/jobs/{job_id}"),
+            ("GET", "api", f"/api/v1/clips/{clip_id}/stream"), ("GET", "api", f"/api/v1/clips/{clip_id}/download"),
+            ("GET", "api", "/api/v1/telemetry/summary"),
+        }
 
 
 def test_unhealthy_stack_respects_deadline_and_redacts_network_errors(monkeypatch, tmp_path):
