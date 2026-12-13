@@ -20,4 +20,5 @@
 ## Phase 3: Tests & Verification
 - [x] Verify PySpark local mode with `MockSTTProvider` and mock `model-service` in Docker.
 - [x] Verify checkpoint recovery and zero duplicate rows under simulated batch replay.
+- [x] Mount the same checkpoint volume on the Docker worker and streaming driver for durable state-store recovery.
 - [x] Run `python3 scripts/check_guardrails.py` and `pytest`.

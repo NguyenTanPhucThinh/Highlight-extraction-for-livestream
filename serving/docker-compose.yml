@@ -33,7 +33,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-highlight_user}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_local_postgres}
     ports:
-      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
     volumes:
       - pg-data:/var/lib/postgresql/data
       - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
@@ -53,8 +53,8 @@ services:
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change_me_local_minio}
       MINIO_API_CORS_ALLOW_ORIGIN: ${CORS_ORIGINS:-http://localhost:5173}
     ports:
-      - '127.0.0.1:9000:9000'
-      - '127.0.0.1:9001:9001'
+      - '127.0.0.1:${MINIO_HOST_PORT:-9000}:9000'
+      - '127.0.0.1:${MINIO_CONSOLE_HOST_PORT:-9001}:9001'
     volumes:
       - minio-data:/bitnami/minio/data
     healthcheck:
@@ -113,7 +113,7 @@ services:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,HOST://:29092
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,HOST://127.0.0.1:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,HOST://127.0.0.1:${KAFKA_HOST_PORT:-29092}
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,HOST:PLAINTEXT
       KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
@@ -126,7 +126,7 @@ services:
       KAFKA_LOG_DIRS: /var/lib/kafka/data
       KAFKA_HEAP_OPTS: -Xms256m -Xmx384m
     ports:
-      - '127.0.0.1:29092:29092'
+      - '127.0.0.1:${KAFKA_HOST_PORT:-29092}:29092'
     volumes:
       - kafka-data:/var/lib/kafka/data
     healthcheck:
@@ -174,7 +174,7 @@ services:
     mem_limit: 512m
     command: [/opt/spark/bin/spark-class, org.apache.spark.deploy.master.Master, --host, spark-master]
     ports:
-      - '127.0.0.1:8080:8080'
+      - '127.0.0.1:${SPARK_UI_HOST_PORT:-8080}:8080'
     healthcheck:
       test: [CMD, curl, --fail, --silent, 'http://127.0.0.1:8080/json/']
       interval: 5s
@@ -184,6 +184,8 @@ services:
   spark-worker:
     <<: *spark
     mem_limit: 2200m
+    volumes:
+      - spark-checkpoints:${SPARK_CHECKPOINT_DIR:-/tmp/spark-checkpoints}
     command:
       - /opt/spark/bin/spark-class
       - org.apache.spark.deploy.worker.Worker
@@ -208,7 +210,7 @@ services:
       context: ..
       dockerfile: serving/model_service/Dockerfile
     ports:
-      - '127.0.0.1:8001:8001'
+      - '127.0.0.1:${MODEL_SERVICE_HOST_PORT:-8001}:8001'
     healthcheck:
       test:
         - CMD
@@ -222,11 +224,15 @@ services:
   api:
     <<: *app
     mem_limit: 512m
+    environment:
+      MINIO_PUBLIC_ENDPOINT: ${MINIO_PUBLIC_ENDPOINT:-http://localhost:9000}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
+      MODEL_SERVICE_URL: ${MODEL_SERVICE_URL:-http://model-service:8001}
     build:
       context: ..
       dockerfile: serving/api/Dockerfile
     ports:
-      - '127.0.0.1:${API_PORT:-8000}:${API_PORT:-8000}'
+      - '127.0.0.1:${API_HOST_PORT:-8000}:${API_PORT:-8000}'
     healthcheck:
       test:
         - CMD-SHELL
@@ -275,6 +281,9 @@ services:
       - /app/serving/spark/streaming_job.py
     environment:
       DEPLOYMENT_MODE: ${DEPLOYMENT_MODE:-served_ai}
+      STT_PROVIDER: ${STT_PROVIDER:-mock}
+      MODEL_INFERENCE_MODE: ${MODEL_INFERENCE_MODE:-mock}
+      MODEL_SERVICE_URL: ${MODEL_SERVICE_URL:-http://model-service:8001}
       MODEL_MAX_RETRIES: ${MODEL_MAX_RETRIES:-3}
       MODEL_REQUEST_TIMEOUT_SEC: ${MODEL_REQUEST_TIMEOUT_SEC:-30}
       SPARK_CHECKPOINT_DIR: ${SPARK_CHECKPOINT_DIR:-/tmp/spark-checkpoints}
@@ -308,7 +317,7 @@ services:
     environment:
       VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
     ports:
-      - '127.0.0.1:5173:5173'
+      - '127.0.0.1:${WEB_HOST_PORT:-5173}:5173'
     healthcheck:
       test: [CMD, wget, -qO-, 'http://127.0.0.1:5173/health']
       interval: 15s

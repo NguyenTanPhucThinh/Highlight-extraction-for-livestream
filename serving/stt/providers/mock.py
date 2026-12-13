@@ -26,7 +26,7 @@ class MockSTTProvider:
             "Mình đọc bình luận của mọi người một chút nhé.",
         )
         duration = audio_duration_sec(request.audio_bytes)
-        span = 9.0 if duration is None else min(duration, 9.0)
+        span = 18.0 if duration is None else min(duration, 18.0)
         return STTResponse(provider=self.name, language="vi", latency_ms=0, segments=[
             TranscriptSegment(start_sec=span * start, end_sec=span * end, text=text, confidence=0.95)
             for (start, end), text in zip(((0, 0.25), (0.30, 0.65), (0.70, 1)), texts, strict=True)
