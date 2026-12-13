@@ -11,11 +11,7 @@ from serving.api.deps import HealthChecker, KafkaConsumerFactory, KafkaLagProvid
 from serving.api.errors import ApiError, register_error_handlers
 from serving.api.routes import clips, health, jobs, telemetry, uploads
 from serving.common.config import Settings, get_settings
-from serving.common.kafka import (
-    create_consumer,
-    default_spark_lag_provider,
-    get_consumer_lag_total,
-)
+from serving.common.kafka import create_consumer, default_spark_lag_provider
 
 MAX_METADATA_BODY_BYTES = 16 * 1024
 _UPLOAD_PREFIX = "/api/v1/uploads/"
@@ -95,7 +91,6 @@ def create_app(
     kafka_producer: Any | None = None,
     kafka_consumer_factory: KafkaConsumerFactory = create_consumer,
     kafka_lag_provider: KafkaLagProvider = default_spark_lag_provider,
-    edge_lag_provider: KafkaLagProvider = get_consumer_lag_total,
     health_checker: HealthChecker | None = None,
     sse_poll_interval_sec: float = 2.0,
 ) -> FastAPI:
@@ -107,7 +102,6 @@ def create_app(
             settings, db_engine=db_engine, s3_client=s3_client,
             public_s3_client=public_s3_client, kafka_producer=kafka_producer,
             kafka_consumer_factory=kafka_consumer_factory, kafka_lag_provider=kafka_lag_provider,
-            edge_lag_provider=edge_lag_provider,
             health_checker=health_checker, sse_poll_interval_sec=sse_poll_interval_sec,
         ),
     )

@@ -9,14 +9,13 @@ it('shows health, throughput and cached lag, and refreshes the selected window',
   const user = userEvent.setup();
   vi.spyOn(api, 'health').mockResolvedValue(health);
   const summary = vi.spyOn(api, 'telemetry').mockImplementation(async minutes => ({
-    ...telemetry, window_minutes: minutes, stage_latency_ms: {}, edge_consumer_lag: 2,
+    ...telemetry, window_minutes: minutes, stage_latency_ms: {},
   }));
   render(<TelemetryPage />);
   const services = screen.getByRole('region', { name: 'Service health' });
   expect(await within(services).findByText('Degraded')).toBeInTheDocument();
   for (const label of ['PostgreSQL', 'MinIO', 'Kafka', 'Model service']) expect(within(services).getByText(label)).toBeInTheDocument();
   expect(await screen.findByText(/Last recorded sample/)).toBeInTheDocument();
-  expect(screen.getByText('Edge workers (ingest + cutter): 2')).toBeInTheDocument();
   expect(screen.getByText('2.70×')).toBeInTheDocument();
   const chart = screen.getByRole('region', { name: 'Stage latency percentiles' });
   expect(within(chart).getByText('No stage samples in this window.')).toBeInTheDocument();

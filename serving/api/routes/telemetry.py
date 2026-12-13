@@ -84,16 +84,12 @@ def telemetry_summary(
         broker_lag = resources.kafka_lag_provider(resources.settings)
     except (KafkaException, OSError):
         broker_lag = None
-    try:
-        edge_lag = resources.edge_lag_provider(resources.settings)
-    except (KafkaException, OSError):
-        edge_lag = None
     lag, source = _attribute_lag(broker_lag, fallback_lag)
     return TelemetrySummaryResponse(
         window_minutes=window_minutes,
         active_jobs=sum(count for status, count in counts.items() if status not in {"READY", "FAILED"}),
         completed_jobs=counts.get("READY", 0), failed_jobs=counts.get("FAILED", 0),
-        kafka_consumer_lag=lag, kafka_lag_source=source, edge_consumer_lag=edge_lag,
+        kafka_consumer_lag=lag, kafka_lag_source=source,
         throughput_audio_min_per_wall_min=throughput_seconds / (60 * window_minutes),
         stage_latency_ms=stages, deployment_mode_breakdown=modes, generated_at=now,
     )

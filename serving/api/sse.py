@@ -25,12 +25,15 @@ _CONNECT_SNAPSHOT = text("SELECT pg_current_snapshot()::text")
 _SNAPSHOT_COLUMNS = """
     SELECT jobs.id AS job_id, jobs.status, jobs.total_chunks, jobs.processed_chunks,
            jobs.error_message, jobs.highlights_finalized, jobs.updated_at,
-           (SELECT COUNT(*) FROM clips WHERE clips.job_id = jobs.id) AS clip_count
+           (SELECT COUNT(*) FROM clips WHERE clips.job_id = jobs.id) AS clip_count,
+           (SELECT MAX(clips.created_at) FROM clips WHERE clips.job_id = jobs.id) AS latest_clip_at
 """
 _SNAPSHOT = text(_SNAPSHOT_COLUMNS + "FROM jobs")
 _PG_SNAPSHOT = text(
     _SNAPSHOT_COLUMNS
-    + ", NOT pg_visible_in_snapshot(jobs.xmin::text::xid8, CAST(:snap AS pg_snapshot)) AS committed_after_connect "
+    + ", NOT pg_visible_in_snapshot(jobs.xmin::text::xid8, CAST(:snap AS pg_snapshot)) AS committed_after_connect, "
+    + "COALESCE((SELECT BOOL_OR(NOT pg_visible_in_snapshot(clips.xmin::text::xid8, CAST(:snap AS pg_snapshot))) "
+    + "FROM clips WHERE clips.job_id = jobs.id), FALSE) AS clip_committed_after_connect "
     + "FROM jobs",
 )
 
@@ -41,6 +44,8 @@ class _Snapshot:
     payload: dict[str, Any]
     updated_at: datetime
     committed_after_connect: bool | None = None
+    clip_committed_after_connect: bool | None = None
+    latest_clip_at: datetime | None = None
 
 def _timestamp(value: Any) -> datetime:
     """Normalize a dialect-specific timestamp value to an aware UTC datetime."""
@@ -131,6 +136,8 @@ def _rows_to_snapshot(rows: Iterable[Any]) -> dict[str, _Snapshot]:
         record = dict(row)
         updated_at = _timestamp(record.pop("updated_at"))
         committed = record.pop("committed_after_connect", None)
+        clip_committed = record.pop("clip_committed_after_connect", None)
+        latest_clip_raw = record.pop("latest_clip_at", None)
         job_id = str(record["job_id"])
         record["job_id"] = job_id
         record["highlights_finalized"] = bool(record["highlights_finalized"])
@@ -138,6 +145,8 @@ def _rows_to_snapshot(rows: Iterable[Any]) -> dict[str, _Snapshot]:
             payload=record,
             updated_at=updated_at,
             committed_after_connect=None if committed is None else bool(committed),
+            clip_committed_after_connect=None if clip_committed is None else bool(clip_committed),
+            latest_clip_at=None if latest_clip_raw is None else _timestamp(latest_clip_raw),
         )
     return snapshot
 
@@ -162,7 +171,7 @@ def _reconcile_snapshot(
     acknowledged: dict[str, str],
     *,
     initialized: bool,
-    initial_poll_failed: bool,
+    missing_baseline: bool,
     connected_at: datetime,
 ) -> list[str]:
     frames: list[str] = []
@@ -175,18 +184,27 @@ def _reconcile_snapshot(
         if not initialized:
             if entry.committed_after_connect is not None:
                 should_emit = entry.committed_after_connect
-            elif initial_poll_failed:
+            elif missing_baseline:
                 should_emit = terminal or entry.updated_at >= connected_at
             else:
                 should_emit = terminal and entry.updated_at >= connected_at
+
+            if entry.clip_committed_after_connect is not None:
+                clip_should_emit = entry.clip_committed_after_connect
+            elif missing_baseline:
+                clip_should_emit = True
+            else:
+                clip_should_emit = entry.latest_clip_at is not None and entry.latest_clip_at >= connected_at
+
             if terminal:
                 already_acked = acknowledged.get(job_id) == status
                 acknowledged[job_id] = status
                 if should_emit and not already_acked:
                     frames.append(_frame("job.completed" if status == "READY" else "job.failed", state))
-            elif should_emit:
-                frames.append(_frame("job.progress", state))
-                if count > prior_count:
+            else:
+                if should_emit:
+                    frames.append(_frame("job.progress", state))
+                if clip_should_emit and count > prior_count:
                     frames.append(_frame("job.clips_updated", {**state, "batch_seq": None, "new_clip_ids": []}))
         else:
             if not terminal and state != old:
@@ -215,18 +233,23 @@ async def stream_jobs(resources: ApiResources, relay: KafkaRelay) -> AsyncIterat
     initialized = False
     initial_poll_failed = False
     connect_snapshot: str | None = None
-    snapshot_attempted = False
     poll_task: asyncio.Task[dict[str, _Snapshot]] | None = None
     queue_task: asyncio.Task[ClipsReadyEvent] | None = None
 
     async def poll_once() -> dict[str, _Snapshot]:
-        nonlocal connect_snapshot, snapshot_attempted
-        if not snapshot_attempted:
-            snapshot_attempted = True
-            connect_snapshot = await to_thread.run_sync(_capture_connect_snapshot, resources, abandon_on_cancel=True)
         return await to_thread.run_sync(_snapshot, resources, connect_snapshot, abandon_on_cancel=True)
 
     async with relay.subscribe() as queue:
+        if resources.db_engine.dialect.name == "postgresql":
+            try:
+                connect_snapshot = await asyncio.wait_for(
+                    to_thread.run_sync(_capture_connect_snapshot, resources, abandon_on_cancel=True),
+                    timeout=1.0,
+                )
+            except (TimeoutError, SQLAlchemyError):
+                connect_snapshot = None
+                logger.debug("SSE connect snapshot unavailable", exc_info=True)
+        missing_pg_baseline = resources.db_engine.dialect.name == "postgresql" and connect_snapshot is None
         yield ": connected\n\n"
         try:
             while True:
@@ -260,7 +283,8 @@ async def stream_jobs(resources: ApiResources, relay: KafkaRelay) -> AsyncIterat
                     else:
                         for frame in _reconcile_snapshot(
                             current, previous, clip_counts, acknowledged,
-                            initialized=initialized, initial_poll_failed=initial_poll_failed,
+                            initialized=initialized,
+                            missing_baseline=initial_poll_failed or missing_pg_baseline,
                             connected_at=connected_at,
                         ):
                             yield frame

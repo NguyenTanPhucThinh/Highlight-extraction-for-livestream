@@ -14,7 +14,10 @@ async function installFakeEventSource(page: Page) {
       onopen: (() => void) | null = null;
       onerror: (() => void) | null = null;
       constructor(readonly url: string) { super(); sources.push(this); }
-      close() {}
+      close() {
+        const index = sources.indexOf(this);
+        if (index >= 0) sources.splice(index, 1);
+      }
     }
     const scope = window as unknown as {
       EventSource: typeof EventSource;
@@ -124,6 +127,7 @@ test('selected job drains queued invalidation after an in-flight detail failure'
   }));
 
   let phase: 'init' | 'fail_slow' | 'succeed' = 'init';
+  let slowAttemptCount = 0;
   let releaseFirstFailure!: () => void;
   const firstFailureGate = new Promise<void>(resolve => { releaseFirstFailure = resolve; });
   let notifyInFlight!: () => void;
@@ -134,6 +138,7 @@ test('selected job drains queued invalidation after an in-flight detail failure'
       await route.fulfill({ json: withoutClip });
       return;
     }
+    slowAttemptCount += 1;
     if (phase === 'fail_slow') {
       phase = 'succeed';
       notifyInFlight();
@@ -155,7 +160,9 @@ test('selected job drains queued invalidation after an in-flight detail failure'
   });
 
   await page.goto(`/jobs/${job.job_id}`);
+  const detailView = page.getByTestId('job-detail-view');
   await expect(page.getByText('The clip is still being cut.')).toBeVisible();
+  const initialRevision = Number(await detailView.getAttribute('data-revision'));
 
   phase = 'fail_slow';
   await page.evaluate(targetJobId => {
@@ -163,6 +170,8 @@ test('selected job drains queued invalidation after an in-flight detail failure'
     scope.__emit('job.progress', { job_id: targetJobId, status: 'STREAMING', processed_chunks: 3, clip_count: 0 });
   }, job.job_id);
   await inFlightStarted;
+  await expect(detailView).toHaveAttribute('data-revision', String(initialRevision + 1));
+  expect(slowAttemptCount).toBe(1);
 
   await page.evaluate(([targetJobId, targetClipId]) => {
     const scope = window as unknown as { __emit: (type: string, data: object) => void };
@@ -170,9 +179,12 @@ test('selected job drains queued invalidation after an in-flight detail failure'
       job_id: targetJobId, batch_seq: 1, status: 'STREAMING', clip_count: 1, new_clip_ids: [targetClipId],
     });
   }, [job.job_id, clip.clip_id]);
-  await page.waitForTimeout(150);
+  await expect(detailView).toHaveAttribute('data-revision', String(initialRevision + 2));
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0))));
+  expect(slowAttemptCount, 'second revision must queue while the failing request is still pending').toBe(1);
 
   releaseFirstFailure();
+  await expect.poll(() => slowAttemptCount).toBe(2);
   await expect(page.getByTestId('short-clip-player')).toBeVisible();
   await expect(page.getByRole('alert')).toHaveCount(0);
 });

@@ -72,7 +72,7 @@ function JobDetailView({ jobId, revision }: { jobId: string; revision: number })
 
   const highlight = job?.highlights.find(item => item.highlight_id === selected)
     ?? job?.highlights.find(item => item.clip !== null) ?? job?.highlights[0];
-  return <div className="page-stack">
+  return <div className="page-stack" data-testid="job-detail-view" data-revision={revision}>
     <Button asChild variant="ghost" className="justify-self-start"><Link to="/"><ArrowLeft size={16} />Back to workspace</Link></Button>
     {error && <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-800">{error} <Button variant="outline" onClick={reload}>Retry</Button></p>}
     {!job ? !error && <p role="status">Loading recording…</p> : <>

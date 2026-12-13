@@ -11,12 +11,7 @@ from sqlalchemy import Engine
 from serving.api.schemas import DependencyCheck
 from serving.common.config import Settings
 from serving.common.db import create_db_engine
-from serving.common.kafka import (
-    create_consumer,
-    create_producer,
-    default_spark_lag_provider,
-    get_consumer_lag_total,
-)
+from serving.common.kafka import create_consumer, create_producer, default_spark_lag_provider
 from serving.common.storage import create_s3_client
 
 KafkaConsumerFactory = Callable[..., Any]
@@ -35,7 +30,6 @@ class ApiResources:
     kafka_producer: Any
     kafka_consumer_factory: KafkaConsumerFactory = create_consumer
     kafka_lag_provider: KafkaLagProvider = default_spark_lag_provider
-    edge_lag_provider: KafkaLagProvider = get_consumer_lag_total
     health_checker: HealthChecker | None = None
     sse_poll_interval_sec: float = 2.0
 
@@ -49,7 +43,6 @@ def resource_lifespan(
     kafka_producer: Any | None,
     kafka_consumer_factory: KafkaConsumerFactory = create_consumer,
     kafka_lag_provider: KafkaLagProvider = default_spark_lag_provider,
-    edge_lag_provider: KafkaLagProvider = get_consumer_lag_total,
     health_checker: HealthChecker | None = None,
     sse_poll_interval_sec: float = 2.0,
 ) -> Callable[[FastAPI], AbstractAsyncContextManager[None]]:
@@ -78,7 +71,7 @@ def resource_lifespan(
 
             resources = ApiResources(
                 settings, engine, store, signer, producer, kafka_consumer_factory,
-                kafka_lag_provider, edge_lag_provider, health_checker, sse_poll_interval_sec,
+                kafka_lag_provider, health_checker, sse_poll_interval_sec,
             )
             app.state.resources = resources
             async with KafkaRelay(resources) as relay:

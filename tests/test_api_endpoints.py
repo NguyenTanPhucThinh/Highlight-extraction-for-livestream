@@ -354,18 +354,17 @@ def test_telemetry_summary_and_lag_fallback(stack):
     def offline(_settings):
         raise KafkaException("broker offline")
 
-    for spark_provider, edge_provider, lag, source, edge_lag in [
-        (lambda _: 4, lambda _: 2, 4, "broker", 2),
-        (None, lambda _: 0, 7, "metrics_fallback", 0),
-        (offline, offline, 7, "metrics_fallback", None),
+    for provider, lag, source in [
+        (lambda _: 4, 4, "broker"),
+        (None, 7, "metrics_fallback"),
+        (offline, 7, "metrics_fallback"),
     ]:
-        kwargs = {"edge_lag_provider": edge_provider}
-        if spark_provider is not None:
-            kwargs["kafka_lag_provider"] = spark_provider
+        kwargs = {"kafka_lag_provider": provider} if provider is not None else {}
         with TestClient(app(**kwargs)) as client:
             response = client.get("/api/v1/telemetry/summary?window_minutes=1")
             assert response.status_code == 200
             summary = response.json()
+            assert "edge_consumer_lag" not in summary
             assert [summary[key] for key in ("active_jobs", "completed_jobs", "failed_jobs")] == [1, 1, 1]
             assert summary["throughput_audio_min_per_wall_min"] == 1
             assert summary["stage_latency_ms"]["stt_api"] == pytest.approx({
@@ -374,22 +373,19 @@ def test_telemetry_summary_and_lag_fallback(stack):
             assert summary["deployment_mode_breakdown"]["served_ai"]["total_samples"] == 2
             assert summary["deployment_mode_breakdown"]["embedded_ai"]["stage_latency_ms"]["stt_api"]["p95"] == 30
             assert (summary["kafka_consumer_lag"], summary["kafka_lag_source"]) == (lag, source)
-            assert summary["edge_consumer_lag"] == edge_lag
     with engine.begin() as connection:
         connection.execute(text("""
             INSERT INTO pipeline_metrics (job_id, stage, deployment_mode, duration_ms, kafka_lag, recorded_at)
             VALUES (:job, 'spark_microbatch', 'served_ai', 50, 12, :at)
         """), {"job": active, "at": stamp})
-    with TestClient(app(edge_lag_provider=lambda _: 0)) as client:
+    with TestClient(app()) as client:
         summary = client.get("/api/v1/telemetry/summary?window_minutes=1").json()
         assert (summary["kafka_consumer_lag"], summary["kafka_lag_source"]) == (12, "metrics_fallback")
-        assert summary["edge_consumer_lag"] == 0
     with engine.begin() as connection:
         connection.execute(text("UPDATE pipeline_metrics SET kafka_lag = NULL"))
-    with TestClient(app(kafka_lag_provider=offline, edge_lag_provider=lambda _: 0)) as client:
+    with TestClient(app()) as client:
         summary = client.get("/api/v1/telemetry/summary").json()
         assert (summary["kafka_consumer_lag"], summary["kafka_lag_source"]) == (None, "unavailable")
-        assert summary["edge_consumer_lag"] == 0
 
 
 @pytest.mark.parametrize("degraded", [False, True])
@@ -707,10 +703,65 @@ def test_sse_emits_old_timestamp_terminal_transition_and_mvcc_visibility(stack, 
             ),
         },
         {}, {}, {},
-        initialized=False, initial_poll_failed=False, connected_at=datetime.now(UTC),
+        initialized=False, missing_baseline=False, connected_at=datetime.now(UTC),
     )
     assert len(frames) == 1
     assert frames[0].startswith(f"event: {event_name}\n")
     assert committed_id in frames[0]
     assert "pg_visible_in_snapshot" in sse._PG_SNAPSHOT.text
+    assert "clip_committed_after_connect" in sse._PG_SNAPSHOT.text
     assert "pg_current_snapshot" in sse._CONNECT_SNAPSHOT.text
+
+
+def test_sse_emits_non_final_clip_without_updating_job_row(stack):
+    engine, settings, store, app = stack
+    job = insert_job(engine)
+    highlight = insert_highlight(engine, job, 12, 0.9)
+    entered = threading.Event()
+    release = threading.Event()
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def block_first_read(_connection, _cursor, statement, _parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT") and not entered.is_set():
+            entered.set()
+            assert release.wait(timeout=3)
+
+    def offline(*_args, **_kwargs):
+        raise KafkaException("broker offline")
+
+    async def insert_clip_while_blocked():
+        assert await asyncio.to_thread(entered.wait, 3)
+        insert_clip(engine, settings, store, job, highlight)
+        release.set()
+
+    async def run():
+        inserter = asyncio.create_task(insert_clip_while_blocked())
+        try:
+            async with open_sse(app(kafka_consumer_factory=offline)) as frame:
+                await inserter
+                payload = await frame("job.clips_updated")
+                assert payload["job_id"] == job
+                assert payload["status"] == "STREAMING"
+                assert payload["clip_count"] == 1
+        finally:
+            release.set()
+            await inserter
+
+    asyncio.run(run())
+
+    old_time = datetime.now(UTC) - timedelta(seconds=60)
+    frames = sse._reconcile_snapshot(
+        {
+            job: sse._Snapshot(
+                payload={"job_id": job, "status": "STREAMING", "clip_count": 1},
+                updated_at=old_time,
+                committed_after_connect=False,
+                clip_committed_after_connect=True,
+                latest_clip_at=old_time,
+            ),
+        },
+        {}, {}, {},
+        initialized=False, missing_baseline=False, connected_at=datetime.now(UTC),
+    )
+    assert len(frames) == 1
+    assert frames[0].startswith("event: job.clips_updated\n")

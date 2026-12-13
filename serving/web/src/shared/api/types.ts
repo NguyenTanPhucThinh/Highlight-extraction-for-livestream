@@ -29,7 +29,6 @@ export interface ModeStats { total_samples: number; stage_latency_ms: Record<str
 export interface Telemetry {
   window_minutes: number; active_jobs: number; completed_jobs: number; failed_jobs: number;
   kafka_consumer_lag: number | null; kafka_lag_source: 'broker' | 'metrics_fallback' | 'unavailable';
-  edge_consumer_lag?: number | null;
   throughput_audio_min_per_wall_min: number; stage_latency_ms: Record<string, StageStats>;
   deployment_mode_breakdown: Record<string, ModeStats>; generated_at: string;
 }
