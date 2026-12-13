@@ -203,6 +203,17 @@ services:
     build:
       context: ..
       dockerfile: serving/model_service/Dockerfile
+    ports:
+      - '127.0.0.1:8001:8001'
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8001/health", timeout=2).close()'
+      interval: 5s
+      timeout: 3s
+      retries: 12
 
   api:
     <<: *app
@@ -257,7 +268,7 @@ services:
       spark-worker:
         condition: service_healthy
       model-service:
-        condition: service_started
+        condition: service_healthy
 
   web:
     profiles: [web]

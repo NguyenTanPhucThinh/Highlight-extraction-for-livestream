@@ -1,0 +1,51 @@
+"""Public inference types and the configuration shipped with a model artifact."""
+
+from pathlib import Path
+from typing import Literal, Self
+
+from pydantic import BaseModel, Field, model_validator
+
+from serving.common.inference import (
+    HighlightPredictor,
+    ModelHealthResponse,
+    PredictContext,
+    PredictRequest,
+    PredictResponse,
+    PredictSegmentInput,
+    SegmentScore,
+)
+
+__all__ = [
+    "HighlightPredictor", "ModelArtifactConfig", "ModelHealthResponse", "ModelInferenceError", "ModelLoadError",
+    "PredictContext", "PredictRequest", "PredictResponse", "PredictSegmentInput", "SegmentScore",
+]
+
+
+class ModelLoadError(Exception):
+    """The configured artifact could not be prepared for inference."""
+
+
+class ModelInferenceError(Exception):
+    """A loaded predictor failed to produce one valid score per segment."""
+
+
+class ModelArtifactConfig(BaseModel):
+    """Manifest located beside the exported model file."""
+
+    model_version: str = Field(min_length=1)
+    model_format: Literal["pytorch", "onnx"]
+    artifact_filename: str = Field(min_length=1)
+    window_segments: int = Field(ge=1)
+    window_stride: int = Field(ge=1)
+    tokenizer_or_encoder: str = Field(min_length=1)
+    requires_word_segmentation: bool
+
+    @model_validator(mode="after")
+    def _validate_artifact(self) -> Self:
+        suffix = ".pt" if self.model_format == "pytorch" else ".onnx"
+        if (Path(self.artifact_filename).name != self.artifact_filename
+                or "\\" in self.artifact_filename or not self.artifact_filename.endswith(suffix)):
+            raise ValueError("artifact_filename must be a basename matching model_format")
+        if self.window_stride > self.window_segments:
+            raise ValueError("window_stride must not exceed window_segments")
+        return self
