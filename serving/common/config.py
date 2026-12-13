@@ -58,6 +58,8 @@ class Settings(BaseSettings):
     spark_trigger_interval: str = "5 seconds"
     spark_watermark_delay: str = "120 seconds"
     spark_checkpoint_dir: str = "/tmp/spark-checkpoints"
+    spark_completed_state_ttl_sec: int = Field(default=3600, ge=1)
+    spark_stalled_state_ttl_sec: int = Field(default=86400, ge=1)
 
     # --- Audio chunking and clip cutting ---
     chunk_duration_sec: int = Field(default=30, ge=1)

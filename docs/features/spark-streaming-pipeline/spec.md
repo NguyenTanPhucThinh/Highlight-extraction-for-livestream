@@ -47,9 +47,10 @@ sequenceDiagram
     Model-->>Spark: Segment highlight scores
     Spark->>Spark: Average overlapping windows + advance finalized frontier F
     Spark->>Spark: Emit intervals where F - end_sec > CLIP_MERGE_GAP_SEC & evict prefix
-    Spark->>MinIO: Write transcript.jsonl & analytics Parquet
     Spark->>PG: Upsert segments, highlights & pipeline_metrics
+    Spark->>MinIO: Write canonical transcript and chunk Parquet on the final batch
     Spark->>Kafka: Produce incremental livestream.highlights.ready (or DLQ on error)
+    Spark->>MinIO: Record per-microbatch analytics Parquet from query progress
 ```
 
 ---
@@ -57,6 +58,13 @@ sequenceDiagram
 ## 3. Invariants & Edge Cases
 
 - **Out-of-Order Chunks:** Stateful group state tracks received `chunk_index` set per `job_id` and buffers segments until contiguous prefix coverage closes sliding windows before advancing `finalized_until_sec` (`F`).
+- **Seam Ownership:** The ingest and Spark `CHUNK_OVERLAP_SEC` values must agree on the maximum seam width.
+  Spark can index an unambiguous ordered prefix before the successor arrives, but resolves the remaining seam from the successor's declared start and overlap.
+  A failed successor does not trim the preceding transcript.
+- **State Retention:** `SPARK_COMPLETED_STATE_TTL_SEC` keeps a duplicate-suppression tombstone for one hour by default, and `SPARK_STALLED_STATE_TTL_SEC` expires incomplete groups after 24 hours without a new distinct chunk by default.
+  Duplicate chunks do not extend these deadlines.
+  After expiration, recovery requires replaying all chunks for the job; Kafka outputs remain at-least-once and persistence uses deterministic keys.
+  Use a fresh checkpoint when migrating from the pre-timeout operator and replay retained source data as needed.
 - **Safe-to-Finalize Frontier & State Eviction:** Candidate intervals `[start_sec, end_sec]` are emitted mid-video only when `F - end_sec > CLIP_MERGE_GAP_SEC`; trailing open intervals stay in state until `F` advances or all chunks `0..total_chunks-1` (including `is_last_chunk = true`) finish, while finalized prefixes prior to the window overlap tail and open trailing interval are evicted to bound memory.
 - **Final Sentinel & Zero-Highlight Video:** Once all `0..total_chunks-1` chunks are finalized, Spark sets `jobs.highlights_finalized = TRUE`, `jobs.expected_clips`, transitions `jobs.status = 'CUTTING'` (where `STREAMING`), and always emits `livestream.highlights.ready` with `is_final_batch = true` (with `highlights: []` on zero-highlight videos or empty tails) rather than setting `jobs.status = 'READY'` directly.
 - **Poison Chunk Isolation:** Repeated STT failures after `STT_MAX_RETRIES` emit `livestream.pipeline.dlq` and mark the chunk `FAILED` without crashing the streaming query.

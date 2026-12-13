@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import uuid4
 
-from sqlalchemy import Connection, Engine, text
+from sqlalchemy import Connection, Engine, bindparam, text
 
 from serving.common.config import Settings
 from serving.common.db import (
@@ -36,6 +36,10 @@ _CHUNKS = text("""
            status, stt_latency_ms, error_message
     FROM video_chunks WHERE job_id = :job_id ORDER BY chunk_index
 """)
+_CHUNK_STATUSES = text("""
+    SELECT chunk_index, status FROM video_chunks
+    WHERE job_id = :job_id AND chunk_index IN :indices
+""").bindparams(bindparam("indices", expanding=True))
 _SEGMENTS = text("""
     SELECT chunk_index, segment_index, start_sec, end_sec, text, confidence
     FROM transcript_segments WHERE job_id = :job_id ORDER BY segment_index
@@ -212,7 +216,11 @@ class SparkSinkWriter:
                 if video_uri is None:
                     continue
                 changed_jobs.append(job_id)
-                existing = {row.chunk_index: row.status for row in conn.execute(_CHUNKS, params)}
+                indices = sorted({chunk["chunk_index"] for chunk in chunks})
+                existing = {
+                    row.chunk_index: row.status
+                    for row in conn.execute(_CHUNK_STATUSES, {**params, "indices": indices})
+                } if indices else {}
                 for chunk in chunks:
                     event = self._write_chunk(conn, chunk, existing.get(chunk["chunk_index"]))
                     if event is not None:
@@ -223,7 +231,7 @@ class SparkSinkWriter:
                     if event is not None:
                         ready.append(event)
                 conn.execute(_UPDATE_PROGRESS, params)
-        for job_id in changed_jobs:
+        for job_id in sorted({event.job_id for event in ready if event.is_final_batch}):
             self._write_transcript_snapshot(job_id)
         for event in dead_letters:
             publish_event(self._producer, self._settings.kafka_topic_dlq, dlq_key(event.job_id), event, flush=True)

@@ -111,7 +111,14 @@ def build_streaming_dataframe(
     )
 
     def update(_key: tuple[str | None], frames: Iterator[pd.DataFrame], group: GroupState) -> Iterator[pd.DataFrame]:
+        if group.hasTimedOut:
+            group.remove()
+            return
         state = JobStreamState.from_json(group.get[0]) if group.exists else None
+        now_ms = group.getCurrentProcessingTimeMs()
+        if state is not None and 0 < state.expires_at_ms <= now_ms:
+            group.remove()
+            state = None
         fresh: dict[int, ChunkTranscript] = {}
         for frame in frames:
             for value in frame["transcript"].dropna():
@@ -123,19 +130,26 @@ def build_streaming_dataframe(
                     and chunk.chunk_index not in state.chunks
                 ):
                     fresh.setdefault(chunk.chunk_index, chunk)
-        if state is None or not fresh:
+        if state is None:
+            return
+        if not fresh:
+            if state.expires_at_ms:
+                group.setTimeoutDuration(state.expires_at_ms - now_ms)
             return
         output = [{"kind": "chunk", "payload": asdict(chunk)} for chunk in fresh.values()]
         output.extend(
             {"kind": "decoded", "payload": asdict(batch)}
             for batch in state.ingest_chunks(tuple(fresh.values()), predictor, config)
         )
+        ttl_sec = settings.spark_completed_state_ttl_sec if state.complete else settings.spark_stalled_state_ttl_sec
+        state.expires_at_ms = now_ms + ttl_sec * 1000
         group.update((state.to_json(),))
+        group.setTimeoutDuration(ttl_sec * 1000)
         yield pd.DataFrame({"record": [json.dumps(entry, ensure_ascii=False) for entry in output]})
 
     return transcripts.groupBy("job_id").applyInPandasWithState(
         update, outputStructType="record string", stateStructType="state_json string",
-        outputMode="Append", timeoutConf=GroupStateTimeout.NoTimeout,
+        outputMode="Append", timeoutConf=GroupStateTimeout.ProcessingTimeTimeout,
     )
 
 

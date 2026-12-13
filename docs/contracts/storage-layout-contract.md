@@ -39,3 +39,5 @@ highlight-lake/
 - `<highlight_id>` is generated deterministically as lowercase UUIDv5 from `(job_id, start_ms, end_ms)` so MinIO clip paths (`clips/<job_id>/<highlight_id>.mp4`) remain rank-independent and idempotent across mid-video batches and retries.
 - Never store real TikTok usernames, shop names, or customer PII inside object keys or MinIO metadata tags.
 - `transcripts/<job_id>/transcript.jsonl` preserves line-delimited JSON objects with keys `{"start": float, "end": float, "text": str}` compatible with `labeling/transcript_to_tasks.py`.
+- Spark persists incremental transcripts in PostgreSQL and writes both canonical transcript objects before publishing the final highlight batch.
+- Mid-video highlight consumers use the video claim check and do not depend on canonical transcript snapshots.
