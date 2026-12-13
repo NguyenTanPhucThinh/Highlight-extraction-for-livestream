@@ -767,3 +767,55 @@ def test_sse_emits_non_final_clip_without_updating_job_row(stack):
     )
     assert len(frames) == 1
     assert frames[0].startswith("event: job.clips_updated\n")
+
+
+def test_sse_fallback_populates_batch_seq_and_deduplicates_clip_ids(stack, monkeypatch):
+    engine, settings, store, app = stack
+    job = insert_job(engine)
+    pre_hl = insert_highlight(engine, job, 2, 0.7)
+    pre_clip = insert_clip(engine, settings, store, job, pre_hl)
+    with engine.begin() as connection:
+        connection.execute(text("""
+            UPDATE clips SET created_at = :at WHERE id = :id
+        """), {"at": (datetime.now(UTC) - timedelta(seconds=30)).isoformat(), "id": pre_clip})
+    consumer = KafkaConsumer()
+    reconciled = threading.Event()
+    real_reconcile = sse._reconcile_snapshot
+
+    def track_poll(*args, **kwargs):
+        frames = real_reconcile(*args, **kwargs)
+        reconciled.set()
+        return frames
+
+    monkeypatch.setattr(sse, "_reconcile_snapshot", track_poll)
+
+    async def run():
+        async with open_sse(app(kafka_consumer_factory=lambda *_args, **_kwargs: consumer)) as frame:
+            assert await asyncio.to_thread(reconciled.wait, 3)
+            with engine.begin() as connection:
+                hl_id = str(uuid4())
+                connection.execute(text("""
+                    INSERT INTO highlights (id, job_id, batch_seq, start_sec, end_sec, confidence, model_version)
+                    VALUES (:id, :job, 2, 20, 25, 0.9, 'mock-v1')
+                """), {"id": hl_id, "job": job})
+            db_clip = insert_clip(engine, settings, store, job, hl_id)
+            assert (await frame("job.progress"))["clip_count"] == 2
+            db_update = await frame("job.clips_updated")
+            assert db_update["batch_seq"] == 2
+            assert db_update["new_clip_ids"] == [db_clip]
+
+            kafka_clip = str(uuid4())
+            consumer.messages.put(KafkaMessage(ClipsReadyEvent(
+                job_id=job, batch_seq=2, is_final_batch=False, status="STREAMING", clip_count=2, new_clip_ids=[db_clip],
+            )))
+            consumer.messages.put(KafkaMessage(ClipsReadyEvent(
+                job_id=job, batch_seq=3, is_final_batch=False, status="STREAMING",
+                clip_count=3, new_clip_ids=[db_clip, kafka_clip],
+            )))
+            kafka_update = await frame("job.clips_updated")
+            assert kafka_update["batch_seq"] == 3
+            assert kafka_update["new_clip_ids"] == [kafka_clip]
+
+    asyncio.run(run())
+    assert "pg_visible_in_snapshot" in sse._PG_CLIPS.text
+    assert "highlights.batch_seq" in sse._PG_CLIPS.text

@@ -36,6 +36,29 @@ _PG_SNAPSHOT = text(
     + "FROM clips WHERE clips.job_id = jobs.id), FALSE) AS clip_committed_after_connect "
     + "FROM jobs",
 )
+_CLIPS_COLUMNS = """
+    SELECT clips.id AS clip_id, clips.job_id, clips.created_at, highlights.batch_seq
+"""
+_CLIPS = text(
+    _CLIPS_COLUMNS
+    + "FROM clips JOIN highlights ON highlights.id = clips.highlight_id "
+    + "ORDER BY highlights.batch_seq ASC, clips.created_at ASC, clips.id ASC",
+)
+_PG_CLIPS = text(
+    _CLIPS_COLUMNS
+    + ", NOT pg_visible_in_snapshot(clips.xmin::text::xid8, CAST(:snap AS pg_snapshot)) AS committed_after_connect "
+    + "FROM clips JOIN highlights ON highlights.id = clips.highlight_id "
+    + "ORDER BY highlights.batch_seq ASC, clips.created_at ASC, clips.id ASC",
+)
+
+@dataclass(frozen=True)
+class _ClipInfo:
+    """Persisted clip metadata used to populate DB-fallback clip notifications."""
+
+    clip_id: str
+    batch_seq: int
+    created_at: datetime
+    committed_after_connect: bool | None = None
 
 @dataclass(frozen=True)
 class _Snapshot:
@@ -46,6 +69,7 @@ class _Snapshot:
     committed_after_connect: bool | None = None
     clip_committed_after_connect: bool | None = None
     latest_clip_at: datetime | None = None
+    clips: tuple[_ClipInfo, ...] = ()
 
 def _timestamp(value: Any) -> datetime:
     """Normalize a dialect-specific timestamp value to an aware UTC datetime."""
@@ -130,7 +154,24 @@ def _capture_connect_snapshot(resources: ApiResources) -> str | None:
         return str(connection.execute(_CONNECT_SNAPSHOT).scalar_one())
 
 
-def _rows_to_snapshot(rows: Iterable[Any]) -> dict[str, _Snapshot]:
+def _rows_to_clips(rows: Iterable[Any]) -> dict[str, tuple[_ClipInfo, ...]]:
+    grouped: dict[str, list[_ClipInfo]] = {}
+    for row in rows:
+        job_id = str(row["job_id"])
+        committed = row["committed_after_connect"] if "committed_after_connect" in row else None
+        grouped.setdefault(job_id, []).append(
+            _ClipInfo(
+                clip_id=str(row["clip_id"]),
+                batch_seq=int(row["batch_seq"]),
+                created_at=_timestamp(row["created_at"]),
+                committed_after_connect=None if committed is None else bool(committed),
+            ),
+        )
+    return {job_id: tuple(items) for job_id, items in grouped.items()}
+
+
+def _rows_to_snapshot(rows: Iterable[Any], clip_rows: Iterable[Any] = ()) -> dict[str, _Snapshot]:
+    clips_by_job = _rows_to_clips(clip_rows)
     snapshot: dict[str, _Snapshot] = {}
     for row in rows:
         record = dict(row)
@@ -147,6 +188,7 @@ def _rows_to_snapshot(rows: Iterable[Any]) -> dict[str, _Snapshot]:
             committed_after_connect=None if committed is None else bool(committed),
             clip_committed_after_connect=None if clip_committed is None else bool(clip_committed),
             latest_clip_at=None if latest_clip_raw is None else _timestamp(latest_clip_raw),
+            clips=clips_by_job.get(job_id, ()),
         )
     return snapshot
 
@@ -154,15 +196,39 @@ def _rows_to_snapshot(rows: Iterable[Any]) -> dict[str, _Snapshot]:
 def _snapshot(resources: ApiResources, connect_snapshot: str | None = None) -> dict[str, _Snapshot]:
     if resources.db_engine.dialect.name == "postgresql":
         with resources.db_engine.begin() as connection:
+            connection.execute(text("SET LOCAL TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
             connection.execute(text("SET LOCAL statement_timeout = 5000"))
             if connect_snapshot is not None:
-                return _rows_to_snapshot(connection.execute(_PG_SNAPSHOT, {"snap": connect_snapshot}).mappings())
-            return _rows_to_snapshot(connection.execute(_SNAPSHOT).mappings())
+                return _rows_to_snapshot(
+                    connection.execute(_PG_SNAPSHOT, {"snap": connect_snapshot}).mappings(),
+                    connection.execute(_PG_CLIPS, {"snap": connect_snapshot}).mappings(),
+                )
+            return _rows_to_snapshot(
+                connection.execute(_SNAPSHOT).mappings(),
+                connection.execute(_CLIPS).mappings(),
+            )
     with resources.db_engine.connect() as connection:
-        return _rows_to_snapshot(connection.execute(_SNAPSHOT).mappings())
+        return _rows_to_snapshot(
+            connection.execute(_SNAPSHOT).mappings(),
+            connection.execute(_CLIPS).mappings(),
+        )
 
 def _frame(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
+
+def _clips_updated_frame(state: dict[str, Any], new_clips: list[_ClipInfo]) -> str:
+    batch_seq = new_clips[-1].batch_seq if new_clips else None
+    new_ids = [clip.clip_id for clip in new_clips]
+    return _frame("job.clips_updated", {**state, "batch_seq": batch_seq, "new_clip_ids": new_ids})
+
+
+def _clip_is_new(clip: _ClipInfo, *, missing_baseline: bool, connected_at: datetime) -> bool:
+    if clip.committed_after_connect is not None:
+        return clip.committed_after_connect
+    if missing_baseline:
+        return True
+    return clip.created_at >= connected_at
+
 
 def _reconcile_snapshot(
     current: dict[str, _Snapshot],
@@ -173,13 +239,16 @@ def _reconcile_snapshot(
     initialized: bool,
     missing_baseline: bool,
     connected_at: datetime,
+    seen_clip_ids: dict[str, set[str]] | None = None,
 ) -> list[str]:
     frames: list[str] = []
+    seen_map = seen_clip_ids if seen_clip_ids is not None else {}
     for job_id, entry in current.items():
         state = entry.payload
         old = previous.get(job_id)
         status, count = state["status"], state["clip_count"]
         prior_count = clip_counts.get(job_id, 0)
+        seen = seen_map.setdefault(job_id, set())
         terminal = status in {"READY", "FAILED"}
         if not initialized:
             if entry.committed_after_connect is not None:
@@ -189,12 +258,22 @@ def _reconcile_snapshot(
             else:
                 should_emit = terminal and entry.updated_at >= connected_at
 
-            if entry.clip_committed_after_connect is not None:
-                clip_should_emit = entry.clip_committed_after_connect
-            elif missing_baseline:
-                clip_should_emit = True
+            if entry.clips:
+                new_clips = [
+                    clip for clip in entry.clips
+                    if clip.clip_id not in seen
+                    and _clip_is_new(clip, missing_baseline=missing_baseline, connected_at=connected_at)
+                ]
+                seen.update(clip.clip_id for clip in entry.clips)
+                clip_should_emit = bool(new_clips)
             else:
-                clip_should_emit = entry.latest_clip_at is not None and entry.latest_clip_at >= connected_at
+                new_clips = []
+                if entry.clip_committed_after_connect is not None:
+                    clip_should_emit = entry.clip_committed_after_connect
+                elif missing_baseline:
+                    clip_should_emit = True
+                else:
+                    clip_should_emit = entry.latest_clip_at is not None and entry.latest_clip_at >= connected_at
 
             if terminal:
                 already_acked = acknowledged.get(job_id) == status
@@ -204,20 +283,23 @@ def _reconcile_snapshot(
             else:
                 if should_emit:
                     frames.append(_frame("job.progress", state))
-                if clip_should_emit and count > prior_count:
-                    frames.append(_frame("job.clips_updated", {**state, "batch_seq": None, "new_clip_ids": []}))
+                if clip_should_emit and (new_clips or count > prior_count):
+                    frames.append(_clips_updated_frame(state, new_clips))
         else:
+            new_clips = [clip for clip in entry.clips if clip.clip_id not in seen]
+            seen.update(clip.clip_id for clip in new_clips)
             if not terminal and state != old:
                 frames.append(_frame("job.progress", state))
-            if count > prior_count and status != "READY":
-                frames.append(_frame("job.clips_updated", {**state, "batch_seq": None, "new_clip_ids": []}))
+            if status != "READY" and (new_clips or (not entry.clips and count > prior_count)):
+                frames.append(_clips_updated_frame(state, new_clips))
             if terminal and acknowledged.get(job_id) != status:
                 acknowledged[job_id] = status
                 frames.append(_frame("job.completed" if status == "READY" else "job.failed", state))
-        clip_counts[job_id] = max(prior_count, count)
+        clip_counts[job_id] = max(prior_count, count, len(seen))
     for removed_id in previous.keys() - current.keys():
         clip_counts.pop(removed_id, None)
         acknowledged.pop(removed_id, None)
+        seen_map.pop(removed_id, None)
     return frames
 
 
@@ -227,6 +309,7 @@ async def stream_jobs(resources: ApiResources, relay: KafkaRelay) -> AsyncIterat
     previous: dict[str, dict[str, Any]] = {}
     clip_counts: dict[str, int] = {}
     acknowledged: dict[str, str] = {}
+    seen_clip_ids: dict[str, set[str]] = {}
     loop = asyncio.get_running_loop()
     next_poll = loop.time()
     next_ping = next_poll + 15
@@ -286,6 +369,7 @@ async def stream_jobs(resources: ApiResources, relay: KafkaRelay) -> AsyncIterat
                             initialized=initialized,
                             missing_baseline=initial_poll_failed or missing_pg_baseline,
                             connected_at=connected_at,
+                            seen_clip_ids=seen_clip_ids,
                         ):
                             yield frame
                         previous = {job_id: entry.payload for job_id, entry in current.items()}
@@ -299,12 +383,17 @@ async def stream_jobs(resources: ApiResources, relay: KafkaRelay) -> AsyncIterat
                     payload = event.model_dump(
                         mode="json", include={"job_id", "status", "batch_seq", "new_clip_ids", "clip_count"},
                     )
+                    seen = seen_clip_ids.setdefault(job_id, set())
+                    unseen_ids = [clip_id for clip_id in event.new_clip_ids if clip_id not in seen]
+                    seen.update(unseen_ids)
                     prior_count = clip_counts.get(job_id, 0)
-                    clip_counts[job_id] = max(prior_count, event.clip_count)
+                    clip_counts[job_id] = max(prior_count, event.clip_count, len(seen))
                     if event.is_final_batch:
                         acknowledged[job_id] = "READY"
                         yield _frame("job.completed", payload)
-                    elif event.clip_count > prior_count:
+                    elif unseen_ids or event.clip_count > prior_count:
+                        if event.new_clip_ids:
+                            payload["new_clip_ids"] = unseen_ids
                         yield _frame("job.clips_updated", payload)
         finally:
             for task in (poll_task, queue_task):
