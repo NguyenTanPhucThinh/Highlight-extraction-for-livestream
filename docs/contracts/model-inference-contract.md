@@ -87,5 +87,12 @@ class HighlightPredictor(Protocol):
 
 When `training/` publishes a trained model to MinIO (`models/active/model.pt` or `models/active/model.onnx`, plus `config.json`):
 1. `config.json` must declare `model_version`, `model_format` (`"pytorch"` or `"onnx"`), `artifact_filename`, `window_segments`, `window_stride`, `tokenizer_or_encoder`, and `requires_word_segmentation`.
-2. Any model-specific preprocessing (such as Vietnamese word segmentation via `underthesea` or `pyvi`) executes **inside `model_service/`**, never inside Spark or FastAPI API handlers.
-3. Optional fields inside `segment_scores[].metadata` (such as `product_ref` or `product_score`) are passed through to PostgreSQL `highlights.metadata` without requiring pipeline code changes.
+2. `tokenizer_or_encoder` must be `"embedded"`: the export contains any required tokenizer or encoder, and the service does not load a separate vocabulary or tokenize to numeric IDs.
+   When `requires_word_segmentation` is `true`, `model_service/` applies PyVi word segmentation before passing strings to the export.
+   When `requires_word_segmentation` is `false`, the export receives the original transcript strings.
+3. A PyTorch export must be a trusted CPU TorchScript module whose `forward` accepts one `List[str]` and returns a one-dimensional floating-point tensor of shape `[batch]`.
+   An ONNX export must expose one `tensor(string)` input and one floating-point tensor output, both with dynamic shape `[batch]`.
+   Both runtimes must accept variable batch sizes and return one finite probability in `[0.0, 1.0]` per input string in the same order.
+   Models that accept token IDs or produce logits, scalars, or `[batch, 1]` tensors must be adapted at export time.
+4. An incompatible manifest or signature fails model startup and leaves readiness at HTTP `503`.
+5. Optional fields inside `segment_scores[].metadata` (such as `product_ref` or `product_score`) are passed through to PostgreSQL `highlights.metadata` without requiring pipeline code changes.

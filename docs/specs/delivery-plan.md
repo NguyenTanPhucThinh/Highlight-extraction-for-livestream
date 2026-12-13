@@ -21,9 +21,9 @@
 - [x] Add unit + integration tests verifying chunk math, `is_last_chunk` sentinel, and claim-check enforcement.
 
 ## Phase 3: STT Adapters & Served AI Model Service
-- [ ] Implement `STTProvider` abstraction (`serving/stt/`) with `MockSTTProvider`, `DeepgramSTTProvider`, and optional Google/Azure adapters.
-- [ ] Implement `serving/model_service/` FastAPI server (`POST /v1/predict`, `GET /health`) supporting deterministic mock predictor and `model.pt` / `model.onnx` loader once `training/` delivers artifacts.
-- [ ] Add contract compliance tests for both STT and model inference payloads.
+- [x] Implement `STTProvider` abstraction (`serving/stt/`) with `MockSTTProvider`, `DeepgramSTTProvider`, and optional Google/Azure adapters.
+- [x] Implement `serving/model_service/` FastAPI server (`POST /v1/predict`, `GET /health`) supporting deterministic mock predictor and `model.pt` / `model.onnx` loader once `training/` delivers artifacts.
+- [x] Add contract compliance tests for both STT and model inference payloads.
 
 ## Phase 4: Spark Structured Streaming & FFmpeg Clip Cutter
 - [ ] Implement `serving/spark/streaming_job.py`: consume `livestream.audio.chunks`, invoke `STTProvider` in batched `Iterator Pandas UDF`, perform overlap deduplication, maintain stateful cross-chunk context windows, emit incremental safe-to-finalize `livestream.highlights.ready` batches (plus `is_final_batch` sentinel), and write Postgres + MinIO Parquet + `livestream.pipeline.dlq`.
