@@ -145,6 +145,36 @@ def test_adr007_emits_at_late_merge_safe_frontier_without_successor():
         (8, 14, make_highlight_id(JOB, 8, 14)),
     ]
 
+def test_fractional_merge_gap_equality_holds_at_frontier_across_checkpoint():
+    merger = spark_api("transcript_merger")
+    decoder = spark_api("interval_decoder")
+    state = decoder.JobStreamState(job_id=JOB)
+    config = decoder.DecoderConfig(
+        window_segments=2, window_stride=2, chunk_overlap_sec=5, merge_gap_sec=10.0, min_duration_sec=0.1,
+    )
+    predictor = WindowScores([{0: 0.9, 1: 0.1}, {2: 0.9}])
+    first = chunk(merger, 0, [
+        transcript(0.100, 0.351, "first positive"),
+        transcript(0.400, 10.351, "negative"),
+        transcript(10.351, 10.500, "unscored positive"),
+    ], total=2)
+
+    interim = state.ingest_chunks([first], predictor, config)
+
+    assert predictor.calls == [(0, 1)]
+    assert [(batch.is_final_batch, batch.finalized_until_sec, batch.highlights) for batch in interim] == [
+        (False, 10.351, ()),
+    ]
+
+    restored = decoder.JobStreamState.from_json(state.to_json())
+    final = restored.ingest_chunks([chunk(merger, 1, total=2)], predictor, config)
+
+    assert predictor.calls == [(0, 1), (2,)]
+    assert [(batch.is_final_batch, batch.total_highlights_emitted) for batch in final] == [(True, 1)]
+    assert [(item.start_sec, item.end_sec, item.highlight_id) for item in final[0].highlights] == [
+        (0.100, 10.500, make_highlight_id(JOB, 0.100, 10.500)),
+    ]
+
 def wide_seam_chunks(merger):
     first = chunk(merger, 0, [
         transcript(10, 16, "opening"), transcript(21, 23, "earlier"), transcript(24, 28, "earlier copy"),
@@ -342,6 +372,32 @@ def test_merge_gap_is_inclusive_and_minimum_duration_is_retained(second_start, e
     final = chunk(merger, 0, [transcript(0, 5, "first"), transcript(second_start, second_start + 5, "second")], total=1)
     results = state.ingest_chunks([final], WindowScores([{0: 0.5, 1: 0.5}]), config)
     assert [(item.start_sec, item.end_sec) for batch in results for item in batch.highlights] == expected
+
+
+def test_final_only_merges_at_fractional_gap_equality():
+    merger = spark_api("transcript_merger")
+    decoder = spark_api("interval_decoder")
+    config = decoder.DecoderConfig(window_segments=2, window_stride=2, merge_gap_sec=10.0, min_duration_sec=0.1)
+    final = chunk(merger, 0, [
+        transcript(0.100, 0.351, "first positive"), transcript(10.351, 10.500, "second positive"),
+    ], total=1)
+
+    results = decoder.JobStreamState(job_id=JOB).ingest_chunks([final], WindowScores([{0: 0.9, 1: 0.9}]), config)
+
+    assert [(batch.is_final_batch, batch.total_highlights_emitted) for batch in results] == [(True, 1)]
+    assert [(item.start_sec, item.end_sec) for item in results[0].highlights] == [(0.100, 10.500)]
+
+
+def test_final_only_retains_fractional_endpoints_at_minimum_duration():
+    merger = spark_api("transcript_merger")
+    decoder = spark_api("interval_decoder")
+    config = decoder.DecoderConfig(min_duration_sec=10.0)
+    final = chunk(merger, 0, [transcript(6.016, 16.016, "exact minimum")], total=1)
+
+    results = decoder.JobStreamState(job_id=JOB).ingest_chunks([final], WindowScores([{0: 0.9}]), config)
+
+    assert [(batch.is_final_batch, batch.total_highlights_emitted) for batch in results] == [(True, 1)]
+    assert [(item.start_sec, item.end_sec) for item in results[0].highlights] == [(6.016, 16.016)]
 
 
 def test_empty_job_emits_final_sentinel_without_calling_model():
