@@ -10,7 +10,8 @@
 
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
-| `GET` | `/health`, `/api/v1/health` | API process liveness; dependency readiness is not reported in Phase 2 |
+| `GET` | `/health` | API process liveness without dependency probes |
+| `GET` | `/api/v1/health` | Phase 5 dependency readiness for PostgreSQL, MinIO, Kafka, and the model service |
 | `POST` | `/api/v1/uploads/init` | Validate `.mp4` metadata and return a `job_id` + short-lived presigned MinIO `PUT` URL (`MINIO_PUBLIC_ENDPOINT`) |
 | `POST` | `/api/v1/uploads/{job_id}/complete` | Verify uploaded object via MinIO `HEAD`, create `UPLOADED` job row, and emit `livestream.video.uploaded` |
 | `GET` | `/api/v1/jobs` | List jobs with status, chunk progress (`processed_chunks / total_chunks`), and clip counts |
@@ -183,6 +184,14 @@ Server-Sent Events endpoint pushing live chunk progress, mid-video clip availabi
   "error_message": "STT provider timed out after max retries"
 }
 ```
+
+---
+
+### 2.7. `GET /health` and `GET /api/v1/health`
+
+`GET /health` returns `200 OK` with `{"status":"ok"}` without contacting dependencies.
+`GET /api/v1/health` returns `200 OK` with `status: "ok"` when every dependency responds, or `status: "degraded"` when any check fails.
+The `dependencies` object contains `postgres`, `minio`, `kafka`, and `model_service`, each with `status` (`"ok"` or `"error"`), `latency_ms` (number or `null`), and `detail` (safe string or `null`).
 
 ---
 

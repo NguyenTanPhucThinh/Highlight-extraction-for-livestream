@@ -46,6 +46,8 @@ venv/
 .ipynb_checkpoints/
 
 # Node / Web UI
+!serving/web/*.ts
+!serving/web/**/*.ts
 node_modules/
 serving/web/dist/
 *.tsbuildinfo

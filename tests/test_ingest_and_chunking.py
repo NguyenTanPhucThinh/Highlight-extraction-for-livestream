@@ -21,7 +21,6 @@ from botocore.exceptions import ClientError
 from confluent_kafka import Consumer, KafkaError, Message, TopicPartition
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, create_engine, event, text
-from sqlalchemy.exc import IntegrityError
 
 from serving.api.main import MAX_METADATA_BODY_BYTES, create_app
 from serving.common.config import Settings
@@ -210,10 +209,9 @@ def test_init_rejects_invalid_metadata(upload_stack, overrides, status, code):
     assert producer.messages == []
 
 
-@pytest.mark.parametrize("path", ["/health", "/api/v1/health"])
-def test_health_routes_return_ok_json(upload_stack, path):
+def test_liveness_returns_ok_json(upload_stack):
     client, _, _ = upload_stack
-    response = client.get(path)
+    response = client.get("/health")
     assert response.status_code == 200
     assert response.headers["content-type"] == "application/json"
     assert response.json() == {"status": "ok"}
@@ -533,8 +531,7 @@ def test_sql_commit_failure_prevents_kafka_delivery(upload_stack, engine):
                 INSERT INTO commit_check (job_id) VALUES ('missing-id');
             END
         """))
-    with pytest.raises(IntegrityError, match="FOREIGN KEY constraint failed"):
-        complete_upload(client, upload["job_id"])
+    assert_problem(complete_upload(client, upload["job_id"]), 503, "DATABASE_UNAVAILABLE")
     assert producer.messages == []
     assert client.get("/api/v1/jobs").json() == []
 

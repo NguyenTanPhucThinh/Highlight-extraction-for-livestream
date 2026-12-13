@@ -8,10 +8,15 @@ from typing import Annotated, Any
 from fastapi import Depends, FastAPI, Request
 from sqlalchemy import Engine
 
+from serving.api.schemas import DependencyCheck
 from serving.common.config import Settings
 from serving.common.db import create_db_engine
-from serving.common.kafka import create_producer
+from serving.common.kafka import create_consumer, create_producer, get_consumer_lag_total
 from serving.common.storage import create_s3_client
+
+KafkaConsumerFactory = Callable[..., Any]
+KafkaLagProvider = Callable[[Settings], int | None]
+HealthChecker = Callable[["ApiResources"], dict[str, DependencyCheck]]
 
 
 @dataclass(frozen=True)
@@ -23,6 +28,10 @@ class ApiResources:
     s3_client: Any
     public_s3_client: Any
     kafka_producer: Any
+    kafka_consumer_factory: KafkaConsumerFactory = create_consumer
+    kafka_lag_provider: KafkaLagProvider = get_consumer_lag_total
+    health_checker: HealthChecker | None = None
+    sse_poll_interval_sec: float = 2.0
 
 
 def resource_lifespan(
@@ -32,6 +41,10 @@ def resource_lifespan(
     s3_client: Any | None,
     public_s3_client: Any | None,
     kafka_producer: Any | None,
+    kafka_consumer_factory: KafkaConsumerFactory = create_consumer,
+    kafka_lag_provider: KafkaLagProvider = get_consumer_lag_total,
+    health_checker: HealthChecker | None = None,
+    sse_poll_interval_sec: float = 2.0,
 ) -> Callable[[FastAPI], AbstractAsyncContextManager[None]]:
     """Open missing clients on startup and release only owned clients."""
 
@@ -54,8 +67,16 @@ def resource_lifespan(
             if producer is None:
                 producer = create_producer(settings)
                 cleanup.callback(producer.flush, 15.0)
-            app.state.resources = ApiResources(settings, engine, store, signer, producer)
-            yield
+            from serving.api.sse import KafkaRelay
+
+            resources = ApiResources(
+                settings, engine, store, signer, producer, kafka_consumer_factory,
+                kafka_lag_provider, health_checker, sse_poll_interval_sec,
+            )
+            app.state.resources = resources
+            async with KafkaRelay(resources) as relay:
+                app.state.kafka_relay = relay
+                yield
 
     return lifespan
 

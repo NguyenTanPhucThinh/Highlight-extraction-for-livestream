@@ -4,13 +4,42 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from confluent_kafka import Consumer, KafkaError, KafkaException, Message, Producer
-from confluent_kafka.admin import AdminClient, NewTopic
+from confluent_kafka import (
+    Consumer,
+    ConsumerGroupTopicPartitions,
+    IsolationLevel,
+    KafkaError,
+    KafkaException,
+    Message,
+    Producer,
+)
+from confluent_kafka.admin import AdminClient, NewTopic, OffsetSpec
 
 from .config import Settings
 from .events import KafkaEventBase
 
 MAX_EVENT_BYTES = 64 * 1024
+
+def get_consumer_lag_total(settings: Settings, timeout_sec: float = 1.0) -> int | None:
+    """Read lag for the Spark consumer's committed partitions without joining its group."""
+    group_id = "spark-highlight-consumer"
+    try:
+        admin = AdminClient({"bootstrap.servers": settings.kafka_bootstrap_servers})
+        request = ConsumerGroupTopicPartitions(group_id)
+        committed = admin.list_consumer_group_offsets([request], request_timeout=timeout_sec)[group_id].result()
+        partitions = [
+            part for part in committed.topic_partitions or () if part.topic == settings.kafka_topic_audio_chunks
+        ]
+        if not partitions or any(part.error is not None or part.offset < 0 for part in partitions):
+            return None
+        latest = admin.list_offsets(
+            {part: OffsetSpec.latest() for part in partitions},
+            isolation_level=IsolationLevel.READ_COMMITTED,
+            request_timeout=timeout_sec,
+        )
+        return sum(max(0, latest[part].result().offset - part.offset) for part in partitions)
+    except (KafkaException, TimeoutError):
+        return None
 
 
 @dataclass(frozen=True)

@@ -1,0 +1,425 @@
+import asyncio
+import json
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from io import BytesIO
+from pathlib import Path
+from queue import Empty, Queue
+from uuid import uuid4
+
+import pytest
+from botocore.exceptions import ClientError
+from confluent_kafka import KafkaException
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, event, text
+from sqlalchemy.exc import OperationalError
+
+from serving.api.main import create_app
+from serving.api.schemas import DependencyCheck
+from serving.common.config import Settings
+from serving.common.events import ClipsReadyEvent
+
+VIDEO = b"0123456789"
+DEPENDENCIES = ("postgres", "minio", "kafka", "model_service")
+
+
+class ObjectStore:
+    def __init__(self):
+        self.objects = {}
+        self.ranges = []
+        self.bodies = []
+        self.unavailable = False
+
+    def head_object(self, *, Bucket, Key):
+        if self.unavailable:
+            raise OSError("private storage details")
+        if Key not in self.objects:
+            raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
+        return {"ContentLength": len(self.objects[Key])}
+
+    def get_object(self, *, Bucket, Key, Range=None):
+        self.ranges.append(Range)
+        data = self.objects[Key]
+        if Range:
+            start, end = map(int, Range.removeprefix("bytes=").split("-"))
+            data = data[start:end + 1]
+        body = BytesIO(data)
+        self.bodies.append(body)
+        return {"Body": body}
+
+    def get_paginator(self, operation):
+        assert operation == "list_objects_v2"
+        return self
+
+    def paginate(self, *, Bucket, Prefix):
+        for key in list(self.objects):
+            if key.startswith(Prefix):
+                yield {"Contents": [{"Key": key}]}
+
+    def delete_objects(self, *, Bucket, Delete):
+        if self.unavailable:
+            return {"Errors": [{"Code": "AccessDenied"}]}
+        for item in Delete["Objects"]:
+            del self.objects[item["Key"]]
+        return {}
+
+
+@pytest.fixture
+def stack(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'api.sqlite'}")
+
+    @event.listens_for(engine, "connect")
+    def configure(connection, _record):
+        connection.execute("PRAGMA foreign_keys=ON")
+
+    schema = (Path(__file__).parents[1] / "serving/db/schema.sql").read_text()
+    schema = (schema.replace('CREATE EXTENSION IF NOT EXISTS "pgcrypto";', "")
+              .replace(" DEFAULT gen_random_uuid()", "").replace("DEFAULT NOW()", "DEFAULT CURRENT_TIMESTAMP")
+              .replace("'{}'::jsonb", "'{}'").replace("BIGSERIAL PRIMARY KEY", "INTEGER PRIMARY KEY"))
+    with engine.begin() as connection:
+        for statement in schema.split(";"):
+            if statement.strip():
+                connection.execute(text(statement))
+    settings = Settings(_env_file=None, cors_origins="https://workspace.example")
+    store = ObjectStore()
+
+    def app(**overrides):
+        return create_app(settings, db_engine=engine, s3_client=store, public_s3_client=object(),
+                          kafka_producer=object(), sse_poll_interval_sec=0.02, **overrides)
+
+    yield engine, settings, store, app
+    engine.dispose()
+
+
+def insert_job(engine, status="STREAMING", days_ago=0):
+    job_id = str(uuid4())
+    timestamp = (datetime.now(UTC) - timedelta(days=days_ago, seconds=5)).isoformat()
+    with engine.begin() as connection:
+        connection.execute(text("""
+            INSERT INTO jobs (id, source_filename, video_minio_uri, duration_sec, file_size_bytes, status,
+                              total_chunks, processed_chunks, created_at, updated_at, completed_at)
+            VALUES (:id, 'livestream.mp4', 's3://bucket/video.mp4', 120, 500, :status, 4, 1, :at, :at, :completed)
+        """), {"id": job_id, "status": status, "at": timestamp,
+               "completed": timestamp if status in ("READY", "FAILED") else None})
+    return job_id
+
+
+def insert_highlight(engine, job_id, start, confidence):
+    highlight_id = str(uuid4())
+    with engine.begin() as connection:
+        connection.execute(text("""
+            INSERT INTO highlights (id, job_id, start_sec, end_sec, confidence, model_version)
+            VALUES (:id, :job, :start, :end, :confidence, 'mock-v1')
+        """), {"id": highlight_id, "job": job_id, "start": start, "end": start + 5, "confidence": confidence})
+    return highlight_id
+
+
+def insert_clip(engine, settings, store, job_id, highlight_id):
+    clip_id = str(uuid4())
+    key = f"clips/{job_id}/{highlight_id}.mp4"
+    with engine.begin() as connection:
+        connection.execute(text("""
+            INSERT INTO clips (id, job_id, highlight_id, clip_minio_uri, cut_mode, actual_start_sec,
+                               actual_end_sec, duration_sec, file_size_bytes, cut_latency_ms)
+            VALUES (:id, :job, :highlight, :uri, 'stream_copy', 12, 17, 5, 10, 20)
+        """), {"id": clip_id, "job": job_id, "highlight": highlight_id,
+               "uri": f"s3://{settings.minio_bucket}/{key}"})
+    store.objects[key] = VIDEO
+    return clip_id
+
+
+def assert_problem(response, status, code):
+    assert response.status_code == status
+    assert response.headers["content-type"] == "application/problem+json"
+    assert set(response.json()) == {"type", "title", "detail", "status", "error_code"}
+    assert response.json()["status"] == status
+    assert response.json()["error_code"] == code
+    assert "private" not in response.text and "Traceback" not in response.text
+
+
+def test_jobs_rank_transcripts_and_delete_cascade(stack):
+    engine, settings, store, app = stack
+    old = insert_job(engine, "READY", days_ago=1)
+    job = insert_job(engine)
+    low = insert_highlight(engine, job, 5, 0.6)
+    late = insert_highlight(engine, job, 40, 0.9)
+    early = insert_highlight(engine, job, 12, 0.9)
+    clip = insert_clip(engine, settings, store, job, early)
+    with engine.begin() as connection:
+        for index, start in [(2, 13), (1, 2)]:
+            connection.execute(text("""
+                INSERT INTO transcript_segments (id, job_id, chunk_index, segment_index, start_sec, end_sec, text)
+                VALUES (:id, :job, 0, :idx, :start, :end, 'Offer')
+            """), {"id": str(uuid4()), "job": job, "idx": index, "start": start, "end": start + 1})
+    for namespace in ("uploads", "chunks", "transcripts", "clips"):
+        store.objects[f"{namespace}/{job}/extra"] = b"item"
+    store.objects[f"uploads/{old}/video.mp4"] = b"untouched"
+
+    with TestClient(app()) as client:
+        assert [item["job_id"] for item in client.get("/api/v1/jobs").json()] == [job, old]
+        filtered = client.get("/api/v1/jobs?status=READY&limit=1").json()
+        assert [item["job_id"] for item in filtered] == [old]
+        detail = client.get(f"/api/v1/jobs/{job}").json()
+        assert detail["clip_count"] == 1
+        assert [(item["rank"], item["highlight_id"]) for item in detail["highlights"]] == [
+            (1, early), (2, late), (3, low),
+        ]
+        assert detail["highlights"][0]["clip"]["stream_url"] == f"/api/v1/clips/{clip}/stream"
+        assert detail["highlights"][1]["clip"] is None
+        assert [segment["segment_index"] for segment in detail["transcript_segments"]] == [1, 2]
+        store.unavailable = True
+        assert_problem(client.delete(f"/api/v1/jobs/{job}"), 503, "STORAGE_UNAVAILABLE")
+        assert client.get(f"/api/v1/jobs/{job}").status_code == 200
+        store.unavailable = False
+        assert client.delete(f"/api/v1/jobs/{job}").json() == {"job_id": job, "deleted": True, "deleted_objects": 5}
+        assert_problem(client.get(f"/api/v1/jobs/{job}"), 404, "JOB_NOT_FOUND")
+        assert_problem(client.delete(f"/api/v1/jobs/{job}"), 404, "JOB_NOT_FOUND")
+        assert_problem(client.get(f"/api/v1/clips/{clip}/stream"), 404, "CLIP_NOT_FOUND")
+    assert list(store.objects) == [f"uploads/{old}/video.mp4"]
+    with engine.connect() as connection:
+        for table in ("highlights", "clips", "transcript_segments"):
+            assert connection.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar_one() == 0
+
+
+def test_clip_stream_ranges_download_and_cors(stack):
+    engine, settings, store, app = stack
+    job = insert_job(engine)
+    clip = insert_clip(engine, settings, store, job, insert_highlight(engine, job, 12, 0.9))
+    path = f"/api/v1/clips/{clip}"
+    origin = "http://localhost:5173"
+    with TestClient(app()) as client:
+        for header, expected, content_range, requested in [
+            (None, VIDEO, None, None), ("bytes=2-4", b"234", "bytes 2-4/10", "bytes=2-4"),
+            ("bytes=7-", b"789", "bytes 7-9/10", "bytes=7-9"),
+            ("bytes=-2", b"89", "bytes 8-9/10", "bytes=8-9"),
+            ("bytes=8-100", b"89", "bytes 8-9/10", "bytes=8-9"),
+        ]:
+            headers = {"Origin": origin, **({"Range": header} if header else {})}
+            response = client.get(f"{path}/stream", headers=headers)
+            assert response.status_code == (206 if header else 200)
+            assert response.content == expected
+            assert response.headers["content-type"] == "video/mp4"
+            assert response.headers["content-length"] == str(len(expected))
+            assert response.headers["accept-ranges"] == "bytes"
+            assert response.headers.get("content-range") == content_range
+            assert response.headers["access-control-allow-origin"] == origin
+            assert store.ranges[-1] == requested and store.bodies[-1].closed
+        for header in ("bytes=10-", "bytes=8-2", "bytes=-0", "bytes=-", "bytes=0-1,3-4", "items=0-1"):
+            response = client.get(f"{path}/stream", headers={"Range": header})
+            assert_problem(response, 416, "RANGE_NOT_SATISFIABLE")
+            assert response.headers["content-range"] == "bytes */10"
+        downloaded = client.get(f"{path}/download", headers={"Origin": origin})
+        assert downloaded.status_code == 200 and downloaded.content == VIDEO
+        assert downloaded.headers["content-disposition"] == f'attachment; filename="highlight-{clip}.mp4"'
+        assert set(downloaded.headers["access-control-expose-headers"].lower().split(", ")) == {
+            "accept-ranges", "content-range", "content-length", "content-disposition",
+        }
+        response = client.options(f"/api/v1/jobs/{job}", headers={
+            "Origin": "https://workspace.example", "Access-Control-Request-Method": "DELETE",
+            "Access-Control-Request-Headers": "Range, Last-Event-ID",
+        })
+        assert response.status_code == 200
+        assert response.headers["access-control-allow-origin"] == "https://workspace.example"
+        assert set(response.headers["access-control-allow-methods"].split(", ")) == {"GET", "POST", "DELETE", "OPTIONS"}
+        store.unavailable = True
+        assert_problem(client.get(f"{path}/stream"), 503, "STORAGE_UNAVAILABLE")
+        store.unavailable = False
+        store.objects.clear()
+        assert_problem(client.get(f"{path}/stream"), 404, "CLIP_NOT_FOUND")
+
+
+def test_validation_and_database_failure(stack):
+    engine, _, _, app = stack
+    with TestClient(app()) as client:
+        for path in ("jobs?limit=0", "jobs?status=unknown", "jobs/bad", "clips/bad/download",
+                     "telemetry/summary?window_minutes=1441"):
+            assert_problem(client.get(f"/api/v1/{path}"), 422, "VALIDATION_ERROR")
+        assert_problem(client.post("/api/v1/uploads/init", json={}), 400, "INVALID_VIDEO_FORMAT")
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def fail(*_args):
+            raise OperationalError("private statement", {}, RuntimeError("private traceback"))
+
+        assert_problem(client.get("/api/v1/jobs"), 503, "DATABASE_UNAVAILABLE")
+
+
+def test_telemetry_summary_and_lag_fallback(stack):
+    engine, _, _, app = stack
+    active = insert_job(engine)
+    insert_job(engine, "READY")
+    insert_job(engine, "FAILED")
+    insert_job(engine, "READY", days_ago=1)
+    with engine.begin() as connection:
+        stamp = (datetime.now(UTC) - timedelta(seconds=5)).isoformat()
+        for mode, duration, lag in [("served_ai", 10, None), ("served_ai", 20, None), ("embedded_ai", 30, 7)]:
+            connection.execute(text("""
+                INSERT INTO pipeline_metrics (job_id, stage, deployment_mode, duration_ms, kafka_lag, recorded_at)
+                VALUES (:job, 'stt_api', :mode, :duration, :lag, :at)
+            """), {"job": active, "mode": mode, "duration": duration, "lag": lag, "at": stamp})
+        connection.execute(text("""
+            INSERT INTO video_chunks (id, job_id, chunk_index, chunk_start_sec, chunk_end_sec, overlap_sec,
+                                      audio_minio_uri, status, updated_at)
+            VALUES (:first, :job, 0, 0, 35, 0, 's3://bucket/first.flac', 'CLASSIFIED', :at),
+                   (:second, :job, 1, 30, 60, 5, 's3://bucket/second.flac', 'TRANSCRIBED', :at)
+        """), {"first": str(uuid4()), "second": str(uuid4()), "job": active, "at": stamp})
+
+    def offline(_settings):
+        raise KafkaException("broker offline")
+
+    for provider, lag, source in [(lambda _: 4, 4, "broker"), (offline, 7, "metrics_fallback")]:
+        with TestClient(app(kafka_lag_provider=provider)) as client:
+            response = client.get("/api/v1/telemetry/summary?window_minutes=1")
+            assert response.status_code == 200
+            summary = response.json()
+            assert [summary[key] for key in ("active_jobs", "completed_jobs", "failed_jobs")] == [1, 1, 1]
+            assert summary["throughput_audio_min_per_wall_min"] == 1
+            assert summary["stage_latency_ms"]["stt_api"] == pytest.approx({
+                "p50": 20, "p95": 29, "avg": 20, "count": 3,
+            })
+            assert summary["deployment_mode_breakdown"]["served_ai"]["total_samples"] == 2
+            assert summary["deployment_mode_breakdown"]["embedded_ai"]["stage_latency_ms"]["stt_api"]["p95"] == 30
+            assert (summary["kafka_consumer_lag"], summary["kafka_lag_source"]) == (lag, source)
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE pipeline_metrics SET kafka_lag = NULL"))
+    with TestClient(app(kafka_lag_provider=offline)) as client:
+        summary = client.get("/api/v1/telemetry/summary").json()
+        assert (summary["kafka_consumer_lag"], summary["kafka_lag_source"]) == (None, "unavailable")
+
+
+@pytest.mark.parametrize("degraded", [False, True])
+def test_liveness_and_dependency_health(stack, degraded):
+    _, _, _, app = stack
+    probes = []
+
+    def check(resources):
+        probes.append(resources)
+        return {name: DependencyCheck(status="error", detail="Unavailable") if degraded and name == "kafka"
+                else DependencyCheck(status="ok", latency_ms=1) for name in DEPENDENCIES}
+
+    with TestClient(app(health_checker=check)) as client:
+        assert client.get("/health").json() == {"status": "ok"}
+        assert not probes
+        response = client.get("/api/v1/health")
+        assert response.status_code == 200
+        assert response.json()["status"] == ("degraded" if degraded else "ok")
+        assert set(response.json()["dependencies"]) == set(DEPENDENCIES)
+        assert response.json()["dependencies"]["kafka"]["status"] == ("error" if degraded else "ok")
+        assert len(probes) == 1
+
+
+class KafkaMessage:
+    def __init__(self, event):
+        self.event = event
+
+    def value(self):
+        return self.event.model_dump_json().encode()
+
+    def error(self):
+        return None
+
+
+class KafkaConsumer:
+    def __init__(self):
+        self.messages = Queue()
+        self.closed = False
+
+    def poll(self, _timeout):
+        try:
+            return self.messages.get(timeout=0.02)
+        except Empty:
+            return None
+
+    def close(self):
+        self.closed = True
+
+
+@asynccontextmanager
+async def open_sse(app):
+    incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+    await incoming.put({"type": "http.request", "body": b"", "more_body": False})
+    scope = {
+        "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "method": "GET",
+        "path": "/api/v1/jobs/stream", "headers": [], "query_string": b"", "scheme": "http",
+        "http_version": "1.1", "server": ("testserver", 80), "client": ("127.0.0.1", 1234),
+    }
+
+    async def receive():
+        return await asyncio.wait_for(outgoing.get(), timeout=3)
+
+    async def frame(expected):
+        message = await receive()
+        body = message["body"].decode()
+        assert body.endswith("\n\n") and message["more_body"]
+        event_line, data_line = body.removesuffix("\n\n").split("\n")
+        assert event_line == f"event: {expected}"
+        assert data_line.startswith("data: ")
+        return json.loads(data_line.removeprefix("data: "))
+
+    async with app.router.lifespan_context(app):
+        task = asyncio.create_task(app(scope, incoming.get, outgoing.put))
+        try:
+            response = await receive()
+            assert response["status"] == 200
+            headers = dict(response["headers"])
+            assert headers[b"content-type"].startswith(b"text/event-stream")
+            assert headers[b"cache-control"] == b"no-cache" and headers[b"x-accel-buffering"] == b"no"
+            assert (await receive())["body"] == b": connected\n\n"
+            yield frame
+        finally:
+            await incoming.put({"type": "http.disconnect"})
+            await asyncio.wait_for(task, timeout=3)
+
+
+def test_sse_relays_committed_kafka_batches(stack):
+    engine, settings, _, app = stack
+    job = insert_job(engine)
+    clip = str(uuid4())
+    consumer = KafkaConsumer()
+
+    def factory(actual_settings, group_id, topics, **overrides):
+        assert actual_settings is settings and group_id.startswith("api-sse-")
+        assert topics == [settings.kafka_topic_clips_ready]
+        assert overrides["isolation.level"] == "read_committed"
+        return consumer
+
+    async def run():
+        async with open_sse(app(kafka_consumer_factory=factory)) as frame:
+            assert (await frame("job.progress"))["job_id"] == job
+            consumer.messages.put(KafkaMessage(ClipsReadyEvent(
+                job_id=job, batch_seq=3, is_final_batch=False, status="STREAMING", clip_count=1, new_clip_ids=[clip],
+            )))
+            assert await frame("job.clips_updated") == {
+                "job_id": job, "status": "STREAMING", "batch_seq": 3, "clip_count": 1, "new_clip_ids": [clip],
+            }
+            consumer.messages.put(KafkaMessage(ClipsReadyEvent(
+                job_id=job, batch_seq=4, is_final_batch=True, status="READY", clip_count=1, new_clip_ids=[],
+            )))
+            assert (await frame("job.completed"))["status"] == "READY"
+        assert consumer.closed
+
+    asyncio.run(run())
+
+
+def test_sse_reconciles_postgres_deltas_without_kafka(stack):
+    engine, settings, store, app = stack
+    job = insert_job(engine)
+
+    def offline(*_args, **_kwargs):
+        raise KafkaException("broker offline")
+
+    async def run():
+        async with open_sse(app(kafka_consumer_factory=offline)) as frame:
+            assert (await frame("job.progress"))["processed_chunks"] == 1
+            with engine.begin() as connection:
+                connection.execute(text("UPDATE jobs SET processed_chunks = 2 WHERE id = :id"), {"id": job})
+            assert (await frame("job.progress"))["processed_chunks"] == 2
+            insert_clip(engine, settings, store, job, insert_highlight(engine, job, 12, 0.9))
+            assert (await frame("job.progress"))["clip_count"] == 1
+            assert (await frame("job.clips_updated"))["clip_count"] == 1
+            with engine.begin() as connection:
+                connection.execute(text("UPDATE jobs SET status = 'READY' WHERE id = :id"), {"id": job})
+            assert (await frame("job.completed"))["job_id"] == job
+            failed = insert_job(engine, "FAILED")
+            assert (await frame("job.failed"))["job_id"] == failed
+
+    asyncio.run(run())
