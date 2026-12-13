@@ -4,6 +4,7 @@ import json
 from collections import ChainMap
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
+from decimal import Decimal
 from typing import Any
 
 from serving.common.events import make_highlight_id
@@ -21,6 +22,12 @@ from .transcript_merger import (
 
 _HIGHLIGHTS_PER_EVENT = 128
 CHUNK_OVERLAP_ERROR_CODE = "CHUNK_OVERLAP_EXCEEDS_CONFIG"
+
+def _gap_sec(later_sec: float, earlier_sec: float) -> Decimal:
+    return Decimal(str(later_sec)) - Decimal(str(earlier_sec))
+
+def _gap_exceeds(later_sec: float, earlier_sec: float, limit_sec: float) -> bool:
+    return _gap_sec(later_sec, earlier_sec) > Decimal(str(limit_sec))
 
 class ChunkGeometryError(ValueError):
     def __init__(self, chunk: ChunkTranscript) -> None:
@@ -223,7 +230,7 @@ class JobStreamState:
             if entry.failed or not entry.count or score < config.confidence_threshold:
                 continue
             previous = self.candidates[-1] if self.candidates else None
-            if previous and segment.start_sec <= previous.end_sec + config.merge_gap_sec:
+            if previous and not _gap_exceeds(segment.start_sec, previous.end_sec, config.merge_gap_sec):
                 previous.end_sec = max(previous.end_sec, segment.end_sec)
                 previous.confidence_sum += score
                 previous.count += 1
@@ -256,9 +263,9 @@ class JobStreamState:
         highlights = []
         waiting = []
         for candidate in self.candidates:
-            if not final and self.finalized_until_sec <= candidate.end_sec + config.merge_gap_sec:
+            if not final and not _gap_exceeds(self.finalized_until_sec, candidate.end_sec, config.merge_gap_sec):
                 waiting.append(candidate)
-            elif round(candidate.end_sec - candidate.start_sec, 3) >= config.min_duration_sec:
+            elif _gap_sec(candidate.end_sec, candidate.start_sec) >= Decimal(str(config.min_duration_sec)):
                 highlights.append(EmittedHighlight(
                     make_highlight_id(self.job_id, candidate.start_sec, candidate.end_sec),
                     candidate.start_sec, candidate.end_sec, candidate.confidence_sum / candidate.count,
