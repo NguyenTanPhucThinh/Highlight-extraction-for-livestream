@@ -262,6 +262,28 @@ def test_clip_stream_ranges_download_and_cors(stack):
         store.objects.clear()
         assert_problem(client.get(f"{path}/stream"), 404, "CLIP_NOT_FOUND")
 
+@pytest.mark.parametrize(("fault", "status", "code"), [
+    ("missing_metadata", 404, "CLIP_NOT_FOUND"),
+    ("missing_object", 404, "CLIP_NOT_FOUND"),
+    ("storage_unavailable", 503, "STORAGE_UNAVAILABLE"),
+])
+def test_clip_download_reports_isolated_errors(stack, fault, status, code):
+    engine, settings, store, app = stack
+    job = insert_job(engine)
+    clip = insert_clip(engine, settings, store, job, insert_highlight(engine, job, 12, 0.9))
+    with TestClient(app()) as client:
+        path = f"/api/v1/clips/{clip}/download"
+        healthy = client.get(path)
+        assert healthy.status_code == 200 and healthy.content == VIDEO
+        if fault == "missing_metadata":
+            with engine.begin() as connection:
+                connection.execute(text("DELETE FROM clips WHERE id = :id"), {"id": clip})
+        elif fault == "missing_object":
+            store.objects.clear()
+        else:
+            store.unavailable = True
+        assert_problem(client.get(path), status, code)
+
 
 @pytest.mark.parametrize(("method", "path"), [
     ("GET", "jobs?limit=0"),
