@@ -19,12 +19,14 @@ from serving.spark.interval_decoder import DecoderConfig, JobStreamState
 from serving.spark.transcript_merger import ChunkTranscript, align_chunk_segments
 from serving.stt.providers import MockSTTProvider
 
+REQUIRED_STAGES = ("ingest_chunk", "spark_microbatch", "clip_cut", "end_to_end")
+
 
 def telemetry():
     return {
         "window_minutes": 60, "active_jobs": 0, "completed_jobs": 1, "failed_jobs": 0,
         "kafka_consumer_lag": 0, "kafka_lag_source": "broker", "throughput_audio_min_per_wall_min": 1,
-        "stage_latency_ms": {name: {"p50": 1, "p95": 2, "avg": 1.5, "count": 1} for name in smoke.STAGES},
+        "stage_latency_ms": {name: {"p50": 1, "p95": 2, "avg": 1.5, "count": 1} for name in REQUIRED_STAGES},
         "deployment_mode_breakdown": {}, "generated_at": "2026-12-14T00:00:00Z",
     }
 
@@ -44,7 +46,7 @@ def test_health_requires_all_dependencies(dependency, defect):
         smoke.check_health(payload)
 
 
-@pytest.mark.parametrize("stage", smoke.STAGES)
+@pytest.mark.parametrize("stage", REQUIRED_STAGES)
 @pytest.mark.parametrize("defect", ["missing", "empty", "negative", "nonfinite"])
 def test_telemetry_requires_populated_valid_stages(stage, defect):
     payload = telemetry()
@@ -57,6 +59,18 @@ def test_telemetry_requires_populated_valid_stages(stage, defect):
         payload["stage_latency_ms"][stage]["avg"] = -1 if defect == "negative" else float("nan")
     with pytest.raises(smoke.SmokeError, match=stage):
         smoke.check_telemetry(payload, {})
+
+
+@pytest.mark.parametrize("stale_stage", REQUIRED_STAGES)
+def test_telemetry_requires_each_stage_to_advance(stale_stage):
+    baseline = dict.fromkeys(REQUIRED_STAGES, 1)
+    payload = telemetry()
+    for stats in payload["stage_latency_ms"].values():
+        stats["count"] = 2
+    smoke.check_telemetry(payload, baseline)
+    payload["stage_latency_ms"][stale_stage]["count"] = 1
+    with pytest.raises(smoke.SmokeError, match=rf"{stale_stage}.*did not advance"):
+        smoke.check_telemetry(payload, baseline)
 
 
 def test_sse_frames_comments_multiline_and_job_id():
@@ -197,8 +211,8 @@ def test_mock_transcript_produces_clips_with_default_decoder_thresholds():
     assert all(highlight.end_sec - highlight.start_sec >= 5 for highlight in highlights)
 
 
-@pytest.mark.parametrize("failure", [None, "job_failed", "sse_closed", "no_completion", "other_job_completion",
-                                     "range_bytes", "stale_clip_cut"])
+@pytest.mark.parametrize("failure", [None, "job_detail_failed", "job_sse_failed", "sse_closed", "no_completion",
+                                     "other_job_completion", "range_bytes", "stale_clip_cut"])
 def test_upload_sse_completion_clip_and_telemetry_flow(monkeypatch, tmp_path, failure):
     job_id, clip_id = str(UUID(int=11)), str(UUID(int=12))
     video = tmp_path / "video.mp4"
@@ -223,7 +237,7 @@ def test_upload_sse_completion_clip_and_telemetry_flow(monkeypatch, tmp_path, fa
             await confirmed.wait()
             if failure != "no_completion":
                 event_job = str(UUID(int=14)) if failure == "other_job_completion" else job_id
-                event_name = "job.failed" if failure == "job_failed" else "job.completed"
+                event_name = "job.failed" if failure == "job_sse_failed" else "job.completed"
                 yield f'event: {event_name}\ndata: {{"job_id":"{event_job}"}}\n\n'.encode()
             await asyncio.Event().wait()
 
@@ -258,7 +272,7 @@ def test_upload_sse_completion_clip_and_telemetry_flow(monkeypatch, tmp_path, fa
         if route == ("GET", "api", f"/api/v1/jobs/{job_id}"):
             return httpx.Response(200, json={
                 "job_id": job_id, "source_filename": video.name,
-                "status": "FAILED" if failure == "job_failed" else "READY",
+                "status": "FAILED" if failure == "job_detail_failed" else "READY",
                 "file_size_bytes": 12, "created_at": "2026-12-14T00:00:00Z", "duration_sec": 45,
                 "total_chunks": 2, "processed_chunks": 2, "clip_count": 1, "highlights_finalized": True,
                 "error_message": None, "updated_at": "2026-12-14T00:01:00Z", "completed_at": None,
@@ -305,7 +319,8 @@ def test_upload_sse_completion_clip_and_telemetry_flow(monkeypatch, tmp_path, fa
     config = smoke.SmokeConfig("http://api", "http://model", "http://web", video,
                                health_timeout_sec=1, job_timeout_sec=1, poll_interval_sec=0.001)
     if failure:
-        expected_error = {"job_failed": "FAILED|job.failed", "sse_closed": "closed",
+        expected_error = {"job_detail_failed": "FAILED", "job_sse_failed": "failed according to SSE",
+                          "sse_closed": "closed",
                           "no_completion": "deadline", "other_job_completion": "deadline",
                           "range_bytes": "Range response bytes do not match the download",
                           "stale_clip_cut": "clip_cut.*did not advance"}
@@ -317,7 +332,7 @@ def test_upload_sse_completion_clip_and_telemetry_flow(monkeypatch, tmp_path, fa
         assert probes and all(not path.exists() for path in probes)
         assert calls.index(telemetry_route) < calls.index(upload_route)
         assert calls.count(telemetry_route) == 2
-        assert all(report["stage_latency_ms"][stage]["count"] == 2 for stage in smoke.STAGES)
+        assert all(report["stage_latency_ms"][stage]["count"] == 2 for stage in REQUIRED_STAGES)
         assert set(calls) == health_and_web_routes | {
             ("GET", "api", "/api/v1/health"), ("POST", "api", "/api/v1/uploads/init"),
             ("PUT", "storage", "/upload"), ("GET", "api", "/api/v1/jobs/stream"),
