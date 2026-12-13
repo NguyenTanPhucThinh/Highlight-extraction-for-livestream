@@ -23,6 +23,12 @@ VIDEO = b"0123456789"
 DEPENDENCIES = ("postgres", "minio", "kafka", "model_service")
 
 
+class StreamingBody(BytesIO):
+    def read(self, size=-1):
+        assert 0 < size <= 64 * 1024
+        return super().read(size)
+
+
 class ObjectStore:
     def __init__(self):
         self.objects = {}
@@ -43,7 +49,7 @@ class ObjectStore:
         if Range:
             start, end = map(int, Range.removeprefix("bytes=").split("-"))
             data = data[start:end + 1]
-        body = BytesIO(data)
+        body = StreamingBody(data)
         self.bodies.append(body)
         return {"Body": body}
 
@@ -228,14 +234,45 @@ def test_clip_stream_ranges_download_and_cors(stack):
         assert_problem(client.get(f"{path}/stream"), 404, "CLIP_NOT_FOUND")
 
 
-def test_validation_and_database_failure(stack):
+@pytest.mark.parametrize(("method", "path"), [
+    ("GET", "jobs?limit=0"),
+    ("GET", "jobs?status=unknown"),
+    ("GET", "jobs/bad"),
+    ("DELETE", "jobs/bad"),
+    ("GET", "clips/bad/stream"),
+    ("GET", "clips/bad/download"),
+    ("GET", "telemetry/summary?window_minutes=0"),
+    ("GET", "telemetry/summary?window_minutes=1441"),
+])
+def test_invalid_api_parameter(stack, method, path):
+    *_, app = stack
+    with TestClient(app()) as client:
+        assert_problem(client.request(method, f"/api/v1/{path}"), 422, "VALIDATION_ERROR")
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("source_filename", "livestream.webm"),
+    ("content_type", "video/webm"),
+    ("file_size_bytes", 0),
+])
+def test_upload_init_keeps_validation_error_contract(stack, field, value):
+    *_, app = stack
+    metadata = {"source_filename": "livestream.mp4", "content_type": "video/mp4", "file_size_bytes": 10}
+    metadata[field] = value
+    with TestClient(app()) as client:
+        assert_problem(client.post("/api/v1/uploads/init", json=metadata), 400, "INVALID_VIDEO_FORMAT")
+
+
+def test_upload_complete_keeps_validation_error_contract(stack):
+    *_, app = stack
+    with TestClient(app()) as client:
+        response = client.post(f"/api/v1/uploads/{uuid4()}/complete", json={"source_filename": "livestream.webm"})
+        assert_problem(response, 400, "INVALID_VIDEO_FORMAT")
+
+
+def test_database_failure(stack):
     engine, _, _, app = stack
     with TestClient(app()) as client:
-        for path in ("jobs?limit=0", "jobs?status=unknown", "jobs/bad", "clips/bad/download",
-                     "telemetry/summary?window_minutes=1441"):
-            assert_problem(client.get(f"/api/v1/{path}"), 422, "VALIDATION_ERROR")
-        assert_problem(client.post("/api/v1/uploads/init", json={}), 400, "INVALID_VIDEO_FORMAT")
-
         @event.listens_for(engine, "before_cursor_execute")
         def fail(*_args):
             raise OperationalError("private statement", {}, RuntimeError("private traceback"))
