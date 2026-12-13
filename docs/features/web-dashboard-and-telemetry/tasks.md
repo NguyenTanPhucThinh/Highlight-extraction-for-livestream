@@ -8,6 +8,7 @@
 ## Phase 1: FastAPI Read, Stream & Telemetry Routes (`serving/api/`)
 - [x] Implement `GET /api/v1/jobs`, `GET /api/v1/jobs/{job_id}`, `DELETE /api/v1/jobs/{job_id}` with typed Pydantic schemas.
 - [x] Implement `GET /api/v1/jobs/stream` SSE relay pushing `job.progress`, `job.clips_updated`, `job.completed`, and `job.failed` driven by `livestream.clips.ready` + periodic DB delta poll.
+- [x] Recover SSE subscriptions using PostgreSQL commit timestamps when the connect snapshot is unavailable, with explicit `job.resync` REST refresh when exact visibility is unavailable.
 - [x] Implement HTTP `206 Partial Content` range-capable clip streaming (`GET /api/v1/clips/{clip_id}/stream`) and download route.
 - [x] Implement `GET /api/v1/telemetry/summary` aggregating `pipeline_metrics` percentiles and Kafka consumer lag.
 - [x] Expose dependency readiness at `GET /api/v1/health` separately from process liveness at `GET /health`.

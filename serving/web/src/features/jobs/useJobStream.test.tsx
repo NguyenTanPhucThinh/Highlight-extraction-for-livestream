@@ -27,6 +27,11 @@ it('tracks the connection, reports changed job ids, batches events, and closes o
   });
   expect(refresh).toHaveBeenLastCalledWith({ jobIds: ['other'], globalSync: false });
   act(() => {
+    source.dispatchEvent(new MessageEvent('job.resync', { data: '{"reason":"snapshot_unavailable"}' }));
+    vi.advanceTimersByTime(100);
+  });
+  expect(refresh).toHaveBeenLastCalledWith({ jobIds: [], globalSync: true });
+  act(() => {
     for (const type of ['job.progress', 'job.clips_updated', 'job.completed']) {
       source.dispatchEvent(new MessageEvent(type, { data: '{"job_id":"tracked"}' }));
     }

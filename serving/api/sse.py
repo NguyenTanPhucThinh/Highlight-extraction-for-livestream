@@ -22,6 +22,7 @@ from serving.common.events import ClipsReadyEvent
 
 logger = logging.getLogger(__name__)
 _CONNECT_SNAPSHOT = text("SELECT pg_current_snapshot()::text")
+_PG_COMMIT_TS_ENABLED = text("SHOW track_commit_timestamp")
 _SNAPSHOT_COLUMNS = """
     SELECT jobs.id AS job_id, jobs.status, jobs.total_chunks, jobs.processed_chunks,
            jobs.error_message, jobs.highlights_finalized, jobs.updated_at,
@@ -36,6 +37,13 @@ _PG_SNAPSHOT = text(
     + "FROM clips WHERE clips.job_id = jobs.id), FALSE) AS clip_committed_after_connect "
     + "FROM jobs",
 )
+_PG_COMMIT_TS_SNAPSHOT = text(
+    _SNAPSHOT_COLUMNS
+    + ", COALESCE(pg_xact_commit_timestamp(jobs.xmin) >= :connected_at, FALSE) AS committed_after_connect, "
+    + "COALESCE((SELECT BOOL_OR(COALESCE(pg_xact_commit_timestamp(clips.xmin) >= :connected_at, FALSE)) "
+    + "FROM clips WHERE clips.job_id = jobs.id), FALSE) AS clip_committed_after_connect "
+    + "FROM jobs",
+)
 _CLIPS_COLUMNS = """
     SELECT clips.id AS clip_id, clips.job_id, clips.created_at, highlights.batch_seq
 """
@@ -47,6 +55,12 @@ _CLIPS = text(
 _PG_CLIPS = text(
     _CLIPS_COLUMNS
     + ", NOT pg_visible_in_snapshot(clips.xmin::text::xid8, CAST(:snap AS pg_snapshot)) AS committed_after_connect "
+    + "FROM clips JOIN highlights ON highlights.id = clips.highlight_id "
+    + "ORDER BY highlights.batch_seq ASC, clips.created_at ASC, clips.id ASC",
+)
+_PG_COMMIT_TS_CLIPS = text(
+    _CLIPS_COLUMNS
+    + ", COALESCE(pg_xact_commit_timestamp(clips.xmin) >= :connected_at, FALSE) AS committed_after_connect "
     + "FROM clips JOIN highlights ON highlights.id = clips.highlight_id "
     + "ORDER BY highlights.batch_seq ASC, clips.created_at ASC, clips.id ASC",
 )
@@ -194,6 +208,11 @@ def _rows_to_snapshot(rows: Iterable[Any], clip_rows: Iterable[Any] = ()) -> dic
 
 
 def _snapshot(resources: ApiResources, connect_snapshot: str | None = None) -> dict[str, _Snapshot]:
+    return _poll_snapshot(resources, connect_snapshot)[0]
+
+def _poll_snapshot(
+    resources: ApiResources, connect_snapshot: str | None = None, connected_at: datetime | None = None,
+) -> tuple[dict[str, _Snapshot], bool]:
     if resources.db_engine.dialect.name == "postgresql":
         with resources.db_engine.begin() as connection:
             connection.execute(text("SET LOCAL TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
@@ -202,16 +221,21 @@ def _snapshot(resources: ApiResources, connect_snapshot: str | None = None) -> d
                 return _rows_to_snapshot(
                     connection.execute(_PG_SNAPSHOT, {"snap": connect_snapshot}).mappings(),
                     connection.execute(_PG_CLIPS, {"snap": connect_snapshot}).mappings(),
-                )
+                ), True
+            if connected_at is not None and connection.execute(_PG_COMMIT_TS_ENABLED).scalar_one() == "on":
+                return _rows_to_snapshot(
+                    connection.execute(_PG_COMMIT_TS_SNAPSHOT, {"connected_at": connected_at}).mappings(),
+                    connection.execute(_PG_COMMIT_TS_CLIPS, {"connected_at": connected_at}).mappings(),
+                ), True
             return _rows_to_snapshot(
                 connection.execute(_SNAPSHOT).mappings(),
                 connection.execute(_CLIPS).mappings(),
-            )
+            ), False
     with resources.db_engine.connect() as connection:
         return _rows_to_snapshot(
             connection.execute(_SNAPSHOT).mappings(),
             connection.execute(_CLIPS).mappings(),
-        )
+        ), False
 
 def _frame(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
@@ -315,12 +339,15 @@ async def stream_jobs(resources: ApiResources, relay: KafkaRelay) -> AsyncIterat
     next_poll = loop.time()
     next_ping = next_poll + 15
     initialized = False
+    initial_poll_failed = False
     connect_snapshot: str | None = None
-    poll_task: asyncio.Task[dict[str, _Snapshot]] | None = None
+    poll_task: asyncio.Task[tuple[dict[str, _Snapshot], bool]] | None = None
     queue_task: asyncio.Task[ClipsReadyEvent] | None = None
 
-    async def poll_once() -> dict[str, _Snapshot]:
-        return await to_thread.run_sync(_snapshot, resources, connect_snapshot, abandon_on_cancel=True)
+    async def poll_once() -> tuple[dict[str, _Snapshot], bool]:
+        return await to_thread.run_sync(
+            _poll_snapshot, resources, connect_snapshot, connected_at, abandon_on_cancel=True,
+        )
 
     async with relay.subscribe() as queue:
         if resources.db_engine.dialect.name == "postgresql":
@@ -332,6 +359,7 @@ async def stream_jobs(resources: ApiResources, relay: KafkaRelay) -> AsyncIterat
             except (TimeoutError, SQLAlchemyError):
                 connect_snapshot = None
                 logger.debug("SSE connect snapshot unavailable", exc_info=True)
+        snapshot_unavailable = resources.db_engine.dialect.name == "postgresql" and connect_snapshot is None
         yield ": connected\n\n"
         try:
             while True:
@@ -357,8 +385,10 @@ async def stream_jobs(resources: ApiResources, relay: KafkaRelay) -> AsyncIterat
                     poll_task = None
                     next_poll = loop.time() + max(resources.sse_poll_interval_sec, 0.01)
                     try:
-                        current = finished_poll.result()
+                        current, visibility_exact = finished_poll.result()
                     except SQLAlchemyError:
+                        if not initialized:
+                            initial_poll_failed = True
                         logger.debug("SSE database poll unavailable", exc_info=True)
                     else:
                         for frame in _reconcile_snapshot(
@@ -368,6 +398,8 @@ async def stream_jobs(resources: ApiResources, relay: KafkaRelay) -> AsyncIterat
                             seen_clip_ids=seen_clip_ids,
                         ):
                             yield frame
+                        if not initialized and not visibility_exact and (snapshot_unavailable or initial_poll_failed):
+                            yield _frame("job.resync", {"reason": "snapshot_unavailable"})
                         previous = {job_id: entry.payload for job_id, entry in current.items()}
                         initialized = True
                 if queue_task is not None and queue_task in done:

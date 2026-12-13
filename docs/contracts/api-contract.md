@@ -198,6 +198,14 @@ Server-Sent Events endpoint pushing live chunk progress, mid-video clip availabi
   "error_message": "STT provider timed out after max retries"
 }
 ```
+- **`job.resync`**: emitted once upon database recovery when neither a pre-connect MVCC snapshot nor database commit timestamps were available to identify changes committed during recovery.
+Clients must perform a full REST resynchronization when this event arrives.
+PostgreSQL with either visibility mechanism and normal SQLite subscriptions without an initial read outage do not emit this event.
+```json
+{
+  "reason": "snapshot_unavailable"
+}
+```
 
 ---
 

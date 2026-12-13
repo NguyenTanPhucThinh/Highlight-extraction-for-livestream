@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { apiUrl } from '../../shared/api/client';
 
-const events = ['job.progress', 'job.clips_updated', 'job.completed', 'job.failed'];
+const events = ['job.progress', 'job.clips_updated', 'job.completed', 'job.failed', 'job.resync'];
 
 export interface StreamChange {
   jobIds: string[];
