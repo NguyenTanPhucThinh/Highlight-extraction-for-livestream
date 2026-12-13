@@ -26,7 +26,7 @@
 - [x] Add contract compliance tests for both STT and model inference payloads.
 
 ## Phase 4: Spark Structured Streaming & FFmpeg Clip Cutter
-- [ ] Implement `serving/spark/streaming_job.py`: consume `livestream.audio.chunks`, invoke `STTProvider` in batched `Iterator Pandas UDF`, perform overlap deduplication, maintain stateful cross-chunk context windows, emit incremental safe-to-finalize `livestream.highlights.ready` batches (plus `is_final_batch` sentinel), and write Postgres + MinIO Parquet + `livestream.pipeline.dlq`.
+- [x] Implement `serving/spark/streaming_job.py`: consume `livestream.audio.chunks`, invoke `STTProvider` in batched `Iterator Pandas UDF`, perform overlap deduplication, maintain stateful cross-chunk context windows, emit incremental safe-to-finalize `livestream.highlights.ready` batches (plus `is_final_batch` sentinel), and write Postgres + MinIO Parquet + `livestream.pipeline.dlq`.
 - [ ] Implement `serving/cutter/` worker: consume incremental `livestream.highlights.ready` batches, run zero-edit FFmpeg `-c copy` (via presigned HTTP Range or per-job temp cache with keyframe fallback), upload clips to MinIO `clips/`, update PostgreSQL (`READY` only on `is_final_batch`), and emit incremental `livestream.clips.ready`.
 
 ## Phase 5: React/Vite Dashboard & Live SSE Telemetry
