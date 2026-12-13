@@ -251,6 +251,13 @@ services:
   cutter:
     <<: *app
     mem_limit: 512m
+    restart: on-failure
+    environment:
+      CUTTER_CACHE_DIR: ${CUTTER_CACHE_DIR:-/tmp/cutter}
+      CUTTER_CACHE_TTL_SEC: ${CUTTER_CACHE_TTL_SEC:-3600}
+      CUTTER_CACHE_MAX_BYTES: ${CUTTER_CACHE_MAX_BYTES:-4294967296}
+      CUTTER_PRESIGNED_EXPIRY_SEC: ${CUTTER_PRESIGNED_EXPIRY_SEC:-900}
+      DEPLOYMENT_MODE: ${DEPLOYMENT_MODE:-served_ai}
     build:
       context: ..
       dockerfile: serving/cutter/Dockerfile
