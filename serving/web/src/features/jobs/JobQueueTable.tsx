@@ -27,7 +27,7 @@ export function JobQueueTable({ jobs, pending, deleting, onDelete }: {
           <td className="numeric text-xs lg:py-3"><span className="text-muted lg:sr-only">Clips </span>{job.clip_count}</td>
           <td className="numeric text-xs text-muted lg:py-3">{dateLabel(job.created_at)}</td>
           <td className="col-span-2 flex justify-end gap-1 lg:table-cell lg:py-3">
-            <Button asChild variant="ghost" className="px-2"><Link aria-label={`Open ${job.source_filename}`} to={`/jobs/${job.job_id}`}><ArrowUpRight size={17} /></Link></Button>
+            <Button asChild variant="ghost" className="min-w-11 px-2"><Link aria-label={`Open ${job.source_filename}`} to={`/jobs/${job.job_id}`}><ArrowUpRight size={17} /></Link></Button>
             <Button variant="danger" className="min-w-11 px-2" aria-label="Delete job" data-testid="delete-job-btn" disabled={deleting !== null} onClick={() => onDelete(job)}><Trash2 size={17} /></Button>
           </td>
         </tr>)}
