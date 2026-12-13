@@ -1,7 +1,10 @@
 x-minio-image: &minio-image bitnamilegacy/minio@sha256:451fe6858cb770cc9d0e77ba811ce287420f781c7c1b806a386f6896471a349c
 x-kafka-image: &kafka-image apache/kafka:3.9.2
 x-spark: &spark
-  image: apache/spark:3.5.8
+  image: highlight-spark:3.5.8
+  build: &spark-build
+    context: ..
+    dockerfile: serving/spark/Dockerfile
   init: true
   environment:
     SPARK_DAEMON_MEMORY: 256m
@@ -254,10 +257,24 @@ services:
 
   spark-streaming:
     <<: *app
+    image: highlight-spark:3.5.8
     mem_limit: 1024m
-    build:
-      context: ..
-      dockerfile: serving/spark/Dockerfile
+    build: *spark-build
+    command:
+      - /opt/spark/bin/spark-submit
+      - --driver-memory
+      - 512m
+      - /app/serving/spark/streaming_job.py
+    environment:
+      DEPLOYMENT_MODE: ${DEPLOYMENT_MODE:-served_ai}
+      MODEL_MAX_RETRIES: ${MODEL_MAX_RETRIES:-3}
+      MODEL_REQUEST_TIMEOUT_SEC: ${MODEL_REQUEST_TIMEOUT_SEC:-30}
+      SPARK_CHECKPOINT_DIR: ${SPARK_CHECKPOINT_DIR:-/tmp/spark-checkpoints}
+      SPARK_MAX_OFFSETS_PER_TRIGGER: ${SPARK_MAX_OFFSETS_PER_TRIGGER:-12}
+      SPARK_STARTING_OFFSETS: ${SPARK_STARTING_OFFSETS:-earliest}
+      SPARK_STT_CONCURRENCY: ${SPARK_STT_CONCURRENCY:-4}
+    volumes:
+      - spark-checkpoints:${SPARK_CHECKPOINT_DIR:-/tmp/spark-checkpoints}
     depends_on:
       postgres:
         condition: service_healthy
@@ -285,3 +302,4 @@ volumes:
   pg-data:
   minio-data:
   kafka-data:
+  spark-checkpoints:
