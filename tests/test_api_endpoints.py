@@ -657,38 +657,6 @@ def test_sse_connects_and_delivers_kafka_while_initial_snapshot_blocked(stack):
 def test_sse_emits_old_timestamp_terminal_transition_and_mvcc_visibility(stack, status, event_name):
     engine, _, _, app = stack
     job = insert_job(engine)
-    database_available = False
-    failed_reads = 0
-
-    @event.listens_for(engine, "before_cursor_execute")
-    def delay_reads(_connection, _cursor, statement, parameters, _context, _executemany):
-        nonlocal failed_reads
-        if not database_available and statement.lstrip().upper().startswith("SELECT"):
-            failed_reads += 1
-            raise OperationalError(statement, parameters, RuntimeError("database is restarting"))
-
-    def offline(*_args, **_kwargs):
-        raise KafkaException("broker offline")
-
-    async def run():
-        nonlocal database_available
-        async with open_sse(app(kafka_consumer_factory=offline)) as frame:
-            for _ in range(50):
-                if failed_reads > 0:
-                    break
-                await asyncio.sleep(0.01)
-            assert failed_reads > 0
-            old_stamp = (datetime.now(UTC) - timedelta(seconds=60)).isoformat()
-            with engine.begin() as connection:
-                connection.execute(text("""
-                    UPDATE jobs SET status = :status, completed_at = :at, updated_at = :at WHERE id = :id
-                """), {"status": status, "at": old_stamp, "id": job})
-            database_available = True
-            payload = await frame(event_name)
-            assert payload["job_id"] == job and payload["status"] == status
-
-    asyncio.run(run())
-
     pre_ready = insert_job(engine, "READY")
     committed_id = insert_job(engine, status)
     old_time = datetime.now(UTC) - timedelta(seconds=60)
@@ -704,7 +672,7 @@ def test_sse_emits_old_timestamp_terminal_transition_and_mvcc_visibility(stack, 
             ),
         },
         {}, {}, {},
-        initialized=False, missing_baseline=False, connected_at=datetime.now(UTC),
+        initialized=False, connected_at=datetime.now(UTC),
     )
     assert len(frames) == 1
     assert frames[0].startswith(f"event: {event_name}\n")
@@ -712,6 +680,7 @@ def test_sse_emits_old_timestamp_terminal_transition_and_mvcc_visibility(stack, 
     assert "pg_visible_in_snapshot" in sse._PG_SNAPSHOT.text
     assert "clip_committed_after_connect" in sse._PG_SNAPSHOT.text
     assert "pg_current_snapshot" in sse._CONNECT_SNAPSHOT.text
+    assert job != committed_id
 
 
 def test_sse_emits_non_final_clip_without_updating_job_row(stack):
@@ -764,7 +733,7 @@ def test_sse_emits_non_final_clip_without_updating_job_row(stack):
             ),
         },
         {}, {}, {},
-        initialized=False, missing_baseline=False, connected_at=datetime.now(UTC),
+        initialized=False, connected_at=datetime.now(UTC),
     )
     assert len(frames) == 1
     assert frames[0].startswith("event: job.clips_updated\n")
@@ -862,5 +831,133 @@ def test_sse_fallback_keeps_clip_ids_in_their_own_batch(stack, second_batch):
                 assert set(clip_ids) == expected[batch] and len(clip_ids) == len(expected[batch]), payload
                 observed[batch] = set(clip_ids)
             assert observed == expected
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("warm_baseline", [True, False], ids=["warmed-baseline", "cold-baseline"])
+def test_sse_does_not_replay_historical_rows_when_connect_snapshot_unavailable(stack, warm_baseline):
+    engine, settings, store, app = stack
+    old_time = (datetime.now(UTC) - timedelta(seconds=60)).isoformat()
+    ready_job = insert_job(engine, "READY", days_ago=1)
+    failed_job = insert_job(engine, "FAILED", days_ago=1)
+    active_job = insert_job(engine, "STREAMING", days_ago=1)
+    hl = insert_highlight(engine, active_job, 10, 0.9, batch_seq=1)
+    clip_id = insert_clip(engine, settings, store, active_job, hl)
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE clips SET created_at = :at WHERE id = :id"), {"at": old_time, "id": clip_id})
+
+    def offline(*_args, **_kwargs):
+        raise KafkaException("broker offline")
+
+    async def run():
+        fastapi_app = app(kafka_consumer_factory=offline)
+        async with fastapi_app.router.lifespan_context(fastapi_app):
+            relay = fastapi_app.state.kafka_relay
+            if warm_baseline:
+                relay.update_baseline(sse._snapshot(fastapi_app.state.resources))
+            else:
+                if relay._warm_task is not None and not relay._warm_task.done():
+                    relay._warm_task.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await relay._warm_task
+                relay.last_baseline = None
+            incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+            await incoming.put({"type": "http.request", "body": b"", "more_body": False})
+            scope = {
+                "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "method": "GET",
+                "path": "/api/v1/jobs/stream", "headers": [], "query_string": b"", "scheme": "http",
+                "http_version": "1.1", "server": ("testserver", 80), "client": ("127.0.0.1", 1234),
+            }
+            stream_task = asyncio.create_task(fastapi_app(scope, incoming.get, outgoing.put))
+            try:
+                response = await asyncio.wait_for(outgoing.get(), timeout=3)
+                assert response["status"] == 200
+                assert (await asyncio.wait_for(outgoing.get(), timeout=3))["body"] == b": connected\n\n"
+                await asyncio.sleep(0.1)
+                assert outgoing.empty(), f"unexpected historical replay: {outgoing.get_nowait()}"
+            finally:
+                await incoming.put({"type": "http.disconnect"})
+                await asyncio.wait_for(stream_task, timeout=3)
+
+    from contextlib import suppress
+
+    asyncio.run(run())
+    assert ready_job != failed_job != active_job
+
+
+@pytest.mark.parametrize(("status", "event_name"), [("READY", "job.completed"), ("FAILED", "job.failed")])
+def test_sse_warmed_baseline_emits_new_terminal_and_new_clip_when_connect_snapshot_unavailable(
+    stack, monkeypatch, status, event_name,
+):
+    engine, settings, store, app = stack
+    old_time = (datetime.now(UTC) - timedelta(seconds=60)).isoformat()
+    historical_ready = insert_job(engine, "READY", days_ago=1)
+    target_job = insert_job(engine, "STREAMING", days_ago=1)
+    active_job = insert_job(engine, "STREAMING", days_ago=1)
+    old_hl = insert_highlight(engine, active_job, 5, 0.8, batch_seq=1)
+    old_clip = insert_clip(engine, settings, store, active_job, old_hl)
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE clips SET created_at = :at WHERE id = :id"), {"at": old_time, "id": old_clip})
+
+    def offline(*_args, **_kwargs):
+        raise KafkaException("broker offline")
+
+    async def run():
+        fastapi_app = app(kafka_consumer_factory=offline)
+        async with fastapi_app.router.lifespan_context(fastapi_app):
+            relay = fastapi_app.state.kafka_relay
+            resources = fastapi_app.state.resources
+            relay.update_baseline(sse._snapshot(resources))
+
+            def fake_timeout(_resources):
+                raise TimeoutError("simulated pre-connect snapshot timeout")
+
+            def sqlite_snapshot(res, _snap=None):
+                with res.db_engine.connect() as conn:
+                    return sse._rows_to_snapshot(
+                        conn.execute(sse._SNAPSHOT).mappings(),
+                        conn.execute(sse._CLIPS).mappings(),
+                    )
+
+            monkeypatch.setattr(resources.db_engine.dialect, "name", "postgresql")
+            monkeypatch.setattr(sse, "_capture_connect_snapshot", fake_timeout)
+            monkeypatch.setattr(sse, "_snapshot", sqlite_snapshot)
+
+            with engine.begin() as connection:
+                connection.execute(text("""
+                    UPDATE jobs SET status = :status, completed_at = :at, updated_at = :at WHERE id = :id
+                """), {"status": status, "at": old_time, "id": target_job})
+            new_hl = insert_highlight(engine, active_job, 20, 0.9, batch_seq=2)
+            new_clip = insert_clip(engine, settings, store, active_job, new_hl)
+
+            incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+            await incoming.put({"type": "http.request", "body": b"", "more_body": False})
+            scope = {
+                "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "method": "GET",
+                "path": "/api/v1/jobs/stream", "headers": [], "query_string": b"", "scheme": "http",
+                "http_version": "1.1", "server": ("testserver", 80), "client": ("127.0.0.1", 1234),
+            }
+            stream_task = asyncio.create_task(fastapi_app(scope, incoming.get, outgoing.put))
+            try:
+                assert (await asyncio.wait_for(outgoing.get(), timeout=3))["status"] == 200
+                assert (await asyncio.wait_for(outgoing.get(), timeout=3))["body"] == b": connected\n\n"
+                frames = {}
+                for _ in range(3):
+                    raw = (await asyncio.wait_for(outgoing.get(), timeout=3))["body"].decode()
+                    ev, data = raw.removesuffix("\n\n").split("\n")
+                    frames.setdefault(ev.removeprefix("event: "), []).append(json.loads(data.removeprefix("data: ")))
+                assert [item["job_id"] for item in frames[event_name]] == [target_job]
+                assert frames[event_name][0]["status"] == status
+                assert [item["job_id"] for item in frames["job.clips_updated"]] == [active_job]
+                assert frames["job.clips_updated"][0]["batch_seq"] == 2
+                assert frames["job.clips_updated"][0]["new_clip_ids"] == [new_clip]
+                assert old_clip not in frames["job.clips_updated"][0]["new_clip_ids"]
+                assert all(item["job_id"] != historical_ready for group in frames.values() for item in group)
+                await asyncio.sleep(0.1)
+                assert outgoing.empty()
+            finally:
+                await incoming.put({"type": "http.disconnect"})
+                await asyncio.wait_for(stream_task, timeout=3)
 
     asyncio.run(run())
