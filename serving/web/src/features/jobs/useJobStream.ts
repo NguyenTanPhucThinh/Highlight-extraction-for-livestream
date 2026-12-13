@@ -3,21 +3,30 @@ import { apiUrl } from '../../shared/api/client';
 
 const events = ['job.progress', 'job.clips_updated', 'job.completed', 'job.failed'];
 
-export function useJobStream(onChange: () => void, jobId?: string) {
+export function useJobStream(onChange: (jobIds: string[]) => void) {
   const [connection, setConnection] = useState<'connecting' | 'live' | 'polling'>('connecting');
   useEffect(() => {
     const source = new EventSource(apiUrl('/api/v1/jobs/stream'));
     let pending: number | undefined;
     let polling: number | undefined;
-    function refresh() {
+    const queued = new Set<string>();
+    function refresh(jobId?: string) {
+      if (jobId) queued.add(jobId);
       if (pending !== undefined) return;
-      pending = window.setTimeout(() => { pending = undefined; onChange(); }, 100);
+      pending = window.setTimeout(() => {
+        pending = undefined;
+        onChange([...queued]);
+        queued.clear();
+      }, 100);
     }
     function onEvent(event: Event) {
-      if (!jobId) { refresh(); return; }
       if (event instanceof MessageEvent) {
-        try { if (JSON.parse(event.data)?.job_id === jobId) refresh(); } catch { return; }
+        try {
+          const jobId: unknown = JSON.parse(event.data)?.job_id;
+          if (typeof jobId === 'string') { refresh(jobId); return; }
+        } catch { return; }
       }
+      refresh();
     }
     source.onopen = () => {
       setConnection('live');
@@ -34,6 +43,6 @@ export function useJobStream(onChange: () => void, jobId?: string) {
     };
     for (const event of events) source.addEventListener(event, onEvent);
     return () => { source.close(); window.clearTimeout(pending); window.clearInterval(polling); };
-  }, [onChange, jobId]);
+  }, [onChange]);
   return connection;
 }

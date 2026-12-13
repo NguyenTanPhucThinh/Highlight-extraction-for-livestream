@@ -12,6 +12,16 @@ from serving.api.schemas import DeploymentModeStats, StageLatencyStats, Telemetr
 
 router = APIRouter(prefix="/api/v1/telemetry", tags=["telemetry"])
 
+LagSource = Literal["broker", "metrics_fallback", "unavailable"]
+
+def _attribute_lag(broker_lag: int | None, metrics_lag: int | None) -> tuple[int | None, LagSource]:
+    """Prefer a fully committed broker sample, then Spark's timestamped microbatch lag."""
+    if broker_lag is not None:
+        return broker_lag, "broker"
+    if metrics_lag is not None:
+        return metrics_lag, "metrics_fallback"
+    return None, "unavailable"
+
 def _metrics_sql(within: str) -> str:
     return f"""
         WITH recent AS (
@@ -71,13 +81,10 @@ def telemetry_summary(
             ORDER BY recorded_at DESC, id DESC LIMIT 1
         """), params).scalar_one_or_none()
     try:
-        lag = resources.kafka_lag_provider(resources.settings)
+        broker_lag = resources.kafka_lag_provider(resources.settings)
     except (KafkaException, OSError):
-        lag = None
-    source: Literal["broker", "metrics_fallback", "unavailable"] = "broker"
-    if lag is None:
-        lag = fallback_lag
-        source = "metrics_fallback" if lag is not None else "unavailable"
+        broker_lag = None
+    lag, source = _attribute_lag(broker_lag, fallback_lag)
     return TelemetrySummaryResponse(
         window_minutes=window_minutes,
         active_jobs=sum(count for status, count in counts.items() if status not in {"READY", "FAILED"}),

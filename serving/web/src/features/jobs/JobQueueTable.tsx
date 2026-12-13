@@ -10,6 +10,7 @@ import { Progress } from '../../shared/ui/progress';
 export function JobQueueTable({ jobs, pending, deleting, onDelete }: {
   jobs: JobSummary[]; pending: boolean; deleting: string | null; onDelete: (job: JobSummary) => void;
 }) {
+  const terminalStatuses = new Set(['READY', 'FAILED']);
   return <Card className="space-y-3">
     <h2>Live jobs queue</h2>
     <table aria-label="Live jobs queue" data-testid="job-queue-table" className="block w-full text-left text-sm lg:table lg:table-fixed">
@@ -28,7 +29,9 @@ export function JobQueueTable({ jobs, pending, deleting, onDelete }: {
           <td className="numeric text-xs text-muted lg:py-3">{dateLabel(job.created_at)}</td>
           <td className="col-span-2 flex justify-end gap-1 lg:table-cell lg:py-3">
             <Button asChild variant="ghost" className="min-w-11 px-2"><Link aria-label={`Open ${job.source_filename}`} to={`/jobs/${job.job_id}`}><ArrowUpRight size={17} /></Link></Button>
-            <Button variant="danger" className="min-w-11 px-2" aria-label="Delete job" data-testid="delete-job-btn" disabled={deleting !== null} onClick={() => onDelete(job)}><Trash2 size={17} /></Button>
+            <Button variant="danger" className="min-w-11 px-2" aria-label="Delete job" data-testid="delete-job-btn"
+              title={terminalStatuses.has(job.status) ? `Delete ${job.source_filename}` : 'Available once the job reaches READY or FAILED'}
+              disabled={deleting !== null || !terminalStatuses.has(job.status)} onClick={() => onDelete(job)}><Trash2 size={17} /></Button>
           </td>
         </tr>)}
       </tbody>

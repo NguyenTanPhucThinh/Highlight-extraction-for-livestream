@@ -5,6 +5,8 @@ import json
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from types import TracebackType
 from typing import Any
 from uuid import uuid4
@@ -20,9 +22,22 @@ from serving.common.events import ClipsReadyEvent
 logger = logging.getLogger(__name__)
 _SNAPSHOT = text("""
     SELECT id AS job_id, status, total_chunks, processed_chunks, error_message, highlights_finalized,
+           updated_at,
            (SELECT COUNT(*) FROM clips WHERE clips.job_id = jobs.id) AS clip_count
     FROM jobs
 """)
+
+@dataclass(frozen=True)
+class _Snapshot:
+    """One job's subscriber-facing state plus the timestamp of its last change."""
+
+    payload: dict[str, Any]
+    updated_at: datetime
+
+def _timestamp(value: Any) -> datetime:
+    """Normalize a dialect-specific timestamp value to an aware UTC datetime."""
+    parsed = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed
 
 class KafkaRelay:
     """Run one consumer per API process, regardless of how many browsers are open."""
@@ -93,28 +108,44 @@ class KafkaRelay:
             except TimeoutError:
                 pass
 
-def _snapshot(resources: ApiResources) -> dict[str, dict[str, Any]]:
+def _snapshot(resources: ApiResources) -> dict[str, _Snapshot]:
     with resources.db_engine.connect() as connection:
-        return {
-            str(row["job_id"]): {
-                **row, "job_id": str(row["job_id"]), "highlights_finalized": bool(row["highlights_finalized"]),
-            }
-            for row in connection.execute(_SNAPSHOT).mappings()
-        }
+        snapshot: dict[str, _Snapshot] = {}
+        for row in connection.execute(_SNAPSHOT).mappings():
+            record = dict(row)
+            updated_at = _timestamp(record.pop("updated_at"))
+            job_id = str(record["job_id"])
+            record["job_id"] = job_id
+            record["highlights_finalized"] = bool(record["highlights_finalized"])
+            snapshot[job_id] = _Snapshot(payload=record, updated_at=updated_at)
+        return snapshot
 
 def _frame(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
 
 async def stream_jobs(resources: ApiResources, relay: KafkaRelay) -> AsyncIterator[str]:
     """Send live deltas, using persisted counts and statuses to deduplicate the two sources."""
+    connected_at = datetime.now(UTC) - timedelta(seconds=1)
     previous: dict[str, dict[str, Any]] = {}
     clip_counts: dict[str, int] = {}
-    terminals: dict[str, str] = {}
+    acknowledged: dict[str, str] = {}
     loop = asyncio.get_running_loop()
     next_poll = loop.time()
     next_ping = next_poll + 15
     initialized = False
     async with relay.subscribe() as queue:
+        try:
+            baseline = await run_in_threadpool(_snapshot, resources)
+        except SQLAlchemyError:
+            logger.debug("SSE initial database snapshot unavailable", exc_info=True)
+        else:
+            previous = {job_id: entry.payload for job_id, entry in baseline.items()}
+            clip_counts = {job_id: entry.payload["clip_count"] for job_id, entry in baseline.items()}
+            acknowledged = {
+                job_id: entry.payload["status"] for job_id, entry in baseline.items()
+                if entry.payload["status"] in {"READY", "FAILED"}
+            }
+            initialized = True
         yield ": connected\n\n"
         while True:
             now = loop.time()
@@ -125,24 +156,37 @@ async def stream_jobs(resources: ApiResources, relay: KafkaRelay) -> AsyncIterat
                 except SQLAlchemyError:
                     logger.debug("SSE database poll unavailable", exc_info=True)
                 else:
-                    for job_id, state in current.items():
+                    for job_id, entry in current.items():
+                        state = entry.payload
                         old = previous.get(job_id)
                         status, count = state["status"], state["clip_count"]
                         prior_count = clip_counts.get(job_id, 0)
-                        if not initialized and status in {"READY", "FAILED"}:
-                            terminals.setdefault(job_id, status)
-                        elif status not in {"READY", "FAILED"} and state != old:
-                            yield _frame("job.progress", state)
-                        if initialized and count > prior_count and status != "READY":
-                            yield _frame("job.clips_updated", {**state, "batch_seq": None, "new_clip_ids": []})
+                        terminal = status in {"READY", "FAILED"}
+                        if not initialized:
+                            if entry.updated_at >= connected_at:
+                                if terminal:
+                                    acknowledged[job_id] = status
+                                    yield _frame("job.completed" if status == "READY" else "job.failed", state)
+                                else:
+                                    yield _frame("job.progress", state)
+                                    if count > prior_count:
+                                        payload = {**state, "batch_seq": None, "new_clip_ids": []}
+                                        yield _frame("job.clips_updated", payload)
+                            elif terminal:
+                                acknowledged[job_id] = status
+                        else:
+                            if not terminal and state != old:
+                                yield _frame("job.progress", state)
+                            if count > prior_count and status != "READY":
+                                yield _frame("job.clips_updated", {**state, "batch_seq": None, "new_clip_ids": []})
+                            if terminal and acknowledged.get(job_id) != status:
+                                acknowledged[job_id] = status
+                                yield _frame("job.completed" if status == "READY" else "job.failed", state)
                         clip_counts[job_id] = max(prior_count, count)
-                        if status in {"READY", "FAILED"} and terminals.get(job_id) != status:
-                            terminals[job_id] = status
-                            yield _frame("job.completed" if status == "READY" else "job.failed", state)
                     for removed_id in previous.keys() - current.keys():
                         clip_counts.pop(removed_id, None)
-                        terminals.pop(removed_id, None)
-                    previous = current
+                        acknowledged.pop(removed_id, None)
+                    previous = {job_id: entry.payload for job_id, entry in current.items()}
                     initialized = True
             if now >= next_ping:
                 yield ": heartbeat\n\n"
@@ -152,7 +196,7 @@ async def stream_jobs(resources: ApiResources, relay: KafkaRelay) -> AsyncIterat
             except TimeoutError:
                 continue
             job_id = event.job_id
-            if terminals.get(job_id) in {"READY", "FAILED"}:
+            if job_id in acknowledged:
                 continue
             payload = event.model_dump(
                 mode="json", include={"job_id", "status", "batch_seq", "new_clip_ids", "clip_count"},
@@ -160,7 +204,7 @@ async def stream_jobs(resources: ApiResources, relay: KafkaRelay) -> AsyncIterat
             prior_count = clip_counts.get(job_id, 0)
             clip_counts[job_id] = max(prior_count, event.clip_count)
             if event.is_final_batch:
-                terminals[job_id] = "READY"
+                acknowledged[job_id] = "READY"
                 yield _frame("job.completed", payload)
             elif event.clip_count > prior_count:
                 yield _frame("job.clips_updated", payload)

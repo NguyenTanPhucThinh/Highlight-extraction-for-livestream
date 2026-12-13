@@ -96,11 +96,19 @@ def job_detail(job_id: UUID, resources: Resources) -> JobDetail:
 
 @router.delete("/{job_id}")
 def delete_job(job_id: UUID, resources: Resources) -> DeleteJobResponse:
+    """Remove a terminal job and its objects, refusing jobs still in flight."""
     params = {"job_id": str(job_id)}
     with resources.db_engine.begin() as connection:
         lock = " FOR UPDATE" if connection.dialect.name == "postgresql" else ""
-        if connection.execute(text(f"SELECT id FROM jobs WHERE id = :job_id{lock}"), params).first() is None:
+        row = connection.execute(text(f"SELECT id, status FROM jobs WHERE id = :job_id{lock}"), params).first()
+        if row is None:
             raise _job_not_found()
+        if row.status not in {"READY", "FAILED"}:
+            raise ApiError(
+                409,
+                "JOB_ACTIVE_CONFLICT",
+                "Cannot delete a job while pipeline processing is active. Wait until READY or FAILED.",
+            )
         try:
             deleted = delete_job_objects(resources.s3_client, resources.settings.minio_bucket, job_id)
         except (BotoCoreError, ClientError, OSError) as exc:

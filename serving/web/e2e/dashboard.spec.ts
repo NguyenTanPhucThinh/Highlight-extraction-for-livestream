@@ -26,6 +26,7 @@ test('uploads in parallel, reconciles SSE, selects clips, views metrics and remo
   page.on('pageerror', error => errors.push(error.message));
   let processedChunks = 2;
   let deleted = false;
+  let jobStatus: typeof job.status = 'STREAMING';
   let publishUpdate!: () => void;
   const update = new Promise<void>(resolve => { publishUpdate = resolve; });
   const uploads: string[] = [];
@@ -37,15 +38,15 @@ test('uploads in parallel, reconciles SSE, selects clips, views metrics and remo
   await page.route('**/api/v1/jobs/stream', async route => {
     await update;
     await route.fulfill({ contentType: 'text/event-stream', body: `retry: 60000\nevent: job.progress\ndata: ${JSON.stringify({
-      job_id: jobId, status: job.status, processed_chunks: processedChunks,
+      job_id: jobId, status: jobStatus, processed_chunks: processedChunks,
     })}\n\n` });
   });
-  await page.route('**/api/v1/jobs', route => route.fulfill({ json: deleted ? [] : [{ ...job, processed_chunks: processedChunks }] }));
+  await page.route('**/api/v1/jobs', route => route.fulfill({ json: deleted ? [] : [{ ...job, processed_chunks: processedChunks, status: jobStatus }] }));
   await page.route(`**/api/v1/jobs/${jobId}`, async route => {
     if (route.request().method() === 'DELETE') {
       deleted = true;
       await route.fulfill({ json: { deleted: true, job_id: jobId } });
-    } else await route.fulfill({ json: { ...job, processed_chunks: processedChunks } });
+    } else await route.fulfill({ json: { ...job, processed_chunks: processedChunks, status: jobStatus } });
   });
   await page.route('**/api/v1/telemetry/summary?*', route => route.fulfill({ json: {
     ...telemetry, window_minutes: Number(new URL(route.request().url()).searchParams.get('window_minutes')),
@@ -120,6 +121,7 @@ test('uploads in parallel, reconciles SSE, selects clips, views metrics and remo
     await page.getByRole('combobox', { name: 'Window' }).selectOption('15');
     expect((await windowChange).ok()).toBe(true);
 
+    jobStatus = 'READY';
     await page.getByRole('link', { name: 'Workspace', exact: true }).click();
     page.once('dialog', dialog => dialog.accept());
     await queue.getByRole('button', { name: 'Delete job' }).click();

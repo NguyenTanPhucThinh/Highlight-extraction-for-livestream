@@ -11,10 +11,23 @@ const TelemetryPage = lazy(async () => ({ default: (await import('./features/tel
 
 export function App() {
   const [uploadRevision, setUploadRevision] = useState(0);
-  const [streamRevision, setStreamRevision] = useState(0);
+  const [listRevision, setListRevision] = useState(0);
+  const [syncRevision, setSyncRevision] = useState(0);
+  const [jobRevisions, setJobRevisions] = useState<Record<string, number>>({});
   const [apiStatus, setApiStatus] = useState('Checking API');
   const onUploaded = useCallback(() => setUploadRevision(value => value + 1), []);
-  const onStreamChange = useCallback(() => setStreamRevision(value => value + 1), []);
+  const onStreamChange = useCallback((jobIds: string[]) => {
+    setListRevision(value => value + 1);
+    if (!jobIds.length) {
+      setSyncRevision(value => value + 1);
+      return;
+    }
+    setJobRevisions(current => {
+      const next = { ...current };
+      for (const jobId of jobIds) next[jobId] = (next[jobId] ?? 0) + 1;
+      return next;
+    });
+  }, []);
   const connection = useJobStream(onStreamChange);
   const uploads = useParallelUpload(onUploaded);
   useEffect(() => {
@@ -27,8 +40,8 @@ export function App() {
     return () => { controller.abort(); window.clearInterval(interval); };
   }, []);
   return <AppShell connection={connection} apiStatus={apiStatus}><Routes>
-    <Route path="/" element={<WorkspacePage uploads={uploads} refreshVersion={uploadRevision + streamRevision} />} />
-    <Route path="/jobs/:jobId" element={<JobDetailPage streamRevision={streamRevision} />} />
+    <Route path="/" element={<WorkspacePage uploads={uploads} refreshVersion={uploadRevision + listRevision} />} />
+    <Route path="/jobs/:jobId" element={<JobDetailPage jobRevisions={jobRevisions} syncRevision={syncRevision} />} />
     <Route path="/telemetry" element={<Suspense fallback={<p role="status">Loading telemetry…</p>}><TelemetryPage /></Suspense>} />
     <Route path="*" element={<h1>Page not found</h1>} />
   </Routes></AppShell>;

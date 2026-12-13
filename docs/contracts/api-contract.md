@@ -16,7 +16,7 @@
 | `POST` | `/api/v1/uploads/{job_id}/complete` | Verify uploaded object via MinIO `HEAD`, create `UPLOADED` job row, and emit `livestream.video.uploaded` |
 | `GET` | `/api/v1/jobs` | List jobs with status, chunk progress (`processed_chunks / total_chunks`), and clip counts |
 | `GET` | `/api/v1/jobs/{job_id}` | Detailed job view including transcript segments, ranked highlights, and cut clips |
-| `DELETE` | `/api/v1/jobs/{job_id}` | Delete job record and associated MinIO objects |
+| `DELETE` | `/api/v1/jobs/{job_id}` | Delete a terminal (`READY` or `FAILED`) job record and associated MinIO objects |
 | `GET` | `/api/v1/jobs/stream` | Server-Sent Events (SSE) pushing live status, chunk progress, and clip readiness |
 | `GET` | `/api/v1/clips/{clip_id}/stream` | HTTP range-capable MP4 video stream for browser playback |
 | `GET` | `/api/v1/clips/{clip_id}/download` | Attachment download (`Content-Disposition: attachment`) of raw short `.mp4` |
@@ -126,7 +126,21 @@ Each highlight includes `clip` as soon as its short has been cut, or `"clip": nu
 }
 ```
 
-### 2.5. `GET /api/v1/telemetry/summary`
+### 2.5. `DELETE /api/v1/jobs/{job_id}`
+Deletes a terminal job (`status` in `READY` or `FAILED`), its MinIO objects under `uploads/{job_id}/`, `chunks/{job_id}/`, `transcripts/{job_id}/`, and `clips/{job_id}/`, and its PostgreSQL `jobs` row (cascading child rows).
+Locks the job row (`SELECT ... FOR UPDATE` on PostgreSQL) before deleting objects so in-flight workers cannot recreate orphaned media.
+Returns `409 Conflict` (`ProblemDetails`, `error_code: "JOB_ACTIVE_CONFLICT"`) when the job is still active (`UPLOADED`, `CHUNKING`, `STREAMING`, or `CUTTING`).
+Returns `404` (`JOB_NOT_FOUND`) when the job does not exist and `503` (`STORAGE_UNAVAILABLE`) if MinIO deletion fails.
+- **Status `200 OK`:**
+```json
+{
+  "job_id": "9f11a4f4-31be-450b-8c7e-1234567890ab",
+  "deleted": true,
+  "deleted_objects": 5
+}
+```
+
+### 2.6. `GET /api/v1/telemetry/summary`
 ```json
 {
   "window_minutes": 60,
@@ -144,7 +158,7 @@ Each highlight includes `clip` as soon as its short has been cut, or `"clip": nu
 }
 ```
 
-### 2.6. `GET /api/v1/jobs/stream` (SSE)
+### 2.7. `GET /api/v1/jobs/stream` (SSE)
 Server-Sent Events endpoint pushing live chunk progress, mid-video clip availability, and terminal job states from `livestream.clips.ready` plus PostgreSQL delta polling.
 - **`job.progress`**: emitted as `processed_chunks` or `status` advances.
 ```json
@@ -187,7 +201,7 @@ Server-Sent Events endpoint pushing live chunk progress, mid-video clip availabi
 
 ---
 
-### 2.7. `GET /health` and `GET /api/v1/health`
+### 2.8. `GET /health` and `GET /api/v1/health`
 
 `GET /health` returns `200 OK` with `{"status":"ok"}` without contacting dependencies.
 `GET /api/v1/health` returns `200 OK` with `status: "ok"` when every dependency responds, or `status: "degraded"` when any check fails.

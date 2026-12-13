@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.exc import OperationalError
 
+from serving.api import sse
 from serving.api.main import create_app
 from serving.api.schemas import DependencyCheck
 from serving.common.config import Settings
@@ -147,6 +148,7 @@ def test_jobs_rank_transcripts_and_delete_cascade(stack):
     engine, settings, store, app = stack
     old = insert_job(engine, "READY", days_ago=1)
     job = insert_job(engine)
+    failed = insert_job(engine, "FAILED", days_ago=2)
     low = insert_highlight(engine, job, 5, 0.6)
     late = insert_highlight(engine, job, 40, 0.9)
     early = insert_highlight(engine, job, 12, 0.9)
@@ -160,9 +162,10 @@ def test_jobs_rank_transcripts_and_delete_cascade(stack):
     for namespace in ("uploads", "chunks", "transcripts", "clips"):
         store.objects[f"{namespace}/{job}/extra"] = b"item"
     store.objects[f"uploads/{old}/video.mp4"] = b"untouched"
+    store.objects[f"clips/{failed}/orphan.mp4"] = b"item"
 
     with TestClient(app()) as client:
-        assert [item["job_id"] for item in client.get("/api/v1/jobs").json()] == [job, old]
+        assert [item["job_id"] for item in client.get("/api/v1/jobs").json()] == [job, old, failed]
         filtered = client.get("/api/v1/jobs?status=READY&limit=1").json()
         assert [item["job_id"] for item in filtered] == [old]
         detail = client.get(f"/api/v1/jobs/{job}").json()
@@ -173,6 +176,14 @@ def test_jobs_rank_transcripts_and_delete_cascade(stack):
         assert detail["highlights"][0]["clip"]["stream_url"] == f"/api/v1/clips/{clip}/stream"
         assert detail["highlights"][1]["clip"] is None
         assert [segment["segment_index"] for segment in detail["transcript_segments"]] == [1, 2]
+        active_objects = dict(store.objects)
+        assert_problem(client.delete(f"/api/v1/jobs/{job}"), 409, "JOB_ACTIVE_CONFLICT")
+        assert client.get(f"/api/v1/jobs/{job}").status_code == 200
+        assert store.objects == active_objects
+        with engine.begin() as connection:
+            connection.execute(text("""
+                UPDATE jobs SET status = 'READY', updated_at = CURRENT_TIMESTAMP WHERE id = :id
+            """), {"id": job})
         store.unavailable = True
         assert_problem(client.delete(f"/api/v1/jobs/{job}"), 503, "STORAGE_UNAVAILABLE")
         assert client.get(f"/api/v1/jobs/{job}").status_code == 200
@@ -181,6 +192,10 @@ def test_jobs_rank_transcripts_and_delete_cascade(stack):
         assert_problem(client.get(f"/api/v1/jobs/{job}"), 404, "JOB_NOT_FOUND")
         assert_problem(client.delete(f"/api/v1/jobs/{job}"), 404, "JOB_NOT_FOUND")
         assert_problem(client.get(f"/api/v1/clips/{clip}/stream"), 404, "CLIP_NOT_FOUND")
+        assert client.delete(f"/api/v1/jobs/{failed}").json() == {
+            "job_id": failed, "deleted": True, "deleted_objects": 1,
+        }
+        assert_problem(client.get(f"/api/v1/jobs/{failed}"), 404, "JOB_NOT_FOUND")
     assert list(store.objects) == [f"uploads/{old}/video.mp4"]
     with engine.connect() as connection:
         for table in ("highlights", "clips", "transcript_segments"):
@@ -421,7 +436,6 @@ def test_sse_relays_committed_kafka_batches(stack):
 
     async def run():
         async with open_sse(app(kafka_consumer_factory=factory)) as frame:
-            assert (await frame("job.progress"))["job_id"] == job
             consumer.messages.put(KafkaMessage(ClipsReadyEvent(
                 job_id=job, batch_seq=3, is_final_batch=False, status="STREAMING", clip_count=1, new_clip_ids=[clip],
             )))
@@ -446,7 +460,6 @@ def test_sse_reconciles_postgres_deltas_without_kafka(stack):
 
     async def run():
         async with open_sse(app(kafka_consumer_factory=offline)) as frame:
-            assert (await frame("job.progress"))["processed_chunks"] == 1
             with engine.begin() as connection:
                 connection.execute(text("UPDATE jobs SET processed_chunks = 2 WHERE id = :id"), {"id": job})
             assert (await frame("job.progress"))["processed_chunks"] == 2
@@ -458,5 +471,33 @@ def test_sse_reconciles_postgres_deltas_without_kafka(stack):
             assert (await frame("job.completed"))["job_id"] == job
             failed = insert_job(engine, "FAILED")
             assert (await frame("job.failed"))["job_id"] == failed
+
+    asyncio.run(run())
+
+
+def test_sse_replays_terminal_transition_after_delayed_snapshot(stack, monkeypatch):
+    engine, _, _, app = stack
+    job = insert_job(engine)
+    real_snapshot = sse._snapshot
+    gated = {"open": False}
+
+    def delayed(resources):
+        if not gated["open"]:
+            raise OperationalError("SELECT 1", {}, RuntimeError("database is restarting"))
+        return real_snapshot(resources)
+
+    monkeypatch.setattr(sse, "_snapshot", delayed)
+
+    def offline(*_args, **_kwargs):
+        raise KafkaException("broker offline")
+
+    async def run():
+        async with open_sse(app(kafka_consumer_factory=offline)) as frame:
+            with engine.begin() as connection:
+                connection.execute(text("""
+                    UPDATE jobs SET status = 'READY', completed_at = :at, updated_at = :at WHERE id = :id
+                """), {"at": (datetime.now(UTC) + timedelta(seconds=1)).isoformat(), "id": job})
+            gated["open"] = True
+            assert (await frame("job.completed"))["job_id"] == job
 
     asyncio.run(run())

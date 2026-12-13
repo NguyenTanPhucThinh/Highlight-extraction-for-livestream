@@ -24,24 +24,34 @@ from .events import KafkaEventBase
 MAX_EVENT_BYTES = 64 * 1024
 _logger = logging.getLogger(__name__)
 _lag_lock = Lock()
-_lag_sample: tuple[tuple[str, str, float], float, int | None] | None = None
+_lag_sample: tuple[tuple[Any, ...], float, int | None] | None = None
 
 def get_consumer_lag_total(settings: Settings, timeout_sec: float = 1.0) -> int | None:
     """Share a short-lived lag sample across concurrent telemetry requests."""
     global _lag_sample
-    key = (settings.kafka_bootstrap_servers, settings.kafka_topic_audio_chunks, timeout_sec)
+    groups = deployed_consumer_groups(settings)
+    key = (settings.kafka_bootstrap_servers, *[f"{group}={topic}" for group, topic in groups], timeout_sec)
     with _lag_lock:
         if _lag_sample is not None and _lag_sample[0] == key and monotonic() < _lag_sample[1]:
             return _lag_sample[2]
-        lag = _run_lag_probe(*key)
+        lag = _run_lag_probe(settings.kafka_bootstrap_servers, groups, timeout_sec)
         _lag_sample = (key, monotonic() + 1.0, lag)
         return lag
 
-def _run_lag_probe(broker: str, topic: str, timeout_sec: float) -> int | None:
+def deployed_consumer_groups(settings: Settings) -> tuple[tuple[str, str], ...]:
+    """Consumer groups whose committed offsets the runtime pipeline actually advances."""
+    return (
+        ("livestream-ingest", settings.kafka_topic_video_uploaded),
+        ("clip-cutter", settings.kafka_topic_highlights_ready),
+    )
+
+def _run_lag_probe(broker: str, groups: tuple[tuple[str, str], ...], timeout_sec: float) -> int | None:
     """Isolate librdkafka so a native fault cannot terminate the API process."""
     try:
+        command = [sys.executable, "-m", "serving.common.kafka_lag_probe", broker, str(timeout_sec)]
+        command.extend(f"{group_id}={topic_name}" for group_id, topic_name in groups)
         result = subprocess.run(
-            [sys.executable, "-m", "serving.common.kafka_lag_probe", broker, topic, str(timeout_sec)],
+            command,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
             timeout=3 * timeout_sec + 1, check=False,
         )

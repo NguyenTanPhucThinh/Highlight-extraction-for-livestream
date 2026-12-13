@@ -1,6 +1,12 @@
 import { expect, test } from '@playwright/test';
 import { health, job, telemetry } from '../src/test/fixtures';
 
+const ready = { ...job, status: 'READY' as const, highlights_finalized: true };
+const active = {
+  ...job, job_id: '11111111-2222-4333-8444-555555555555', source_filename: 'Active recording.mp4',
+  status: 'STREAMING' as const, highlights_finalized: false,
+};
+
 for (const [layout, width, height, isMobile] of [
   ['mobile', 390, 844, true],
   ['desktop', 1024, 900, false],
@@ -11,7 +17,7 @@ for (const [layout, width, height, isMobile] of [
     test('workspace header and queue actions have accessible hit targets', async ({ page }) => {
       await page.route('**/api/v1/health', route => route.fulfill({ json: health }));
       await page.route('**/api/v1/jobs/stream', route => route.fulfill({ status: 204 }));
-      await page.route('**/api/v1/jobs', route => route.fulfill({ json: [job] }));
+      await page.route('**/api/v1/jobs', route => route.fulfill({ json: [ready, active] }));
       await page.route('**/api/v1/telemetry/summary?*', route => route.fulfill({ json: telemetry }));
       await page.goto('/');
 
@@ -25,8 +31,12 @@ for (const [layout, width, height, isMobile] of [
       }
 
       const queue = page.getByRole('table', { name: 'Live jobs queue' });
-      const open = queue.getByRole('link', { name: `Open ${job.source_filename}`, exact: true });
-      const remove = queue.getByRole('button', { name: 'Delete job', exact: true });
+      const activeRow = queue.locator('tr').filter({ hasText: active.source_filename });
+      await expect(activeRow.getByRole('button', { name: 'Delete job', exact: true })).toBeDisabled();
+
+      const row = queue.locator('tr').filter({ hasText: ready.source_filename });
+      const open = row.getByRole('link', { name: `Open ${ready.source_filename}`, exact: true });
+      const remove = row.getByRole('button', { name: 'Delete job', exact: true });
       await expect(remove).toBeEnabled();
       await remove.scrollIntoViewIfNeeded();
 

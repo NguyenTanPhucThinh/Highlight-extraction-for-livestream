@@ -5,26 +5,28 @@ import sys
 from confluent_kafka import Consumer, IsolationLevel, KafkaException, TopicPartition
 from confluent_kafka.admin import AdminClient, OffsetSpec
 
-_GROUP_ID = "spark-highlight-consumer"
 
+def read_group_lag(broker: str, group_id: str, topic_name: str, timeout_sec: float) -> int | None:
+    """Return a consumer group's committed lag, or None unless every partition is committed.
 
-def read_lag(broker: str, topic_name: str, timeout_sec: float) -> int | None:
-    """Fetch offsets for known partitions without joining the consumer group."""
+    Attributing lag from a partial partition subset would understate a real backlog, so the
+    probe declines any group that has not committed to all of its topic's partitions.
+    """
     broker_config = {"bootstrap.servers": broker}
     admin = AdminClient(broker_config)
     topic = admin.list_topics(timeout=timeout_sec).topics.get(topic_name)
     if topic is None or topic.error is not None or not topic.partitions:
         return None
     partitions = [TopicPartition(topic_name, partition) for partition in topic.partitions]
-    consumer = Consumer({**broker_config, "group.id": _GROUP_ID, "enable.auto.commit": False})
+    consumer = Consumer({**broker_config, "group.id": group_id, "enable.auto.commit": False})
     try:
         offsets = consumer.committed(partitions, timeout=timeout_sec)
     finally:
         consumer.close()
-    if any(part.error is not None for part in offsets):
+    if len(offsets) != len(partitions) or any(part.error is not None for part in offsets):
         return None
-    committed = {part: part.offset for part in offsets if part.offset >= 0}
-    if not committed:
+    committed = {part: part.offset for part in offsets}
+    if any(offset < 0 for offset in committed.values()):
         return None
     latest = admin.list_offsets(
         {part: OffsetSpec.latest() for part in committed},
@@ -34,10 +36,22 @@ def read_lag(broker: str, topic_name: str, timeout_sec: float) -> int | None:
     return sum(max(0, future.result().offset - committed[part]) for part, future in latest.items())
 
 
+def read_lag(broker: str, groups: list[tuple[str, str]], timeout_sec: float) -> int | None:
+    """Sum lag across the deployed consumer groups, or None when any group is unattributable."""
+    total = 0
+    for group_id, topic_name in groups:
+        lag = read_group_lag(broker, group_id, topic_name, timeout_sec)
+        if lag is None:
+            return None
+        total += lag
+    return total
+
+
 def main() -> None:
-    broker, topic, timeout = sys.argv[1:]
+    broker, timeout, *pairs = sys.argv[1:]
+    groups = [(group, topic) for group, topic in (pair.split("=", 1) for pair in pairs)]
     try:
-        lag = read_lag(broker, topic, float(timeout))
+        lag = read_lag(broker, groups, float(timeout))
     except (KafkaException, TimeoutError):
         return
     if lag is not None:
