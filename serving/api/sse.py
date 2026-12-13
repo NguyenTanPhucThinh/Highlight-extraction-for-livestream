@@ -6,7 +6,7 @@ import logging
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from types import TracebackType
 from typing import Any
 from uuid import uuid4
@@ -71,15 +71,6 @@ class _Snapshot:
     latest_clip_at: datetime | None = None
     clips: tuple[_ClipInfo, ...] = ()
 
-@dataclass(frozen=True)
-class _Baseline:
-    """Latest successful DB snapshot state shared across SSE subscribers."""
-
-    previous: dict[str, dict[str, Any]]
-    clip_counts: dict[str, int]
-    acknowledged: dict[str, str]
-    seen_clip_ids: dict[str, set[str]]
-
 def _timestamp(value: Any) -> datetime:
     """Normalize a dialect-specific timestamp value to an aware UTC datetime."""
     parsed = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
@@ -93,72 +84,16 @@ class KafkaRelay:
         self.subscribers: set[asyncio.Queue[ClipsReadyEvent]] = set()
         self.task: asyncio.Task[None] | None = None
         self.stop = asyncio.Event()
-        self.last_baseline: _Baseline | None = None
-        self._warm_task: asyncio.Task[None] | None = None
 
     async def __aenter__(self) -> "KafkaRelay":
-        self._warm_task = asyncio.create_task(self._warm_baseline())
         return self
 
     async def __aexit__(
         self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None,
     ) -> None:
         self.stop.set()
-        if self._warm_task is not None:
-            if not self._warm_task.done():
-                self._warm_task.cancel()
-            with suppress(asyncio.CancelledError, Exception):
-                await self._warm_task
         if self.task is not None:
             await self.task
-
-    async def _warm_baseline(self) -> None:
-        """Warm the shared baseline without failing or blocking startup."""
-        await asyncio.sleep(0.05)
-        if self.last_baseline is not None:
-            return
-        try:
-            snapshot = await asyncio.wait_for(
-                to_thread.run_sync(_snapshot, self.resources, None, abandon_on_cancel=True),
-                timeout=1.0,
-            )
-        except (TimeoutError, SQLAlchemyError):
-            logger.debug("SSE startup baseline warm unavailable", exc_info=True)
-        else:
-            if self.last_baseline is None:
-                self.update_baseline(snapshot)
-
-    def update_baseline(self, snapshot: dict[str, _Snapshot]) -> None:
-        """Record the latest successful snapshot so reconnects during capture failures avoid replaying history."""
-        self.last_baseline = _Baseline(
-            previous={job_id: dict(entry.payload) for job_id, entry in snapshot.items()},
-            clip_counts={
-                job_id: max(entry.payload["clip_count"], len(entry.clips))
-                for job_id, entry in snapshot.items()
-            },
-            acknowledged={
-                job_id: entry.payload["status"]
-                for job_id, entry in snapshot.items()
-                if entry.payload["status"] in {"READY", "FAILED"}
-            },
-            seen_clip_ids={
-                job_id: {clip.clip_id for clip in entry.clips}
-                for job_id, entry in snapshot.items()
-            },
-        )
-
-    def copy_baseline(
-        self,
-    ) -> tuple[dict[str, dict[str, Any]], dict[str, int], dict[str, str], dict[str, set[str]]] | None:
-        """Return an isolated copy of the latest baseline for a new SSE stream."""
-        if self.last_baseline is None:
-            return None
-        return (
-            {job_id: dict(payload) for job_id, payload in self.last_baseline.previous.items()},
-            dict(self.last_baseline.clip_counts),
-            dict(self.last_baseline.acknowledged),
-            {job_id: set(clip_ids) for job_id, clip_ids in self.last_baseline.seen_clip_ids.items()},
-        )
 
     @asynccontextmanager
     async def subscribe(self) -> AsyncIterator[asyncio.Queue[ClipsReadyEvent]]:
@@ -369,7 +304,9 @@ def _reconcile_snapshot(
 
 async def stream_jobs(resources: ApiResources, relay: KafkaRelay) -> AsyncIterator[str]:
     """Send live deltas without blocking connection setup, heartbeats, or Kafka delivery on DB reads."""
-    connected_at = datetime.now(UTC) - timedelta(seconds=2)
+    connected_at = datetime.now(UTC)
+    if resources.db_engine.dialect.name == "sqlite":
+        connected_at = connected_at.replace(microsecond=0)
     previous: dict[str, dict[str, Any]] = {}
     clip_counts: dict[str, int] = {}
     acknowledged: dict[str, str] = {}
@@ -395,9 +332,6 @@ async def stream_jobs(resources: ApiResources, relay: KafkaRelay) -> AsyncIterat
             except (TimeoutError, SQLAlchemyError):
                 connect_snapshot = None
                 logger.debug("SSE connect snapshot unavailable", exc_info=True)
-        if connect_snapshot is None and (baseline := relay.copy_baseline()) is not None:
-            previous, clip_counts, acknowledged, seen_clip_ids = baseline
-            initialized = True
         yield ": connected\n\n"
         try:
             while True:
@@ -427,7 +361,6 @@ async def stream_jobs(resources: ApiResources, relay: KafkaRelay) -> AsyncIterat
                     except SQLAlchemyError:
                         logger.debug("SSE database poll unavailable", exc_info=True)
                     else:
-                        relay.update_baseline(current)
                         for frame in _reconcile_snapshot(
                             current, previous, clip_counts, acknowledged,
                             initialized=initialized,
