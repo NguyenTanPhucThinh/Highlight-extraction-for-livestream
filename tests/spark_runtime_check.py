@@ -8,7 +8,7 @@ from pathlib import Path
 from time import monotonic, sleep
 from uuid import uuid4
 
-from confluent_kafka import Consumer
+from confluent_kafka import Consumer, TopicPartition
 from sqlalchemy import text
 
 from serving.common.config import Settings
@@ -64,9 +64,8 @@ def test_live_spark_local_checkpoint_recovery_and_sink_replay(tmp_path, request)
     local_override = tmp_path / "local.yml"
     local_override.write_text(LOCAL_COMPOSE)
     module_override = tmp_path / "module.yml"
-    module_override.write_text(
-        "services:\n  spark-streaming:\n    command: [python3.11, -m, serving.spark.streaming_job]\n",
-    )
+    module_compose = "services:\n  spark-streaming:\n    command: [python3.11, -m, serving.spark.streaming_job]\n"
+    module_override.write_text(module_compose)
     compose = [
         "docker", "compose", "--project-name", project, "--env-file", ".env.example", "--profile", "app",
         "-f", "serving/docker-compose.yml", "-f", str(local_override),
@@ -96,7 +95,6 @@ def test_live_spark_local_checkpoint_recovery_and_sink_replay(tmp_path, request)
         "auto.offset.reset": "earliest", "enable.auto.commit": False,
     })
     request.addfinalizer(consumer.close)
-    consumer.subscribe([settings.kafka_topic_highlights_ready, settings.kafka_topic_dlq])
     audio_path = tmp_path / "synthetic.flac"
     subprocess.run(
         ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "30",
@@ -183,6 +181,7 @@ def test_live_spark_local_checkpoint_recovery_and_sink_replay(tmp_path, request)
 
     try:
         docker("up", "-d", "--build", "spark-streaming", timeout=900)
+        consumer.subscribe([settings.kafka_topic_highlights_ready, settings.kafka_topic_dlq])
         job, sentinel, ready, barrier = (str(uuid4()) for _ in range(4))
         seed(job, 3)
         seed(sentinel, 1, "UPLOADED")
@@ -205,6 +204,7 @@ def test_live_spark_local_checkpoint_recovery_and_sink_replay(tmp_path, request)
         docker("up", "-d", "--no-deps", "--force-recreate", "spark-streaming", module=True)
         publish(last, poison)
         finals, dead_letters = received_finals({job}, expected_dlq=[(job, 1)])
+        original_final = finals[job]
 
         persisted = snapshot(job)
         job_rows, chunks, segments, highlights = persisted
@@ -245,6 +245,27 @@ def test_live_spark_local_checkpoint_recovery_and_sink_replay(tmp_path, request)
         metric_objects = [item["Key"] for item in analytics.get("Contents", []) if item["Key"].endswith(".parquet")]
         assert metric_objects
         assert all(get_object(object_key)[:4] == b"PAR1" for object_key in metric_objects)
+
+        docker("stop", "spark-streaming")
+        # Distinguish new sink output from anything queued before the fresh-checkpoint replay.
+        output_partitions = consumer.assignment()
+        assert {partition.topic for partition in output_partitions} == {
+            settings.kafka_topic_highlights_ready, settings.kafka_topic_dlq,
+        }
+        consumer.assign([
+            TopicPartition(
+                partition.topic, partition.partition, consumer.get_watermark_offsets(partition, timeout=10)[1],
+            )
+            for partition in output_partitions
+        ])
+        module_override.write_text(
+            f"{module_compose}    environment:\n      SPARK_CHECKPOINT_DIR: /tmp/spark-checkpoints/replay\n"
+        )
+        docker("up", "-d", "--no-deps", "--force-recreate", "spark-streaming", module=True)
+        replayed, _ = received_finals({job}, expected_dlq=[(job, 1)])
+        assert replayed[job].highlights == original_final.highlights
+        assert replayed[job].total_highlights_emitted == original_final.total_highlights_emitted
+        assert snapshot(job) == persisted
     except Exception:
         docker("logs", "--tail", "70", "spark-streaming", check=False)
         raise
