@@ -10,12 +10,13 @@
 
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
-| `GET` | `/api/v1/health` | Liveness and dependency readiness (`postgres`, `minio`, `kafka`, `model_service`) |
+| `GET` | `/health` | API process liveness without dependency probes |
+| `GET` | `/api/v1/health` | Phase 5 dependency readiness for PostgreSQL, MinIO, Kafka, and the model service |
 | `POST` | `/api/v1/uploads/init` | Validate `.mp4` metadata and return a `job_id` + short-lived presigned MinIO `PUT` URL (`MINIO_PUBLIC_ENDPOINT`) |
 | `POST` | `/api/v1/uploads/{job_id}/complete` | Verify uploaded object via MinIO `HEAD`, create `UPLOADED` job row, and emit `livestream.video.uploaded` |
 | `GET` | `/api/v1/jobs` | List jobs with status, chunk progress (`processed_chunks / total_chunks`), and clip counts |
 | `GET` | `/api/v1/jobs/{job_id}` | Detailed job view including transcript segments, ranked highlights, and cut clips |
-| `DELETE` | `/api/v1/jobs/{job_id}` | Delete job record and associated MinIO objects |
+| `DELETE` | `/api/v1/jobs/{job_id}` | Delete a terminal (`READY` or `FAILED`) job record and associated MinIO objects |
 | `GET` | `/api/v1/jobs/stream` | Server-Sent Events (SSE) pushing live status, chunk progress, and clip readiness |
 | `GET` | `/api/v1/clips/{clip_id}/stream` | HTTP range-capable MP4 video stream for browser playback |
 | `GET` | `/api/v1/clips/{clip_id}/download` | Attachment download (`Content-Disposition: attachment`) of raw short `.mp4` |
@@ -25,10 +26,15 @@
 
 ## 2. Core Request & Response Contracts
 
+Both upload control-plane POST routes accept `application/json` metadata bodies up to 16 KiB, including streamed requests without `Content-Length`.
+They reject other media types with `415` (`UNSUPPORTED_MEDIA_TYPE`) and oversized metadata with `413` (`REQUEST_BODY_TOO_LARGE`).
+
 ### 2.1. `POST /api/v1/uploads/init`
 Validates `.mp4` upload metadata and issues a short-lived single-PUT presigned URL signed against `MINIO_PUBLIC_ENDPOINT`.
 Does not insert a PostgreSQL `jobs` row on `init` to avoid orphaned records on abandoned uploads.
 Rejects invalid extensions, unsupported content types, or `file_size_bytes <= 0` / `> UPLOAD_MAX_SIZE_BYTES` (default 5 GiB) with `400` / `413` `ProblemDetails` (`INVALID_VIDEO_FORMAT`, `UPLOAD_TOO_LARGE`).
+The filename must be an MP4 basename with at most 255 characters and no path separators, `..`, or control characters.
+The browser must send all `required_headers` on the PUT request.
 
 - **Request (`application/json`):**
 ```json
@@ -46,7 +52,9 @@ Rejects invalid extensions, unsupported content types, or `file_size_bytes <= 0`
   "upload_url": "http://localhost:9000/highlight-lake/uploads/9f11a4f4-31be-450b-8c7e-1234567890ab/video.mp4?X-Amz-Algorithm=...",
   "method": "PUT",
   "required_headers": {
-    "Content-Type": "video/mp4"
+    "Content-Type": "video/mp4",
+    "x-amz-tagging": "upload_state=unconfirmed",
+    "If-None-Match": "*"
   },
   "expires_in_sec": 3600
 }
@@ -54,8 +62,16 @@ Rejects invalid extensions, unsupported content types, or `file_size_bytes <= 0`
 
 ### 2.2. `POST /api/v1/uploads/{job_id}/complete`
 Verifies `uploads/{job_id}/video.mp4` via MinIO `HEAD` (`stat_object`), returning `404` (`UPLOAD_OBJECT_NOT_FOUND`) if missing or `400` (`EMPTY_UPLOAD`) if `Content-Length == 0`.
-Uses MinIO `Content-Length` as the authoritative `file_size_bytes`, inserts `jobs (status='UPLOADED')` idempotently (`ON CONFLICT (id) DO NOTHING`), and emits `livestream.video.uploaded` only on first creation.
-Repeat calls return `202 Accepted` with the existing job record without emitting duplicate Kafka events.
+Returns `413` (`UPLOAD_TOO_LARGE`) if the stored size exceeds `UPLOAD_MAX_SIZE_BYTES`.
+After verifying the object, removes its unconfirmed tag before acknowledging the upload.
+Uses MinIO `Content-Length` as the authoritative `file_size_bytes` and commits the idempotent `jobs (status='UPLOADED')` insert before publishing `livestream.video.uploaded` on first creation.
+The committed `UPLOADED` row records the dispatch intent and is never deleted on publish failure.
+The first call returns `503` (`UPLOAD_PUBLISH_FAILED`) on definitive Kafka non-delivery or `503` (`UPLOAD_PUBLISH_TIMEOUT`) on uncertain delivery, while retaining the job in both cases.
+Repeat calls return `202 Accepted` with the existing job record without publishing again, including after an API restart or while the first publication is pending.
+The ingest worker claims at most one stale `UPLOADED` job per sweep and commits its refreshed timestamp before publishing to Kafka.
+If publishing fails, the refreshed timestamp delays that job's next attempt for the recovery grace period so other stale jobs can proceed.
+`INGEST_UPLOAD_RECOVERY_INTERVAL_SEC` defaults to 5 seconds and `INGEST_UPLOAD_RECOVERY_GRACE_SEC` defaults to 15 seconds.
+Delayed delivery and recovery can produce multiple events with the same job key, but replay does not create duplicate chunks or metrics for a completed ingest.
 
 - **Request (`application/json`):**
 ```json
@@ -74,7 +90,11 @@ Repeat calls return `202 Accepted` with the existing job record without emitting
 }
 ```
 
-### 2.3. `GET /api/v1/jobs/{job_id}`
+### 2.3. `GET /api/v1/jobs`
+Returns a JSON array of jobs ordered newest first by `created_at`.
+Each item includes the completion response fields plus `duration_sec`, `total_chunks`, `processed_chunks`, `clip_count`, `highlights_finalized`, `error_message`, `updated_at`, and `completed_at`.
+
+### 2.4. `GET /api/v1/jobs/{job_id}`
 While `status` is `'STREAMING'` or `'CUTTING'`, `highlights` already lists finalized intervals discovered so far, ordered by `confidence DESC, start_sec ASC` with dynamically computed `rank` (provisional until `status = 'READY'`).
 Each highlight includes `clip` as soon as its short has been cut, or `"clip": null` while cutting is still in flight.
 ```json
@@ -106,7 +126,21 @@ Each highlight includes `clip` as soon as its short has been cut, or `"clip": nu
 }
 ```
 
-### 2.4. `GET /api/v1/telemetry/summary`
+### 2.5. `DELETE /api/v1/jobs/{job_id}`
+Deletes a terminal job (`status` in `READY` or `FAILED`), its MinIO objects under `uploads/{job_id}/`, `chunks/{job_id}/`, `transcripts/{job_id}/`, and `clips/{job_id}/`, and its PostgreSQL `jobs` row (cascading child rows).
+Locks the job row (`SELECT ... FOR UPDATE` on PostgreSQL) before deleting objects so in-flight workers cannot recreate orphaned media.
+Returns `409 Conflict` (`ProblemDetails`, `error_code: "JOB_ACTIVE_CONFLICT"`) when the job is still active (`UPLOADED`, `CHUNKING`, `STREAMING`, or `CUTTING`).
+Returns `404` (`JOB_NOT_FOUND`) when the job does not exist and `503` (`STORAGE_UNAVAILABLE`) if MinIO deletion fails.
+- **Status `200 OK`:**
+```json
+{
+  "job_id": "9f11a4f4-31be-450b-8c7e-1234567890ab",
+  "deleted": true,
+  "deleted_objects": 5
+}
+```
+
+### 2.6. `GET /api/v1/telemetry/summary`
 ```json
 {
   "window_minutes": 60,
@@ -124,7 +158,7 @@ Each highlight includes `clip` as soon as its short has been cut, or `"clip": nu
 }
 ```
 
-### 2.5. `GET /api/v1/jobs/stream` (SSE)
+### 2.7. `GET /api/v1/jobs/stream` (SSE)
 Server-Sent Events endpoint pushing live chunk progress, mid-video clip availability, and terminal job states from `livestream.clips.ready` plus PostgreSQL delta polling.
 - **`job.progress`**: emitted as `processed_chunks` or `status` advances.
 ```json
@@ -164,6 +198,22 @@ Server-Sent Events endpoint pushing live chunk progress, mid-video clip availabi
   "error_message": "STT provider timed out after max retries"
 }
 ```
+- **`job.resync`**: emitted once upon database recovery when neither a pre-connect MVCC snapshot nor database commit timestamps were available to identify changes committed during recovery.
+Clients must perform a full REST resynchronization when this event arrives.
+PostgreSQL with either visibility mechanism and normal SQLite subscriptions without an initial read outage do not emit this event.
+```json
+{
+  "reason": "snapshot_unavailable"
+}
+```
+
+---
+
+### 2.8. `GET /health` and `GET /api/v1/health`
+
+`GET /health` returns `200 OK` with `{"status":"ok"}` without contacting dependencies.
+`GET /api/v1/health` returns `200 OK` with `status: "ok"` when every dependency responds, or `status: "degraded"` when any check fails.
+The `dependencies` object contains `postgres`, `minio`, `kafka`, and `model_service`, each with `status` (`"ok"` or `"error"`), `latency_ms` (number or `null`), and `detail` (safe string or `null`).
 
 ---
 

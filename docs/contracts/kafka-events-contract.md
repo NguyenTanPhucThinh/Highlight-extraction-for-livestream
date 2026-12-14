@@ -84,7 +84,7 @@ Keying both `livestream.highlights.ready` and `livestream.clips.ready` by `job_i
   "model_version": "v1-mock",
   "highlights": [
     {
-      "highlight_id": "e1c11820-90b5-4d2e-9440-100000000001",
+      "highlight_id": "795e2c81-893c-590f-bad5-12744fc5fc83",
       "start_sec": 160.2,
       "end_sec": 214.8,
       "confidence": 0.91,
@@ -98,6 +98,8 @@ Keying both `livestream.highlights.ready` and `livestream.clips.ready` by `job_i
 Emitted incrementally by the FFmpeg Clip Cutter worker as each highlight batch is cut and persisted to MinIO and PostgreSQL.
 Mid-video batches report `"status": "STREAMING"` and `"is_final_batch": false`.
 Only the final batch (`is_final_batch: true`) transitions `"status"` to `"READY"` after verifying all expected highlights for the job have corresponding clips.
+The cutter commits each result and its input offset in the same Kafka transaction, using a stable producer identity per input partition and consumer group.
+Consumers of `livestream.clips.ready` must use `isolation.level=read_committed` so aborted deliveries are never surfaced.
 ```json
 {
   "schema_version": "1.0",
@@ -116,6 +118,8 @@ Only the final batch (`is_final_batch: true`) transitions `"status"` to `"READY"
 
 ### 3.5. `livestream.pipeline.dlq`
 Emitted whenever a stage fails permanently after exhausting retries.
+Consumers of `livestream.pipeline.dlq` must also use `isolation.level=read_committed` because the cutter publishes its dead letters transactionally.
+`original_payload` is an empty object or contains only `video_minio_uri` and/or `audio_minio_uri` S3 references for replay.
 ```json
 {
   "schema_version": "1.0",

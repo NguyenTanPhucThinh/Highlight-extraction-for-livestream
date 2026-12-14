@@ -17,7 +17,12 @@ For chunk index `i = 0, 1, 2, ...`:
 - `chunk_start_sec(i) = i * S`
 - `chunk_end_sec(i) = min(chunk_start_sec(i) + C, D)`
 - Stop after emitting chunk `i` where `chunk_end_sec(i) >= D` (mark `is_last_chunk = true`).
-- If the final trailing chunk remainder is shorter than `1.0` second (`D - i * S < 1.0`) and `i > 0`, extend chunk `i - 1` up to `D` instead of creating a tiny degenerate chunk.
+- If the uncovered remainder after chunk `i` is shorter than `1.0` second (`0 < D - chunk_end_sec(i) < 1.0`), extend chunk `i` to `D` and mark it final.
+- The first chunk reports `overlap_sec = 0`; later chunks report the overlap with the preceding chunk.
+
+For videos with an audio stream, pad uncovered parts of each window with silence without shifting source audio timestamps.
+Before creating a chunk record or event, verify the FLAC contains decodable mono audio at 16 kHz for the planned window within sample precision.
+An exhausted probe or extraction deadline fails the job and sends `MEDIA_TIMEOUT` to the ingest dead-letter topic.
 
 Example (`D = 68s`, `C = 30s`, `O = 5s`, `S = 25s`):
 - `chunk 0`: `[0.0, 30.0]`
@@ -52,7 +57,10 @@ Commercial STT providers return timestamps relative to the chunk file `[0.0, chu
 1. Spark groups deduplicated global transcript segments by `job_id` ordered by `global_start`.
 2. Segments are packed into sliding context windows of `W = MODEL_WINDOW_SEGMENTS` (default `64`) with stride `MODEL_WINDOW_STRIDE` (default `32`).
 3. A segment `s` at global index `idx` has finalized `p_mean(s)` once all sliding windows covering `idx` have been scored (`idx < next_unscored_win_start`), computed as the arithmetic mean of predicted highlight probabilities across those windows.
-4. Let `F` (`finalized_until_sec`) denote the `global_end_sec` of the last finalized segment before `next_unscored_win_start` (or total video duration `D` once all chunks `0..total_chunks-1` are accounted for).
+4. While streaming, publish `F` (`finalized_until_sec`) as the minimum of the last finalized segment's `end_sec` and the lower bound on future segment starts.
+   - The future-start bound is the minimum of the earliest `start_sec` of any buffered, unscored, or held segment and `chunk_end_sec - CHUNK_OVERLAP_SEC` for every non-final chunk awaiting its successor, clamped to zero for the video timeline.
+   - A geometry-failed chunk contributes no transcript or trusted overlap bound.
+   - Once all chunks `0..total_chunks-1` are accounted for and the tail is scored, publish `F = max(max_chunk_end_sec, last_segment_end_sec)`.
 5. **Safe-to-Emit Mid-Video Frontier & Interval Merging:**
    - Mark finalized segment `s` positive when `p_mean(s) >= MODEL_CONFIDENCE_THRESHOLD` (default `0.50`).
    - Merge consecutive positive segments into candidate intervals `[start_sec, end_sec]`.

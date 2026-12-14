@@ -1,0 +1,11 @@
+{
+  "ID": "expire-unconfirmed-uploads",
+  "Status": "Enabled",
+  "Filter": {
+    "And": {
+      "Prefix": "uploads/",
+      "Tags": [{"Key": "upload_state", "Value": "unconfirmed"}]
+    }
+  },
+  "Expiration": {"Days": 1}
+}

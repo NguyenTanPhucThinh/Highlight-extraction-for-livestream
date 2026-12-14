@@ -1,0 +1,331 @@
+x-minio-image: &minio-image bitnamilegacy/minio@sha256:451fe6858cb770cc9d0e77ba811ce287420f781c7c1b806a386f6896471a349c
+x-kafka-image: &kafka-image apache/kafka:3.9.2
+x-spark: &spark
+  image: highlight-spark:3.5.8
+  build: &spark-build
+    context: ..
+    dockerfile: serving/spark/Dockerfile
+  init: true
+  environment:
+    SPARK_DAEMON_MEMORY: 256m
+
+x-app: &app
+  profiles: [app]
+  env_file:
+    - ../.env.example
+    - path: ../.env
+      required: false
+  depends_on:
+    postgres:
+      condition: service_healthy
+    minio-init:
+      condition: service_completed_successfully
+    kafka-init:
+      condition: service_completed_successfully
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    command: ["postgres", "-c", "track_commit_timestamp=on"]
+    mem_limit: 512m
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-highlight_db}
+      POSTGRES_USER: ${POSTGRES_USER:-highlight_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_local_postgres}
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  minio:
+    image: *minio-image
+    entrypoint: [minio]
+    command: [server, /bitnami/minio/data, --console-address, ':9001']
+    mem_limit: 512m
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change_me_local_minio}
+      MINIO_API_CORS_ALLOW_ORIGIN: ${CORS_ORIGINS:-http://localhost:5173}
+    ports:
+      - '127.0.0.1:${MINIO_HOST_PORT:-9000}:9000'
+      - '127.0.0.1:${MINIO_CONSOLE_HOST_PORT:-9001}:9001'
+    volumes:
+      - minio-data:/bitnami/minio/data
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, 'http://127.0.0.1:9000/minio/health/ready']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  minio-init:
+    image: *minio-image
+    mem_limit: 128m
+    entrypoint: [/bin/bash, -ec]
+    command:
+      - |
+        target="local/$$MINIO_BUCKET"
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        mc mb --ignore-existing "$$target"
+        if exported=$$(mc --json ilm rule export "$$target" 2>&1); then
+          current=$$(jq -ce '.config | select(.Rules | type == "array")' <<< "$$exported")
+        elif jq -e '.error.cause.error.Code == "NoSuchLifecycleConfiguration"' <<< "$$exported" >/dev/null; then
+          current='{"Rules":[]}'
+        else
+          printf '%s\n' "$$exported" >&2
+          exit 1
+        fi
+        updated=$$(jq -c --slurpfile policy /config/unconfirmed-upload-lifecycle.json '
+          $$policy[0] as $$rule
+          | if [.Rules[] | select(.ID == $$rule.ID)] == [$$rule] then .
+            else .Rules |= (map(select(.ID != $$rule.ID)) + [$$rule]) end
+        ' <<< "$$current")
+        if [ "$$updated" != "$$current" ]; then
+          mc ilm rule import "$$target" <<< "$$updated"
+        fi
+        mc stat "$$target"
+    environment:
+      MC_CONFIG_DIR: /tmp/mc
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change_me_local_minio}
+      MINIO_BUCKET: ${MINIO_BUCKET:-highlight-lake}
+    volumes:
+      - ./common/unconfirmed-upload-lifecycle.json:/config/unconfirmed-upload-lifecycle.json:ro
+    depends_on:
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD-SHELL, 'mc stat "local/$$MINIO_BUCKET"']
+      interval: 5s
+      timeout: 3s
+      retries: 3
+
+  kafka:
+    image: *kafka-image
+    mem_limit: 768m
+    environment:
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,HOST://:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,HOST://127.0.0.1:${KAFKA_HOST_PORT:-29092}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'false'
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx384m
+    ports:
+      - '127.0.0.1:${KAFKA_HOST_PORT:-29092}:29092'
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - KAFKA_HEAP_OPTS='-Xms32m -Xmx96m' /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092
+      interval: 10s
+      timeout: 8s
+      retries: 12
+
+  kafka-init:
+    image: *kafka-image
+    mem_limit: 256m
+    entrypoint: [/bin/bash, -ec]
+    command:
+      - |
+        create_topic() {
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists \
+            --replication-factor 1 --topic "$$1" --partitions "$$2"
+        }
+        create_topic "$$KAFKA_TOPIC_VIDEO_UPLOADED" 3
+        create_topic "$$KAFKA_TOPIC_AUDIO_CHUNKS" "$$KAFKA_CHUNK_PARTITIONS"
+        create_topic "$$KAFKA_TOPIC_HIGHLIGHTS_READY" 3
+        create_topic "$$KAFKA_TOPIC_CLIPS_READY" 3
+        create_topic "$$KAFKA_TOPIC_DLQ" 3
+    environment:
+      KAFKA_HEAP_OPTS: -Xms32m -Xmx96m
+      KAFKA_TOPIC_VIDEO_UPLOADED: ${KAFKA_TOPIC_VIDEO_UPLOADED:-livestream.video.uploaded}
+      KAFKA_TOPIC_AUDIO_CHUNKS: ${KAFKA_TOPIC_AUDIO_CHUNKS:-livestream.audio.chunks}
+      KAFKA_TOPIC_HIGHLIGHTS_READY: ${KAFKA_TOPIC_HIGHLIGHTS_READY:-livestream.highlights.ready}
+      KAFKA_TOPIC_CLIPS_READY: ${KAFKA_TOPIC_CLIPS_READY:-livestream.clips.ready}
+      KAFKA_TOPIC_DLQ: ${KAFKA_TOPIC_DLQ:-livestream.pipeline.dlq}
+      KAFKA_CHUNK_PARTITIONS: ${KAFKA_CHUNK_PARTITIONS:-6}
+    depends_on:
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, /opt/kafka/bin/kafka-topics.sh, --bootstrap-server, 'kafka:9092', --list]
+      interval: 15s
+      timeout: 8s
+      retries: 3
+
+  spark-master:
+    <<: *spark
+    mem_limit: 512m
+    command: [/opt/spark/bin/spark-class, org.apache.spark.deploy.master.Master, --host, spark-master]
+    ports:
+      - '127.0.0.1:${SPARK_UI_HOST_PORT:-8080}:8080'
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, 'http://127.0.0.1:8080/json/']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  spark-worker:
+    <<: *spark
+    mem_limit: 2200m
+    volumes:
+      - spark-checkpoints:${SPARK_CHECKPOINT_DIR:-/tmp/spark-checkpoints}
+    command:
+      - /opt/spark/bin/spark-class
+      - org.apache.spark.deploy.worker.Worker
+      - --memory
+      - ${SPARK_WORKER_MEMORY:-2g}
+      - --cores
+      - ${SPARK_WORKER_CORES:-2}
+      - ${SPARK_MASTER_URL:-spark://spark-master:7077}
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, 'http://127.0.0.1:8081/json/']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  model-service:
+    <<: *app
+    mem_limit: 1536m
+    build:
+      context: ..
+      dockerfile: serving/model_service/Dockerfile
+    ports:
+      - '127.0.0.1:${MODEL_SERVICE_HOST_PORT:-8001}:8001'
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8001/health", timeout=2).close()'
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  api:
+    <<: *app
+    mem_limit: 512m
+    environment:
+      MINIO_PUBLIC_ENDPOINT: ${MINIO_PUBLIC_ENDPOINT:-http://localhost:9000}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
+      MODEL_SERVICE_URL: ${MODEL_SERVICE_URL:-http://model-service:8001}
+    build:
+      context: ..
+      dockerfile: serving/api/Dockerfile
+    ports:
+      - '127.0.0.1:${API_HOST_PORT:-8000}:${API_PORT:-8000}'
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          python -c 'import os, urllib.request;
+          urllib.request.urlopen("http://127.0.0.1:" + os.getenv("API_PORT", "8000") + "/health", timeout=2).close()'
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  ingest:
+    <<: *app
+    mem_limit: 512m
+    restart: on-failure
+    environment:
+      INGEST_MAX_WORKERS: ${INGEST_MAX_WORKERS:-2}
+      INGEST_UPLOAD_RECOVERY_INTERVAL_SEC: ${INGEST_UPLOAD_RECOVERY_INTERVAL_SEC:-5}
+      INGEST_UPLOAD_RECOVERY_GRACE_SEC: ${INGEST_UPLOAD_RECOVERY_GRACE_SEC:-15}
+    build:
+      context: ..
+      dockerfile: serving/ingest/Dockerfile
+
+  cutter:
+    <<: *app
+    mem_limit: 512m
+    restart: on-failure
+    environment:
+      CUTTER_CACHE_DIR: ${CUTTER_CACHE_DIR:-/tmp/cutter}
+      CUTTER_CACHE_TTL_SEC: ${CUTTER_CACHE_TTL_SEC:-3600}
+      CUTTER_CACHE_MAX_BYTES: ${CUTTER_CACHE_MAX_BYTES:-4294967296}
+      CUTTER_PRESIGNED_EXPIRY_SEC: ${CUTTER_PRESIGNED_EXPIRY_SEC:-900}
+      DEPLOYMENT_MODE: ${DEPLOYMENT_MODE:-served_ai}
+    build:
+      context: ..
+      dockerfile: serving/cutter/Dockerfile
+
+  spark-streaming:
+    <<: *app
+    image: highlight-spark:3.5.8
+    mem_limit: 1024m
+    build: *spark-build
+    command:
+      - /opt/spark/bin/spark-submit
+      - --driver-memory
+      - 512m
+      - /app/serving/spark/streaming_job.py
+    environment:
+      DEPLOYMENT_MODE: ${DEPLOYMENT_MODE:-served_ai}
+      STT_PROVIDER: ${STT_PROVIDER:-mock}
+      MODEL_INFERENCE_MODE: ${MODEL_INFERENCE_MODE:-mock}
+      MODEL_SERVICE_URL: ${MODEL_SERVICE_URL:-http://model-service:8001}
+      MODEL_MAX_RETRIES: ${MODEL_MAX_RETRIES:-3}
+      MODEL_REQUEST_TIMEOUT_SEC: ${MODEL_REQUEST_TIMEOUT_SEC:-30}
+      SPARK_CHECKPOINT_DIR: ${SPARK_CHECKPOINT_DIR:-/tmp/spark-checkpoints}
+      SPARK_MAX_OFFSETS_PER_TRIGGER: ${SPARK_MAX_OFFSETS_PER_TRIGGER:-12}
+      SPARK_STARTING_OFFSETS: ${SPARK_STARTING_OFFSETS:-earliest}
+      SPARK_STT_CONCURRENCY: ${SPARK_STT_CONCURRENCY:-4}
+      SPARK_COMPLETED_STATE_TTL_SEC: ${SPARK_COMPLETED_STATE_TTL_SEC:-3600}
+      SPARK_STALLED_STATE_TTL_SEC: ${SPARK_STALLED_STATE_TTL_SEC:-86400}
+    volumes:
+      - spark-checkpoints:${SPARK_CHECKPOINT_DIR:-/tmp/spark-checkpoints}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      spark-worker:
+        condition: service_healthy
+      model-service:
+        condition: service_healthy
+
+  web:
+    profiles: [web]
+    mem_limit: 256m
+    build:
+      context: ..
+      dockerfile: serving/web/Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
+    environment:
+      VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
+    ports:
+      - '127.0.0.1:${WEB_HOST_PORT:-5173}:5173'
+    healthcheck:
+      test: [CMD, wget, -qO-, 'http://127.0.0.1:5173/health']
+      interval: 15s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  pg-data:
+  minio-data:
+  kafka-data:
+  spark-checkpoints:
