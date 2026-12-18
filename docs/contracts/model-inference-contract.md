@@ -95,4 +95,7 @@ When `training/` publishes a trained model to MinIO (`models/active/model.pt` or
    Both runtimes must accept variable batch sizes and return one finite probability in `[0.0, 1.0]` per input string in the same order.
    Models that accept token IDs or produce logits, scalars, or `[batch, 1]` tensors must be adapted at export time.
 4. An incompatible manifest or signature fails model startup and leaves readiness at HTTP `503`.
-5. Optional fields inside `segment_scores[].metadata` (such as `product_ref` or `product_score`) are passed through to PostgreSQL `highlights.metadata` without requiring pipeline code changes.
+5. Optional `onnx_extension: "sentencepiece"` registers only the packaged ONNX Runtime Extensions library for an embedded SentencePiece graph, never a path from the manifest.
+   This option requires `artifact_sha256` (lowercase SHA-256 of the ONNX bytes), checked before session creation.
+   The M9.5 development export consumes one contiguous ordered window, with missing context at both edges, and is not production-approved.
+6. Optional fields inside `segment_scores[].metadata` (such as `product_ref` or `product_score`) are passed through to PostgreSQL `highlights.metadata` without requiring pipeline code changes.

@@ -1,5 +1,29 @@
 # Real livestream data and media artifacts (never commit)
 data/
+!training/src/data/
+Data_*/
+*.parquet
+*.jsonl.gz
+*.mkv
+*.mov
+*.webm
+*.mp3
+*.m4a
+*.aac
+*.srt
+*.vtt
+*.log
+*.sqlite*
+*.zip
+*.pth
+*.ckpt
+*.pkl
+*.joblib
+*.npz
+*.npy
+/training/artifacts/
+/training/experiments/
+/training/reports/
 *.mp4
 *.ts
 *.flac
@@ -15,13 +39,17 @@ CLAUDE.md
 .test-build/
 
 # Papers and large binary references
-docs/*.pdf
+docs/**/*.pdf
+docs/**/*.pptx
 
 # Secrets and local infrastructure volumes
 .env
-.env.local
-.env.*.local
-**/.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
 minio-data/
 pg-data/
 kafka-data/

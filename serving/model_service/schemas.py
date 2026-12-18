@@ -44,6 +44,8 @@ class ModelArtifactConfig(BaseModel):
     window_stride: int = Field(ge=1)
     tokenizer_or_encoder: Literal["embedded"]
     requires_word_segmentation: bool
+    onnx_extension: Literal["sentencepiece"] | None = None
+    artifact_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
     @model_validator(mode="after")
     def _validate_artifact(self) -> Self:
@@ -51,6 +53,8 @@ class ModelArtifactConfig(BaseModel):
         if (Path(self.artifact_filename).name != self.artifact_filename
                 or "\\" in self.artifact_filename or not self.artifact_filename.endswith(suffix)):
             raise ValueError("artifact_filename must be a basename matching model_format")
+        if self.onnx_extension and (self.model_format != "onnx" or not self.artifact_sha256):
+            raise ValueError("SentencePiece requires a hash-pinned ONNX artifact")
         if self.window_stride > self.window_segments:
             raise ValueError("window_stride must not exceed window_segments")
         return self
