@@ -12,6 +12,8 @@
 - [x] Implement exponential-backoff retry wrapper and provider factory in `serving/stt/factory.py`.
 
 ## Phase 2: Served AI Model Service (`serving/model_service/`)
+- [x] Verify hash before loading embedded SentencePiece ONNX and test [M9.5 development HTTP inference](../../runbooks/m95-development.md).
+- [ ] Validate optional M9.5 overlay on a running Docker stack.
 - [x] Implement `PredictRequest`, `PredictResponse`, and `HighlightPredictor` protocol in `serving/model_service/schemas.py`.
 - [x] Implement `MockHighlightPredictor` (deterministic scoring for integration tests and early infra verification).
 - [x] Implement `TorchHighlightPredictor` and optional `OnnxHighlightPredictor` adapters loading `model.pt` or `model.onnx` + `config.json` from MinIO/volume when `training/` publishes artifacts.

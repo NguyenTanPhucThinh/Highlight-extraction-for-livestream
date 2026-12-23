@@ -5,6 +5,7 @@ import unicodedata
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from hashlib import file_digest
 from math import isfinite
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
@@ -147,6 +148,11 @@ class _ArtifactHighlightPredictor(_TextHighlightPredictor):
                     raise ModelLoadError("model artifact and runtime do not match config.json")
                 if not artifact.is_file():
                     raise ModelLoadError("configured model file is missing")
+                if config.artifact_sha256:
+                    with artifact.open("rb") as stream:
+                        if file_digest(stream, "sha256").hexdigest() != config.artifact_sha256:
+                            raise ModelLoadError("model artifact SHA-256 mismatch")
+                self._onnx_extension = config.onnx_extension
                 self._segment = (word_segmenter or _word_segmenter()) if config.requires_word_segmentation else None
                 self._run = self._load(artifact)
         except ModelLoadError:
@@ -208,7 +214,15 @@ class OnnxHighlightPredictor(_ArtifactHighlightPredictor):
         import numpy as np
         import onnxruntime
 
-        session = onnxruntime.InferenceSession(str(artifact), providers=["CPUExecutionProvider"])
+        options = {}
+        if self._onnx_extension == "sentencepiece":
+            from onnxruntime_extensions import get_library_path
+
+            session_options = onnxruntime.SessionOptions()
+            session_options.intra_op_num_threads = 2
+            session_options.register_custom_ops_library(get_library_path())
+            options["sess_options"] = session_options
+        session = onnxruntime.InferenceSession(str(artifact), providers=["CPUExecutionProvider"], **options)
         inputs, outputs = session.get_inputs(), session.get_outputs()
         if (len(inputs) != 1 or inputs[0].type != "tensor(string)" or len(inputs[0].shape) != 1
                 or isinstance(inputs[0].shape[0], int)):

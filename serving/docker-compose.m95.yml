@@ -1,0 +1,30 @@
+# Optional development-only overlay; the base Compose defaults are unchanged.
+# Set M95_MODEL_DIR to an existing absolute host directory containing model.onnx
+# and its matching config.json (including artifact_sha256). No artifacts are copied.
+# From the repository root:
+# docker compose -f serving/docker-compose.yml -f serving/docker-compose.m95.yml --profile app up --build
+# This M9.5 export is not production-approved. STT remains separately configured;
+# the base default is mock, so this overlay alone is not a real-transcript demo.
+services:
+  model-service:
+    build:
+      args:
+        MODEL_RUNTIME: onnx
+    environment:
+      MODEL_INFERENCE_MODE: http
+      MODEL_ARTIFACT_URI: /models/m95/model.onnx
+    volumes:
+      - type: bind
+        source: ${M95_MODEL_DIR:?Set M95_MODEL_DIR to an existing absolute host directory containing model.onnx and config.json}
+        target: /models/m95
+        read_only: true
+        bind:
+          create_host_path: false
+
+  spark-streaming:
+    environment:
+      DEPLOYMENT_MODE: served_ai
+      MODEL_INFERENCE_MODE: http
+      MODEL_SERVICE_URL: http://model-service:8001
+      MODEL_WINDOW_SEGMENTS: '64'
+      MODEL_WINDOW_STRIDE: '32'

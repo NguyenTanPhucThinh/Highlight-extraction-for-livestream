@@ -1,4 +1,18 @@
-# Hướng dẫn gán nhãn: Highlight công dụng sản phẩm trong livestream
+# Hướng dẫn gán nhãn highlight livestream
+
+## Phiên bản 1.0 (2026-12-17): áp dụng cho đợt review mới
+
+1. Đọc từng segment cùng các câu trước và sau trong cùng live, kiểm tra video hoặc audio khi cần và có nguồn.
+2. Xác định khoảng giới thiệu hoặc bán một sản phẩm cụ thể; một sản phẩm có thể xuất hiện nhiều lần và có thể có khoảng không bán hàng.
+3. Chọn highlight có giá trị như clip độc lập và nằm trọn trong đúng một khoảng sản phẩm.
+   Ưu tiên công dụng, lợi ích, demo, nhưng chấp nhận cả so sánh, hướng dẫn hoặc nội dung bán hàng có giá trị độc lập khác.
+   Giữ nguyên segment vừa nói giá vừa demo; không tự chọn chỉ vì có từ khóa, khuyến mãi hay lời khen.
+4. Chọn index từ 0 đến hết segment cuối theo [schema 2.0](GIAO_UOC_DU_LIEU.md), kiểm tra biên và các khoảng liền nhau.
+5. Ghi nguồn, phiên bản và quyết định trên từng segment: `positive` nếu nổi bật, `negative` nếu đã kiểm tra và loại, `uncertain` nếu thiếu bằng chứng.
+   Giữ `unlabeled` cho phần chưa xem; không loại demo trực quan chỉ vì transcript thiếu thông tin.
+6. Review lại cả các khoảng cũ trong phiên bản riêng, không ghi đè quyết định gốc hoặc coi gợi ý máy là xác nhận của người.
+
+## Lịch sử: hướng dẫn 0.3 dưới đây chỉ để đối chiếu
 
 > Phiên bản 0.3 (2026-10-30). Mọi thay đổi định nghĩa phải tăng số phiên bản và ghi vào `docs/DECISIONS.md`.
 > Thay đổi so với 0.1: highlight là **đoạn nói về / demo công dụng** sản phẩm (không còn là cả đoạn giới thiệu); gán **2 mức**; **bỏ điểm 1–3**.

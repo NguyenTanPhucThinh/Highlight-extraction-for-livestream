@@ -1,5 +1,11 @@
 # Nhật ký quyết định thiết kế
 
+### 2026-12-17: Nhãn offline
+
+[Hướng dẫn 1.0](HUONG_DAN_GAN_NHAN.md) mở rộng tiêu chí 0.3 từ công dụng và demo sang nội dung có giá trị độc lập trong một khoảng sản phẩm.
+[Schema 2.0](GIAO_UOC_DU_LIEU.md) lưu cả index và giây, tách chưa review khỏi âm đã xác nhận.
+Chuyển biểu diễn không đồng nghĩa đã review theo định nghĩa mới.
+
 > **Lưu ý cập nhật (2026-12-06):** Tài liệu này lưu lịch sử quyết định giai đoạn đầu của nhóm.
 > Kiến trúc hệ thống xử lý dữ liệu lớn SE363 hiện hành (Kafka + Spark Structured Streaming + Commercial STT + Served AI + FFmpeg Cutter) được chuẩn hóa tại [docs/README.md](README.md) và chuỗi ADR trong [docs/decisions/](decisions/README.md).
 

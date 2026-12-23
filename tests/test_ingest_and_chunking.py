@@ -979,6 +979,20 @@ else:
 def install_media_shim(tmp_path, monkeypatch, executable, code):
     shim = tmp_path / executable
     shim.write_text(f"#!/usr/bin/env python3\n{code}", encoding="utf-8")
+    if os.name == "nt":
+        # CreateProcess does not resolve extensionless shebang scripts on PATH.
+        # Launch the same shim as a real child so timeout/cleanup tests still apply.
+        import sys
+
+        original_popen = subprocess.Popen
+
+        def launch(args, *positional, **kwargs):
+            if isinstance(args, (list, tuple)) and args[0] == executable:
+                args = [sys.executable, str(shim), *args[1:]]
+            return original_popen(args, *positional, **kwargs)
+
+        monkeypatch.setattr(subprocess, "Popen", launch)
+        return
     shim.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
 

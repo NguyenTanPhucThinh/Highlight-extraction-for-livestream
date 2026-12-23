@@ -45,6 +45,11 @@ jobs:
             pip install -r serving/requirements-dev.txt
           fi
 
+      - name: Install offline training test dependencies (CPU only)
+        run: |
+          python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.9.1
+          python3 -m pip install numpy psutil pyarrow==26.0.1 transformers==4.49.0 safetensors==0.5.3
+
       - name: Verify Python syntax compilation
         run: |
           targets=(scripts tests crawler)
