@@ -103,7 +103,7 @@ def get_consumer_lag_total(settings: Settings, timeout_sec: float = 1.0) -> int 
 
 
 def deployed_consumer_groups(settings: Settings) -> tuple[tuple[str, str], ...]:
-    """Consumer groups whose committed offsets the runtime pipeline actually advances."""
+    """Return the Phase 1 consumer group subset tracked for lag until Phases 2-4 define their committed groups."""
     return (
         ("clip-cutter", settings.kafka_topic_highlights_ready),
         ("vlm-worker", settings.kafka_topic_clips_cut),
@@ -190,7 +190,8 @@ def create_consumer(
 
 def publish_event(producer: Any, topic: str, key: str, event: KafkaEventBase, *, flush: bool = False) -> bytes:
     """Enqueue UTF-8 JSON, optionally waiting for broker delivery of this event."""
-    value = event.model_dump_json().encode("utf-8")
+    validated = type(event).model_validate(event.model_dump(mode="python", warnings="error"))
+    value = validated.model_dump_json().encode("utf-8")
     if len(value) > MAX_EVENT_BYTES:
         raise ValueError(f"event exceeds the {MAX_EVENT_BYTES // 1024} KiB claim-check limit")
 

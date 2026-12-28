@@ -361,8 +361,11 @@ def make_highlight_id(session_id: str | UUID, start_sec: float, end_sec: float) 
         raise ValueError("start_sec must be non-negative")
     if end_sec <= start_sec:
         raise ValueError("end_sec must exceed start_sec")
-    start_ms = int(round(start_sec * 1000))
-    end_ms = int(round(end_sec * 1000))
+    try:
+        start_ms = int(round(start_sec * 1000))
+        end_ms = int(round(end_sec * 1000))
+    except (OverflowError, ValueError) as exc:
+        raise ValueError("highlight timestamp cannot be represented in milliseconds") from exc
     return str(uuid5(NAMESPACE_URL, f"highlight:{session_key}:{start_ms}:{end_ms}"))
 
 
