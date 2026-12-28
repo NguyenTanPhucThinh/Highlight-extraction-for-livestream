@@ -16,7 +16,7 @@ WsStatusLiteral = Literal["CONNECTED", "DEGRADED", "REPLAY", "DISCONNECTED"]
 ExpansionModeLiteral = Literal["learned", "fixed"]
 
 
-class ShoppingSnapshot(BaseModel):
+class ActiveShoppingSnapshot(BaseModel):
     """The latest pinned OecLiveShoppingEvent captured in collector memory."""
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
@@ -57,7 +57,7 @@ class SegmentMetadata(BaseModel):
     video_ts_uri: S3Reference
     frames_tar_uri: S3Reference
     events_jsonl_uri: S3Reference
-    active_shopping_snapshot: ShoppingSnapshot | None = None
+    active_shopping_snapshot: ActiveShoppingSnapshot | None = None
     frames_5s: list[Frame5sSummary] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -121,7 +121,7 @@ class MediaSegmentEvent(KafkaEventBase):
     audio_flac_uri: S3Reference
     frames_tar_uri: S3Reference
     events_jsonl_uri: S3Reference
-    active_shopping_snapshot: ShoppingSnapshot | None = None
+    active_shopping_snapshot: ActiveShoppingSnapshot | None = None
     frames_5s: list[Frame5sSummary] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -198,7 +198,7 @@ class HighlightSeedEvent(KafkaEventBase):
         return self
 
 
-class HighlightSegment(BaseModel):
+class HighlightSegmentRef(BaseModel):
     """One MPEG-TS segment covering part of an expanded highlight."""
 
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
@@ -230,8 +230,8 @@ class HighlightItem(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)
     expansion_mode: ExpansionModeLiteral
     head_version: str = Field(min_length=1)
-    active_shopping_snapshot_at_start: ShoppingSnapshot | None = None
-    segments: list[HighlightSegment] = Field(default_factory=list)
+    active_shopping_snapshot_at_start: ActiveShoppingSnapshot | None = None
+    segments: list[HighlightSegmentRef] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _interval(self) -> Self:
@@ -274,7 +274,7 @@ class ClipCutEvent(KafkaEventBase):
     seed_sec: Seconds
     clip_minio_uri: S3Reference
     features_uri: S3Reference
-    active_shopping_snapshot_at_start: ShoppingSnapshot | None = None
+    active_shopping_snapshot_at_start: ActiveShoppingSnapshot | None = None
     frames_tar_uris: list[S3Reference] = Field(default_factory=list)
     events_jsonl_uris: list[S3Reference] = Field(default_factory=list)
 
