@@ -1,24 +1,14 @@
-# Execution Checklist: Spark Structured Streaming Pipeline
+# Execution Checklist: Spark Stateless Fan-Out & Stateful Pipeline 1 + 2 (`O(1)`)
 
 > **Specification:** [spec.md](./spec.md)
-> **Status:** Completed
+> **Status:** Pending (Phase 4 of Refactor)
 
 ---
 
-## Phase 1: Pure Stream Logic & Deduplication
-- [x] Implement global offset alignment and overlap midpoint deduplication in `serving/spark/transcript_merger.py`.
-- [x] Implement sliding-window aggregation, safe-to-finalize frontier (`F - end_sec > CLIP_MERGE_GAP_SEC`), deterministic UUIDv5 `highlight_id`, and interval consolidation (`CLIP_MERGE_GAP_SEC`, `CLIP_MIN_DURATION_SEC`) in `serving/spark/interval_decoder.py`.
-- [x] Write deterministic unit tests for cross-chunk seam deduplication and interval merging.
-
-## Phase 2: Spark Streaming Job & Sinks
-- [x] Implement `serving/spark/streaming_job.py` reading `livestream.audio.chunks` from Kafka.
-- [x] Implement `Iterator Pandas UDF` calling `STTProvider` (never importing vendor SDKs directly).
-- [x] Implement `applyInPandasWithState` stateful per-`job_id` segment buffer, frontier tracking, and prefix eviction calling `model-service` (with optional `embedded_ai` benchmark switch).
-- [x] Implement `foreachBatch` sinks: MinIO (`transcripts/`, `analytics/metrics/`), PostgreSQL idempotent upserts (`highlights` keyed by UUIDv5 `id`, `jobs.highlights_finalized` on `is_final_batch`), incremental Kafka `livestream.highlights.ready` (`batch_seq`, `is_final_batch`), and `livestream.pipeline.dlq`.
-- [x] Register `StreamingQueryListener` to log `spark_microbatch` durations and Kafka input counts into `pipeline_metrics`.
-
-## Phase 3: Tests & Verification
-- [x] Verify PySpark local mode with `MockSTTProvider` and mock `model-service` in Docker.
-- [x] Verify checkpoint recovery and zero duplicate rows under simulated batch replay.
-- [x] Mount the same checkpoint volume on the Docker worker and streaming driver for durable state-store recovery.
-- [x] Run `python3 scripts/check_guardrails.py` and `pytest`.
+- [ ] Implement Tier 0B micro-batch worker consuming `livestream.media.segments` (`session_id:seg_bucket`), running STT + hallucination filter + 2s midpoint dedup and `POST /v1/encode`, emitting `livestream.frames.ready` (`session_id`, carrying `segment_metadata` on both modalities and `"DEGRADED"` tombstones on DLQ).
+- [ ] Enable Spark RocksDB State Store config and define serializable `SessionStreamState` (`img_sum`, `img_count`, `df_count`, causal z-score stats, `open_run`, `pending_seeds`, `last_emitted_end_sec`, bounded hot buffer) with `SEGMENT_JOIN_TIMEOUT_SEC=30`.
+- [ ] Implement batched `POST /v1/model2/predict` (keep-alive pool, bounded timeout) and stateful `group_runs(gap=2, shortest=3, longest=12)` choosing last frame as `seed_frame`, emitting `livestream.highlights.seeds`.
+- [ ] Implement `+195s` lookahead gate (sequential per-frame snapshot at exact `frame == seed + 37`) calling `POST /v1/expand` with `total_frames` and pruned local-vocab `running_df_counts` (fallback `[-60s, +120s]` on error), chronological `finish(20..300s)` (excluding `DROPPED_SHORT`/`SKIPPED_COVERED` from `total_highlights_emitted`), and ring-buffer eviction (`earliest_active - 35`).
+- [ ] Persist `timeline_frames_5s`, `highlight_seeds`, `highlights`, `pipeline_metrics`, MinIO Parquet analytics, and emit `livestream.highlights.ready` (forwarding `active_shopping_snapshot_at_start` and always ending with `is_final_batch = true`).
+- [ ] Verify streaming vs. batch equivalence for `group_runs` (across random splits), out-of-order recovery, checkpoint replay, zero-highlight finalization, and bounded memory over a simulated 3-hour session.
+- [ ] Run `test_spark_stream_logic.py`, Spark runtime check, `check_guardrails.py`, and `pytest`.

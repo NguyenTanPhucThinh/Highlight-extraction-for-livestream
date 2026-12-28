@@ -1,26 +1,15 @@
-# Execution Checklist: Commercial STT Adapters & Served AI Model Service
+# Execution Checklist: STT, Feature Encoder, `model2`, `O(1)` Expansion & VLM Adapters
 
 > **Specification:** [spec.md](./spec.md)
-> **Status:** Completed
+> **Status:** Pending (Phase 3 of Refactor)
 
 ---
 
-## Phase 1: STT Provider Layer (`serving/stt/`)
-- [x] Implement Pydantic models and `STTProvider` protocol in `serving/stt/contracts.py`.
-- [x] Implement word-to-segment grouping helper in `serving/stt/grouping.py`.
-- [x] Implement `MockSTTProvider`, `DeepgramSTTProvider` (primary), plus optional `GoogleSTTProvider` and `AzureSTTProvider` inside `serving/stt/providers/`.
-- [x] Implement exponential-backoff retry wrapper and provider factory in `serving/stt/factory.py`.
-
-## Phase 2: Served AI Model Service (`serving/model_service/`)
-- [x] Verify hash before loading embedded SentencePiece ONNX and test [M9.5 development HTTP inference](../../runbooks/m95-development.md).
-- [ ] Validate optional M9.5 overlay on a running Docker stack.
-- [x] Implement `PredictRequest`, `PredictResponse`, and `HighlightPredictor` protocol in `serving/model_service/schemas.py`.
-- [x] Implement `MockHighlightPredictor` (deterministic scoring for integration tests and early infra verification).
-- [x] Implement `TorchHighlightPredictor` and optional `OnnxHighlightPredictor` adapters loading `model.pt` or `model.onnx` + `config.json` from MinIO/volume when `training/` publishes artifacts.
-- [x] Implement FastAPI service (`GET /health`, `POST /v1/predict`) with `inference_latency_ms` instrumentation.
-
-## Phase 3: Tests & Verification
-- [x] Unit test word-to-segment grouping, retry handling on mocked `429`/`503` responses, and `DeepgramSTTProvider` response parsing.
-- [x] Unit test `POST /v1/predict` contract validation and score bounds `[0.0, 1.0]`.
-- [x] Verify mock STT cues clear the default five-second clip minimum through the real interval decoder.
-- [x] Run `python3 scripts/check_guardrails.py` and `pytest`.
+- [ ] Implement shared STT Hallucination Filter (empty/punct, repeated loops, promo blocklist) in `serving/stt/`.
+- [ ] Update `STTRequest` (`session_id`, `segment_index`, `audio_bytes`, `mime_type`, `language`) and preserve `MockSTTProvider` determinism.
+- [ ] Implement `POST /v1/encode` writing `features/<session_id>/frames_<from>_<to>.parquet` (`frame_index`, `has_image`, `image_vector` `float16[768]`, `audio_vector`) + mock mode.
+- [ ] Implement `POST /v1/model2/predict` (batched micro-batch scoring + missing-modality flags including dual-chat dropout) + mock mode.
+- [ ] Implement `POST /v1/expand` using exact `HUONG_DAN.md` reference math + `O(1)` running stats (`running_img_mean`, explicit `total_frames`, pruned local-vocab `running_df_counts`), strict `expansion_head.json` startup validation, and `[-60s, +120s]` fallback.
+- [ ] Implement `VLMProvider` (`mock`, `gemini`, `openai_compatible`) isolated under `serving/vlm_worker/providers/`.
+- [ ] Test all `HUONG_DAN.md` simulated expansion cases, `O(1)` vs. full-history numerical equivalence, fallback triggers, and bad manifest HTTP `503`.
+- [ ] Run `python3 scripts/check_guardrails.py` and `pytest`.

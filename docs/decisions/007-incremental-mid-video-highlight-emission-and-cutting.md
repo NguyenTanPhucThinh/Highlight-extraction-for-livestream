@@ -1,7 +1,8 @@
 # ADR-007: Incremental Mid-Video Highlight Emission and Clip Cutting
 
-> **Status:** Accepted
+> **Status:** Superseded by [ADR-009](009-auto-monitored-tiktok-live-and-replay-ingestion.md) and [ADR-010](010-multi-scale-nucleus-expansion-and-product-extraction.md)
 > **Date:** 2026-12-07
+> **Note:** Incremental mid-stream emission and deterministic UUIDv5 highlight IDs are retained in spirit, but the transcript-only `W=64` frontier is replaced by the 5s nucleus detector and 60-100s observation lookahead architecture.
 
 ---
 

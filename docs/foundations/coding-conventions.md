@@ -7,63 +7,63 @@
 
 ## 1. Architectural Invariants
 
-1. **Claim-Check Media Rule:**
-   - Never serialize raw video bytes, raw PCM/FLAC audio buffers, or base64 media payloads inside Kafka messages.
-   - Store media blobs in MinIO and pass only metadata plus `s3://` or object key URIs in Kafka events.
+1. **Claim-Check Media & Vector Rule:**
+   - Never serialize raw video bytes, `.ts` segments, raw PCM/FLAC audio, JPEG frames, `image_vector` arrays, or base64 media payloads inside Kafka messages.
+   - Store media and vector Parquet blobs in MinIO and pass only metadata, anonymous 5-second counts, and `s3://` URIs in Kafka events.
 
-2. **Zero-Edit Clip Cutting Rule:**
-   - The clip cutter (`serving/cutter/`) must extract highlight clips without visual or audio transformations.
-   - Never apply FFmpeg filters (`-vf`, `-af`, `drawtext`, `subtitles`, `crop`, `scale`, `overlay`, `loudnorm`).
-   - Use `-c copy -movflags +faststart` by default, and use accurate-seek plain re-encode (`-c:v libx264 -c:a aac`) strictly as a boundary accuracy fallback when keyframe snap exceeds `CLIP_MAX_KEYFRAME_SNAP_SEC`.
+2. **Privacy-Clean Chat Counters in Kafka:**
+   - Never publish TikTok viewer usernames, nicknames, or user IDs into Kafka topics.
+   - Publish aggregated anonymous counts per 5-second frame only.
 
-3. **Pluggable STT Provider Boundary:**
-   - Only modules inside `serving/stt/providers/` may import commercial STT SDKs (`deepgram`, `google.cloud.speech`, `azure.cognitiveservices.speech`).
-   - All pipeline stages (`serving/spark/`, `serving/api/`) must interact exclusively through the `STTProvider` protocol defined in `docs/contracts/stt-provider-contract.md`.
+3. **Zero-Edit Clip Cutting & Filter-Free Thumbnails:**
+   - `serving/cutter/` must extract clips strictly without visual or audio filters (`-vf`, `-af`, `-filter_complex`, `drawtext`, `subtitles=`, `crop=`, `scale=`, `overlay=`, `setpts=`, `loudnorm`).
+   - Use FFmpeg `concat` demuxer with `-c copy -avoid_negative_ts make_zero -movflags +faststart` by default, and filter-free plain re-encode (`libx264`/`aac`) only when keyframe drift exceeds `CLIP_MAX_KEYFRAME_SNAP_SEC`.
+   - Extract keyframe and product thumbnail JPEGs directly from `seg_XXXXX_frames.tar` using Python `tarfile` (zero FFmpeg filter usage).
 
-4. **Model-Agnostic Serving Boundary:**
-   - Never import training notebooks, dataset builders, or Label Studio utilities from `training/` or `labeling/` inside `serving/`.
-   - `serving/spark/` invokes the self-trained highlight model strictly via `docs/contracts/model-inference-contract.md` (`POST /v1/predict` in Served AI mode, or the shared predictor interface during benchmark comparisons).
+4. **Checkpoint-Consistent Stateful Discipline (ADR-011):**
+   - Keep mutable streaming counters (`img_sum`, `img_count`, `df_count`, `open_run`, `pending_seeds`) inside Spark checkpointed RocksDB state; never treat an external cache as the primary store for mutable streaming counters.
+   - Coordinate multi-replica collectors via PostgreSQL `SELECT ... FOR UPDATE SKIP LOCKED` leasing.
 
-5. **External Module Preservation:**
-   - Keep `crawler/` and `labeling/` completely decoupled from `serving/`.
-   - Preserve compatibility with `data/labels/<live_id>.json` and `data/transcripts/<live_id>.jsonl` formats defined in `docs/GIAO_UOC_DU_LIEU.md`.
+5. **Provider & Boundary Isolation:**
+   - Only `serving/stt/providers/` may import commercial STT vendor SDKs (`deepgram`, `assemblyai`, `google.cloud.speech`, `azure.cognitiveservices.speech`).
+   - Only `serving/vlm_worker/providers/` may import external VLM SDKs.
+   - Never import `training/`, `crawler/`, or `labeling/` internals inside `serving/`.
+   - Share the exact reference math (`group_runs`, `frame_words`, `relevance`, `expand`, `finish`) between `training/` and `serving/` without drifting copies.
+   - Apply the shared STT Hallucination Filter consistently between `training/` and `serving/` so session TF-IDF distributions stay aligned.
 
-6. **Secret & Privacy Safety:**
-   - Never commit `.env`, API keys, cloud credentials, real TikTok room URLs, or raw livestream `.mp4`/`.jsonl` datasets.
-   - Read all configuration from validated settings objects sourced from environment variables.
+6. **Secret & Data Hygiene:**
+   - Never commit `.env`, API keys (`DEEPGRAM_API_KEY`, `SIGN_API_KEY`, `VLM_API_KEY`), TikTok cookies (`TIKTOK_SESSIONID`), raw media, Parquet vectors, or real streamer/shop identifiers.
+   - Use opaque lowercase UUIDs for `<session_id>`, `<highlight_id>`, and `<clip_id>` in MinIO keys.
 
 ---
 
 ## 2. Directory & Code Style Standards
 
-### Python (`serving/api/`, `serving/ingest/`, `serving/spark/`, `serving/stt/`, `serving/model_service/`, `serving/cutter/`)
-- **Python Version:** 3.11+ (matching Spark/PySpark compatibility in Docker images while supporting local 3.11+ tooling).
-- **Typing & Validation:** Use Pydantic v2 models at every API, Kafka, STT, and Model Service boundary; avoid untyped `dict` passing across module boundaries.
-- **Formatting & Linting:** 4-space indentation, UTF-8, LF line endings (`.editorconfig`), and clean docstrings on public classes/functions.
-- **Idempotency:** Every Kafka consumer and Spark `foreachBatch` sink must tolerate duplicate delivery without creating duplicate `highlights`, `clips`, or `transcript_segments` rows.
+### Python (`serving/collector/`, `serving/stt/`, `serving/model_service/`, `serving/spark/`, `serving/cutter/`, `serving/vlm_worker/`, `serving/api/`, `serving/common/`)
+- **Python Version:** 3.11+ with Pydantic v2 DTOs at every service, Kafka, STT, VLM, and HTTP boundary.
+- **Formatting:** 4-space indentation, UTF-8, LF line endings (`.editorconfig`), docstrings on public classes/functions.
+- **Idempotency:** All consumers and Spark sinks tolerate replay without creating duplicate rows or retracting already-emitted clips.
 
 ### Frontend (`serving/web/`)
 - **Stack:** React 19 + Vite + TypeScript (strict) + Tailwind CSS + shadcn/ui + Recharts.
-- **Routing & Modules:** Organize domain features under `src/features/` (`upload`, `jobs`, `highlights`, `telemetry`) and keep reusable primitives in `src/components/ui/`.
-- **Boundary Validation:** Validate all REST and SSE JSON responses against typed schemas; never use raw `any` at API boundaries.
-- **Page Complexity:** Keep page components under 300 lines by decomposing panels into focused components and hooks.
+- **Modules:** Organize features under `src/features/` (`channels`, `sessions`, `clips`, `telemetry`) and primitives under `src/shared/ui/`.
+- **Complexity:** Keep page components under 300 lines; validate all REST/SSE payloads against typed schemas.
 
 ### Markdown Documentation
-- Avoid em dashes (Unicode `U+2014`); use plain hyphens (`-`).
-- Write one complete sentence per physical line in prose paragraphs for clean Git diffs.
+- Avoid em dashes (`U+2014`); use plain hyphens (`-`).
+- Write one complete sentence per physical line in prose paragraphs.
+- Keep relative Markdown links valid (`scripts/check_guardrails.py` enforces this).
 
 ---
 
 ## 3. Mandatory Verification Checklist (DoD)
-
-Every pull request must pass automated guardrails and unit checks with exit code 0:
 
 ```bash
 python3 -m unittest scripts/test_check_guardrails.py
 python3 scripts/check_guardrails.py
 ```
 
-Once application code is implemented in `serving/`, also require:
+During and after the v2 code refactor phases, also require:
 
 ```bash
 pytest

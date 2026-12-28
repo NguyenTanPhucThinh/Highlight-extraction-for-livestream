@@ -1,7 +1,8 @@
 # ADR-004: Served AI Model Microservice Decoupled from Training
 
-> **Status:** Accepted
+> **Status:** Superseded by [ADR-010](010-multi-scale-nucleus-expansion-and-product-extraction.md)
 > **Date:** 2026-12-06
+> **Note:** The single-endpoint `POST /v1/predict` contract is replaced by the three-stage Served AI contract (`/v1/nucleus/predict`, `/v1/expansion/predict`, `/v1/product/extract`).
 
 ---
 

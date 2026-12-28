@@ -1,80 +1,75 @@
 # Big Data Streaming Pipeline Mechanics
 
 > **Layer:** Layer 1 - Foundations
-> **Audience:** Pipeline engineers implementing `serving/ingest/`, `serving/spark/`, and `serving/cutter/`
+> **Audience:** Pipeline engineers implementing `serving/collector/`, `serving/spark/`, `serving/model_service/`, `serving/cutter/`, and `serving/vlm_worker/`
 
 ---
 
-## 1. Why Streaming Chunk Architecture Fits Recorded Multi-Video Parallelism
+## 1. Stateless vs. Stateful Partitioning Duality
 
-Even though all input files are recorded livestream videos rather than live RTMP feeds, processing multiple 1-to-4-hour videos concurrently presents real **Volume**, **Velocity** (burst multi-file uploads), and **Concurrency** challenges.
-A naive sequential worker per video leaves CPU/API capacity idle on single-file bottlenecks and fails to scale across nodes.
+Mixing heavy stateless encoders with ordered stateful sequence logic under a single Kafka partition key creates severe bottlenecks.
+This pipeline explicitly separates them across Kafka topic boundaries:
 
-By splitting every uploaded video into overlapping 30-to-60-second audio chunks and streaming those chunk events through Kafka into Spark Structured Streaming:
-1. **Parallel Chunk Distribution:** Ten concurrent 2-hour videos expand into 2,400 independent 30-second chunks distributed across Kafka partitions rather than blocking behind 10 coarse file locks.
-2. **Backpressure & Fault Isolation:** Spark checkpoints Kafka offsets per micro-batch, isolates slow external STT calls with bounded concurrency, and routes poison chunks to a Dead-Letter Queue (`livestream.pipeline.dlq`).
-3. **Stateful Temporal Reasoning:** Spark Structured Streaming maintains cross-chunk context windows so highlight classification never loses sentence context at 30-second boundaries.
-4. **Authentic SE363 Architecture:** Kafka and Spark Structured Streaming perform real distributed scheduling, windowing, deduplication, and sink aggregation rather than acting as thin wrappers around an offline script.
-
----
-
-## 2. Claim-Check Messaging Pattern
-
-Kafka messages are restricted to lightweight JSON metadata (under 4 KB per message).
-Raw `.mp4` videos and `.flac`/`.wav` audio chunks reside exclusively in MinIO (`highlight-lake` bucket).
-
-```text
-Browser --(presigned PUT video.mp4)--> MinIO
-Upload API --(HEAD verify + claim-check URI)--> Kafka (video.uploaded)
-Ingest Worker ──(read video, put chunk_i.flac)──> MinIO ──(chunk URI + offsets)──> Kafka (audio.chunks)
-Spark Streaming ──(read chunk_i.flac)──> STT + Model Service ──> Postgres + MinIO + Kafka (highlights.ready)
-Cutter Worker ──(read video.mp4, put clip_k.mp4)──> MinIO ──> Postgres + Kafka (clips.ready)
-```
+| Workload Type | Stages | Partition Key | Why |
+| :--- | :--- | :--- | :--- |
+| **Stateless (max horizontal fan-out)** | STT + Hallucination Filter, SigLIP `/v1/encode`, FFmpeg Cutter, Async VLM Worker | `session_id:seg_bucket` or `clip_id` | Even one 4-hour livestream fans out across multiple parallel workers for heavy CPU/GPU/API work |
+| **Stateful (strict temporal order)** | Online z-score, `img_sum`/`df_count` running stats, `model2` causal sequence, `group_runs`, `+195s` lookahead, `finish()` | `session_id` | Guarantees deterministic ordering, exact `O(1)` running statistics, and replay-safe checkpoint recovery |
 
 ---
 
-## 3. Spark Structured Streaming Execution Flow
+## 2. Scaling Pipeline 2 from `O(N^2)` to `O(1)` (Mathematically Identical)
 
-### Stage A: Kafka Source & Micro-Batch Ingestion
-- **Source:** Subscribe to `livestream.audio.chunks` (`startingOffsets = latest` in steady state, checkpointed to `SPARK_CHECKPOINT_DIR`).
-- **Keying:** Partition key is `job_id` or `(job_id, chunk_index % partition_bucket)` depending on ordering vs. throughput mode.
-- **Trigger:** Configurable micro-batch trigger (`processingTime = "5 seconds"` default) with `maxOffsetsPerTrigger` throttling so external STT rate limits and laptop CPU are never overwhelmed.
+The reference prototype in `highlight-expansion/HUONG_DAN.md` reads **all session frames `0..end`** on every highlight call to compute:
+- `image[:end].mean(0)` (background subtraction so SigLIP compares products rather than the same room/host), and
+- `tfidf(grams[:end])` (dense matrix over the entire broadcast; ~115 MB per call on a 4-hour live = 2,880 frames).
 
-### Stage B: Batched Served AI Invocation (`mapPartitions` / `Iterator Pandas UDF`)
-1. Within each Spark partition, an `Iterator Pandas UDF` downloads the batch of audio chunks from MinIO using pooled HTTP/S3 connections.
-2. Each chunk is sent asynchronously (bounded semaphore) to the configured `STTProvider` (in-process `STTProvider.transcribe()` adapter calling commercial vendor HTTP APIs or local `MockSTTProvider`).
-3. Returned word/segment timestamps are shifted from chunk-local seconds (`[0, chunk_duration]`) to global video seconds (`chunk_start_sec + local_sec`).
-4. Overlap deduplication trims duplicate words/segments falling in the leading overlap tail of `chunk_index > 0` using deterministic midpoint/time-boundary rules defined in [`docs/specs/video-chunking-and-cutting.md`](../specs/video-chunking-and-cutting.md).
+To eliminate S3 read amplification and RAM spikes while preserving **bit-for-bit identical math (`IoU = 0.81`)**, Spark maintains two lightweight **sufficient statistics** inside per-session checkpointed RocksDB state:
 
-### Stage C: Stateful Cross-Chunk Context Windowing & Safe-to-Finalize Frontier
-- Highlight narratives in Vietnamese sales livestreams commonly span 20 to 90 seconds across adjacent 30-second audio chunks.
-- Spark groups deduplicated transcript segments by `job_id` using `applyInPandasWithState` (or `mapGroupsWithState`) ordered by `global_start_sec` with an event-time watermark.
-- Whenever contiguous coverage advances enough to close sliding context windows (`W = 64` segments, `stride = 32` segments) - or when all chunks `0..total_chunks-1` including `is_last_chunk = true` arrive - Spark sends batched windows to `model-service` (`POST /v1/predict`) and averages overlapping window probabilities `p_mean(s)`.
-- Let `F` (`finalized_until_sec`) denote the end timestamp of the last segment whose covering windows have all been scored (or `duration_sec` once all chunks complete).
-- Merged highlight intervals `[start_sec, end_sec]` (`duration >= CLIP_MIN_DURATION_SEC`) are emitted immediately mid-video once `F - end_sec > CLIP_MERGE_GAP_SEC`, guaranteeing no future chunk can merge into them.
-- Trailing open intervals within `CLIP_MERGE_GAP_SEC` of `F` remain in Spark state until `F` advances or the final chunk completes; finalized segments strictly prior to the active window overlap tail and trailing open interval are evicted from state to bound memory.
+1. **Exact Running Image Mean in `O(1)` (3 KB/session):**
+   - Maintain `img_sum: float32[768]` and `img_count: int`.
+   - On each new valid frame `v_k`: `img_sum += v_k; img_count += 1`.
+   - When a seed resolves at `end = seed + 37`: `global_img_mean = img_sum / max(1, img_count)` equals `image[:end].mean(0)`.
+   - `/v1/expand` fetches **only the local ~70-frame slice `[first - 9, end)`** (~105 KB instead of ~4.5 MB).
 
-### Stage D: Multi-Sink Output (`foreachBatch`)
-Using idempotent writes inside `foreachBatch`:
-1. **MinIO Transcript & Analytics Sink:** Persist chunk transcripts (`transcripts/{job_id}.jsonl` / Parquet) and streaming performance metrics (`analytics/metrics/date=YYYY-MM-DD/*.parquet`).
-2. **PostgreSQL Sink:** Upsert `transcript_segments`, `highlights` (keyed by deterministic UUIDv5 `id` from `(job_id, start_ms, end_ms)`), and `pipeline_metrics` rows to guarantee exactly-once state under Spark retries; when committing `is_final_batch = true`, update `jobs.highlights_finalized = TRUE`, `jobs.expected_clips`, and transition `jobs.status = 'CUTTING'`.
-3. **Kafka Event Sink:** Emit incremental `livestream.highlights.ready` batches (with monotonic `batch_seq` and `is_final_batch`, including an empty-highlights final sentinel on zero-highlight videos or empty tails) so FFmpeg cutter workers immediately cut mid-video clips while `jobs.status` remains `'STREAMING'`.
+2. **Exact Running Session TF-IDF in `O(1)` (~500x Less RAM):**
+   - Maintain `df_count: dict[str, int]` (frame document frequency for unigrams and bigrams) and `total_frames: int` (< 1 MB/session).
+   - Because `word_same` and `word_cut` for `[first, last)` only read frames inside `[first - 9, end)` (~70 frames), filter `kept = {g : 4 <= df_count[g] <= 0.25 * end}` and construct the TF-IDF matrix **strictly for those ~70 frames and their active vocabulary** (~300-600 columns = **< 200 KB**), weighted by `log(end / df_count[g])`.
+   - Exact equivalence to `HUONG_DAN.md`, cutting memory ~500x and CPU latency from ~70 ms to ~5-10 ms independent of livestream length (10 min or 10 hours).
+
+3. **Bounded Hot Ring-Buffer Eviction:**
+   - Because `cut[first]` reads `9` frames before `first = seed - 24`, the oldest frame any pending seed requires is **`seed - 33`**.
+   - Evict hot per-frame entries strictly older than `min(open_run_start, earliest_pending_seed, current_frame) - 35` (~175s before oldest pending seed, **~0.5-1.5 MB/session**).
+   - Cold embeddings and transcripts remain durably in MinIO Parquet (`features/<session_id>/`).
 
 ---
 
-## 4. Handling Out-of-Order Chunks & Partial Failures
+## 3. Checkpoint-Consistent State & Durable Feature Store
 
-- **Out-of-Order Chunk Arrival:** Because `livestream.audio.chunks` can span multiple partitions when maximizing throughput across concurrent videos, chunks for the same `job_id` may finish STT out of sequence.
-- **Deterministic State Assembly:** Stateful grouping buffers transcribed segments keyed by `chunk_index` until contiguous coverage up to the active window frontier (or job completion timeout) is reached.
-- **Chunk Retry & DLQ:** Transient STT timeouts (`429` / `503`) retry with exponential backoff + jitter inside the UDF; chunks exceeding `STT_MAX_RETRIES` emit an error event to `livestream.pipeline.dlq` and mark the chunk `FAILED` in PostgreSQL without crashing the entire Spark Streaming query.
+Per [ADR-011](../decisions/011-spark-state-and-minio-feature-store-over-redis.md):
+- **Split-Brain Prevention:** Keeping mutable counters (`img_sum`, `df_count`, `open_run`, `pending_seeds`) inside Spark RocksDB checkpointed state guarantees atomic consistency with Kafka offsets on crash recovery and replay, avoiding double-counting.
+- **Durable Feature Store:** Storing immutable embeddings and transcripts in MinIO Parquet guarantees pending seeds never lose frames under memory pressure.
 
 ---
 
-## 5. Scalability Analysis (SE363 Defense Reference)
+## 4. End-to-End Micro-Batch Execution Flow
 
-| Bottleneck Under Scale-Up | Mitigation in This Architecture |
-| :--- | :--- |
-| **High upload concurrency (100+ parallel videos)** | MinIO distributed object store + horizontally scaled Ingest Splitter consumer group |
-| **STT API latency / throughput wall** | Partitioned `livestream.audio.chunks` + Spark `maxOffsetsPerTrigger` + parallel `mapPartitions` HTTP pools |
-| **Self-trained model inference contention** | Stateless `model-service` replicas behind load balancer (CPU or GPU nodes) decoupled from Spark executor JVM/RAM |
-| **Clip cutting CPU saturation** | Stream-copy (`-c copy`) performs I/O-bound remuxing (~0.2s/clip) across horizontally scaled Cutter workers |
+1. **Tier 0A (`livestream.media.segments`):** Collector closes a 10s `.ts` segment, probes exact bounds via `ffprobe`, aligns Webcast events via `timestamp_iso - recording.started_at`, updates in-memory `active_shopping_snapshot`, uploads `.ts`, overlapped `.flac`, 5s frame `_frames.tar` (`IMAGES_PER_FRAME=1`), and `.jsonl`, and publishes anonymous 5s chat counts plus `active_shopping_snapshot` keyed by `session_id:seg_bucket`.
+2. **Tier 0B (`livestream.frames.ready`):** Stateless workers run `STTProvider` + shared **STT Hallucination Filter** + 2s midpoint overlap dedup (writing `segments_<k>.jsonl`) and call batched `POST /v1/encode` (writing `frames_<from>_<to>.parquet` `float16[768]`), re-keying lightweight references plus `segment_metadata` (on both `stt` and `encode`) by `session_id`.
+   On permanent segment failure (DLQ), Tier 0B emits a `"status": "DEGRADED"` tombstone so Spark never deadlocks.
+3. **Tier 1 - Pipeline 1 (`livestream.highlights.seeds`):** Spark `applyInPandasWithState` (RocksDB) advances frames sequentially by `frame_index`, updates causal z-score, `img_sum`, `df_count`, calls batched `POST /v1/model2/predict` (micro-batch batching, HTTP keep-alive, bounded timeouts, missing-chat flags during `DEVICE_BLOCKED`), runs stateful `group_runs(gap=2, shortest=3, longest=12)`, selects the **last frame** as `seed_frame`, persists `highlight_seeds`, and emits `livestream.highlights.seeds`.
+4. **Tier 2 - Pipeline 2 (`livestream.highlights.ready` -> `livestream.clips.cut`):**
+   - When `finalized_until_sec >= seed_sec + 195.0` (or `is_final_segment=true`), Spark snapshots `img_sum`/`df_count` at exact `frame == seed + 37` and calls `POST /v1/expand` with `total_frames` (`end`) and `running_df_counts` pruned strictly to the local slice `[max(0, first - 9), end)` vocabulary (auto-fallback to `[-60s, +120s]` if `mode="fixed"`, `>20%` missing images, or HTTP error).
+   - Applies chronological `finish(min_sec=20, max_sec=300)` without merging adjacent bursts by time (excluding `DROPPED_SHORT`/`SKIPPED_COVERED` from `total_highlights_emitted`), assigns UUIDv5 `highlight_id`, emits `livestream.highlights.ready` with covering `.ts` `segment_uris` and `active_shopping_snapshot_at_start` (always emitting an `is_final_batch=true` sentinel).
+   - `serving/cutter/` concatenates `.ts` segments with zero-edit FFmpeg `-c copy` (~0.3s/clip), saves `clip.mp4`, persists `clips` (`cut_status='READY'`, `vlm_status='PENDING'`), and emits `livestream.clips.cut` (forwarding `active_shopping_snapshot_at_start`).
+5. **Tier 3 - Pipeline 3 (`livestream.clips.ready`):** Independent `serving/vlm_worker/` consumes `livestream.clips.cut` (keyed by `clip_id`), uses existing SigLIP vectors to select 4-6 diverse keyframes (cutting VLM token cost ~90%), extracts JPEGs via Python `tarfile`, invokes `VLMProvider` (with per-replica token bucket, `Retry-After` backoff with jitter, and Kafka `consumer.pause()`/`resume()`) passing transcript + `active_shopping_snapshot_at_start` + in-clip `OecLiveShoppingEvent` snapshots, saves `product.jpg`, updates `clips` (`vlm_status='READY'`), and emits `livestream.clips.ready`.
+
+---
+
+## 5. Failure Isolation & Recovery
+
+- **TikTok `DEVICE_BLOCKED`:** Collector continues video/audio as `ws_status='DEGRADED'`; `model2` receives dual-chat missing flags; Pipeline 2 expands from SigLIP + STT; Pipeline 3 runs VLM without shopping snapshots.
+- **Slow or Failing VLM:** Isolated entirely behind `livestream.clips.cut`; raw clips remain playable/downloadable immediately while VLM retries or dead-letters (`vlm_status='FAILED'`).
+- **Join-Barrier Deadlock Protection:** Tier 0B emits a `"status": "DEGRADED"` tombstone on `livestream.frames.ready` whenever routing a failed segment to DLQ, and Spark enforces a safety-net `SEGMENT_JOIN_TIMEOUT_SEC=30` so one missing modality never freezes `finalized_until_sec`.
+- **Cutter Terminal State Safety:** On permanent cut failure, `serving/cutter/` idempotently upserts `clips` (`cut_status='FAILED'`, `vlm_status='FAILED'`) keyed on `UNIQUE(highlight_id)` so `sessions.status` transitions cleanly to `'PARTIAL'` instead of stalling in `'FINALIZING'`.
+- **Out-of-Order Segments & Crashes:** Spark buffers by `frame_index` until contiguous coverage or join timeout advances; RocksDB checkpoints and deterministic UUIDv5 keys guarantee duplicate-free recovery.
+- **State TTLs:** Completed session tombstones expire after `SPARK_COMPLETED_STATE_TTL_SEC=3600`; stalled incomplete sessions expire after `SPARK_STALLED_STATE_TTL_SEC=86400`.
