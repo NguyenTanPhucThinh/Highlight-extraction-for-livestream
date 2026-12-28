@@ -19,12 +19,70 @@ from confluent_kafka import (
 from confluent_kafka.admin import AdminClient, NewTopic
 
 from .config import Settings
-from .events import KafkaEventBase
+from .events import (
+    KafkaEventBase,
+    clip_cut_key,
+    clips_ready_key,
+    dlq_key,
+    frames_ready_key,
+    highlight_seed_key,
+    highlights_ready_key,
+    media_segment_key,
+)
+
+__all__ = [
+    "ALL_TOPICS",
+    "MAX_EVENT_BYTES",
+    "TOPIC_CLIPS_CUT",
+    "TOPIC_CLIPS_READY",
+    "TOPIC_FRAMES_READY",
+    "TOPIC_HIGHLIGHTS_READY",
+    "TOPIC_HIGHLIGHTS_SEEDS",
+    "TOPIC_MEDIA_SEGMENTS",
+    "TOPIC_PIPELINE_DLQ",
+    "TopicSpec",
+    "build_consumer_config",
+    "build_producer_config",
+    "clip_cut_key",
+    "clips_ready_key",
+    "create_consumer",
+    "create_producer",
+    "default_spark_lag_provider",
+    "default_topic_specs",
+    "deployed_consumer_groups",
+    "dlq_key",
+    "ensure_topics",
+    "frames_ready_key",
+    "get_consumer_lag_total",
+    "highlight_seed_key",
+    "highlights_ready_key",
+    "media_segment_key",
+    "publish_event",
+]
 
 MAX_EVENT_BYTES = 64 * 1024
+
+TOPIC_MEDIA_SEGMENTS = "livestream.media.segments"
+TOPIC_FRAMES_READY = "livestream.frames.ready"
+TOPIC_HIGHLIGHTS_SEEDS = "livestream.highlights.seeds"
+TOPIC_HIGHLIGHTS_READY = "livestream.highlights.ready"
+TOPIC_CLIPS_CUT = "livestream.clips.cut"
+TOPIC_CLIPS_READY = "livestream.clips.ready"
+TOPIC_PIPELINE_DLQ = "livestream.pipeline.dlq"
+ALL_TOPICS = (
+    TOPIC_MEDIA_SEGMENTS,
+    TOPIC_FRAMES_READY,
+    TOPIC_HIGHLIGHTS_SEEDS,
+    TOPIC_HIGHLIGHTS_READY,
+    TOPIC_CLIPS_CUT,
+    TOPIC_CLIPS_READY,
+    TOPIC_PIPELINE_DLQ,
+)
+
 _logger = logging.getLogger(__name__)
 _lag_lock = Lock()
 _lag_sample: tuple[tuple[Any, ...], float, int | None] | None = None
+
 
 def default_spark_lag_provider(_settings: Settings) -> int | None:
     """Return None because Spark Structured Streaming checkpoints offsets instead of committing group offsets."""
@@ -43,12 +101,14 @@ def get_consumer_lag_total(settings: Settings, timeout_sec: float = 1.0) -> int 
         _lag_sample = (key, monotonic() + 1.0, lag)
         return lag
 
+
 def deployed_consumer_groups(settings: Settings) -> tuple[tuple[str, str], ...]:
     """Consumer groups whose committed offsets the runtime pipeline actually advances."""
     return (
-        ("livestream-ingest", settings.kafka_topic_video_uploaded),
         ("clip-cutter", settings.kafka_topic_highlights_ready),
+        ("vlm-worker", settings.kafka_topic_clips_cut),
     )
+
 
 def _run_lag_probe(broker: str, groups: tuple[tuple[str, str], ...], timeout_sec: float) -> int | None:
     """Isolate librdkafka so a native fault cannot terminate the API process."""
@@ -57,8 +117,11 @@ def _run_lag_probe(broker: str, groups: tuple[tuple[str, str], ...], timeout_sec
         command.extend(f"{group_id}={topic_name}" for group_id, topic_name in groups)
         result = subprocess.run(
             command,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-            timeout=3 * timeout_sec + 1, check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3 * timeout_sec + 1,
+            check=False,
         )
         if result.returncode:
             _logger.warning("Kafka lag helper exited with status %d", result.returncode)
@@ -79,13 +142,15 @@ class TopicSpec:
 
 
 def default_topic_specs(settings: Settings) -> list[TopicSpec]:
-    """List the five claim-check topics in pipeline order."""
+    """List the seven v2 claim-check topics in pipeline order."""
     return [
-        TopicSpec(settings.kafka_topic_video_uploaded, 3),
-        TopicSpec(settings.kafka_topic_audio_chunks, settings.kafka_chunk_partitions),
-        TopicSpec(settings.kafka_topic_highlights_ready, 3),
-        TopicSpec(settings.kafka_topic_clips_ready, 3),
-        TopicSpec(settings.kafka_topic_dlq, 3),
+        TopicSpec(settings.kafka_topic_media_segments, settings.kafka_segment_partitions),
+        TopicSpec(settings.kafka_topic_frames_ready, settings.kafka_frames_partitions),
+        TopicSpec(settings.kafka_topic_highlights_seeds, settings.kafka_highlight_partitions),
+        TopicSpec(settings.kafka_topic_highlights_ready, settings.kafka_highlight_partitions),
+        TopicSpec(settings.kafka_topic_clips_cut, settings.kafka_highlight_partitions),
+        TopicSpec(settings.kafka_topic_clips_ready, settings.kafka_highlight_partitions),
+        TopicSpec(settings.kafka_topic_dlq, settings.kafka_highlight_partitions),
     ]
 
 
@@ -111,7 +176,10 @@ def create_producer(settings: Settings, **overrides: Any) -> Producer:
 
 
 def create_consumer(
-    settings: Settings, group_id: str, topics: Sequence[str] | None = None, **overrides: Any
+    settings: Settings,
+    group_id: str,
+    topics: Sequence[str] | None = None,
+    **overrides: Any,
 ) -> Consumer:
     """Create a consumer and subscribe when topics are supplied."""
     consumer = Consumer(build_consumer_config(settings, group_id, **overrides))
@@ -122,17 +190,16 @@ def create_consumer(
 
 def publish_event(producer: Any, topic: str, key: str, event: KafkaEventBase, *, flush: bool = False) -> bytes:
     """Enqueue UTF-8 JSON, optionally waiting for broker delivery of this event."""
-    event = type(event).model_validate(event.model_dump(mode="python", warnings="error"))
     value = event.model_dump_json().encode("utf-8")
     if len(value) > MAX_EVENT_BYTES:
-        raise ValueError("event exceeds the 64 KiB claim-check limit")
+        raise ValueError(f"event exceeds the {MAX_EVENT_BYTES // 1024} KiB claim-check limit")
 
     if not flush:
         producer.produce(topic, key=key.encode("utf-8"), value=value)
         producer.poll(0)
         return value
 
-    delivery_error = None
+    delivery_error: KafkaError | None = None
 
     def on_delivery(error: KafkaError | None, _message: Message) -> None:
         nonlocal delivery_error
@@ -159,7 +226,8 @@ def ensure_topics(settings: Settings, admin_client: Any | None = None, timeout_s
         try:
             futures[spec.name].result(timeout=timeout_sec)
         except KafkaException as exc:
-            error = exc.args[0]
-            if not isinstance(error, KafkaError) or error.code() != KafkaError.TOPIC_ALREADY_EXISTS:
-                raise
+            error = exc.args[0] if exc.args else None
+            if isinstance(error, KafkaError) and error.code() == KafkaError.TOPIC_ALREADY_EXISTS:
+                continue
+            raise
     return [spec.name for spec in specs]

@@ -35,16 +35,17 @@ Load only the targeted documents required for your active task:
 ## 2. Hard Architectural & Safety Guardrails (Enforced Rule Table)
 
 Every hard engineering invariant must be backed by an automated check at the highest effective layer.
-Note: `scripts/check_guardrails.py` currently scans v1 topic tokens (`livestream.video.uploaded`, `livestream.audio.chunks`) and will be updated in Phase 1 of the code refactor to scan v2 tokens (`livestream.media.segments`, `livestream.frames.ready`, `livestream.highlights.seeds`, `livestream.clips.cut`, `frame_bytes`, `base64_frame`, `image_vector_bytes`).
+Note: `scripts/check_guardrails.py` directly scans all seven v2 topic tokens (`livestream.media.segments`, `livestream.frames.ready`, `livestream.highlights.seeds`, `livestream.highlights.ready`, `livestream.clips.cut`, `livestream.clips.ready`, `livestream.pipeline.dlq`), banned media/frame/vector fields (`video_bytes`, `audio_bytes`, `raw_pcm`, `base64_video`, `base64_audio`, `frame_bytes`, `base64_frame`, `image_vector_bytes`), and VLM provider SDK isolation under `serving/vlm_worker/providers/`.
 
 | Invariant / Mistake Class | Highest Enforcement Layer | Exact Enforcing Mechanism | What Fails On Violation |
 | :--- | :--- | :--- | :--- |
-| **Claim-Check Media Boundary (No Raw Media/Vectors in Kafka)** | Guardrail Script + Schema Contracts | `scripts/check_guardrails.py` (`check_kafka_claim_check`) scanning `serving/` Kafka files (currently v1 tokens; v2 topic/frame/vector tokens planned in Phase 1) | Fails with `FORBIDDEN_RAW_MEDIA_IN_KAFKA` |
+| **Claim-Check Media Boundary (No Raw Media/Vectors in Kafka)** | Guardrail Script + Schema Contracts | `scripts/check_guardrails.py` (`check_kafka_claim_check`) scanning `serving/` files for all seven v2 topic tokens and banned media/frame/vector fields | Fails with `FORBIDDEN_RAW_MEDIA_IN_KAFKA` |
 | **No Hardcoded Secrets or Provider Keys** | Guardrail Script + `.gitignore` | `scripts/check_guardrails.py` (`check_hardcoded_secrets`) scanning tracked source/config files | Fails with `HARDCODED_SECRET_DETECTED` |
 | **Model-Agnostic Serving Boundary** | Guardrail Script + Contract SSoT | `scripts/check_guardrails.py` (`check_python_boundaries`) ensuring `serving/` never imports `training/` internals directly | Fails with `FORBIDDEN_CROSS_BOUNDARY_IMPORT` |
 | **Zero-Edit Clip Cutting Invariant** | Guardrail Script + Cutter Spec | `scripts/check_guardrails.py` (`check_zero_edit_cutter`) scanning `serving/cutter/` for banned FFmpeg filter flags (`-vf`, `-af`, `-filter_complex`, `drawtext`, `subtitles=`, `crop=`, `overlay=`, `setpts=`, `loudnorm`, `scale=`) | Fails with `FORBIDDEN_VIDEO_EDIT_FILTER` |
 | **Module Boundary Preservation (`crawler/`, `labeling/`)** | Guardrail Script + PR Scope | `scripts/check_guardrails.py` (`check_python_boundaries`) ensuring `serving/` never imports `crawler/` or `labeling/` | Fails with `FORBIDDEN_CROSS_BOUNDARY_IMPORT` |
 | **Pluggable STT Provider Boundary** | Guardrail Script + STT Contract | `scripts/check_guardrails.py` (`check_python_boundaries`) keeping vendor SDK imports inside `serving/stt/providers/` | Fails with `DIRECT_STT_SDK_IMPORT` |
+| **Pluggable VLM Provider Boundary** | Guardrail Script + STT/VLM Contract | `scripts/check_guardrails.py` (`check_python_boundaries`) keeping external VLM SDK imports (`google.genai`, `google.generativeai`, `openai`, `anthropic`) inside `serving/vlm_worker/providers/` | Fails with `DIRECT_VLM_SDK_IMPORT` |
 | **Markdown Character Hygiene & Link Integrity** | Guardrail Script | `scripts/check_guardrails.py` (`check_em_dash`, `check_broken_doc_links`) checking managed Markdown docs for em dashes (`U+2014`) and broken links | Fails with `FORBIDDEN_EM_DASH` or `BROKEN_DOC_LINK` |
 
 ### Residual Human Judgment Guidelines
