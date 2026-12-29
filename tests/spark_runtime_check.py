@@ -10,6 +10,8 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 import httpx
+import pyarrow.parquet as parquet
+from botocore.exceptions import ClientError
 from confluent_kafka import Consumer
 from PIL import Image
 from sqlalchemy import text
@@ -23,6 +25,7 @@ from serving.common.events import (
     HighlightSeedEvent,
     HighlightsReadyEvent,
     MediaSegmentEvent,
+    PipelineDlqEvent,
     frames_ready_key,
     media_segment_key,
 )
@@ -37,6 +40,7 @@ from serving.common.storage import (
     session_segment_ts_key,
     session_transcript_jsonl_key,
 )
+from serving.common.stt import TranscriptSegment
 from serving.model_service.expansion import default_sample_expansion_head
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -196,7 +200,17 @@ def test_v2_fanout_rocksdb_checkpoint_sinks_and_processing_time_timeouts(tmp_pat
     store = create_s3_client(settings)
     request.addfinalizer(store.close)
     wait_until(lambda: healthy(f"{settings.minio_endpoint}/minio/health/ready"), "MinIO health")
-    store.create_bucket(Bucket=settings.minio_bucket)
+
+    def initialize_bucket():
+        try:
+            store.create_bucket(Bucket=settings.minio_bucket)
+            return True
+        except ClientError as error:
+            if error.response["Error"]["Code"] == "XMinioServerNotInitialized":
+                return False
+            raise
+
+    wait_until(initialize_bucket, "MinIO object API initialization")
     docker("up", "-d", "model")
 
     def ready():
@@ -214,7 +228,7 @@ def test_v2_fanout_rocksdb_checkpoint_sinks_and_processing_time_timeouts(tmp_pat
                          "auto.offset.reset": "earliest", "enable.auto.commit": False})
     request.addfinalizer(consumer.close)
     consumer.subscribe([settings.kafka_topic_frames_ready, settings.kafka_topic_highlights_seeds,
-                        settings.kafka_topic_highlights_ready])
+                        settings.kafka_topic_highlights_ready, settings.kafka_topic_dlq])
     docker("up", "-d", "spark", "fanout")
 
     def query(statement, **parameters):
@@ -273,10 +287,45 @@ def test_v2_fanout_rocksdb_checkpoint_sinks_and_processing_time_timeouts(tmp_pat
     assert query("SELECT COUNT(*) FROM highlight_seeds WHERE session_id = :id", id=session)[0][0] == 1
     assert query("SELECT COUNT(*) FROM highlights WHERE session_id = :id", id=session)[0][0] == 1
     assert query("SELECT status, expected_clips FROM sessions WHERE id = :id", id=session)[0] == ("FINALIZING", 1)
+
+    def transcript_available():
+        try:
+            store.head_object(Bucket=settings.minio_bucket, Key=session_transcript_jsonl_key(session))
+            return True
+        except ClientError as error:
+            if error.response["Error"]["Code"] in {"404", "NoSuchKey", "NotFound"}:
+                return False
+            raise
+
+    wait_until(transcript_available, "consolidated transcript publication after database finalization")
     transcript = store.get_object(Bucket=settings.minio_bucket, Key=session_transcript_jsonl_key(session))["Body"]
     with transcript:
-        assert transcript.read()
-    assert store.list_objects_v2(Bucket=settings.minio_bucket, Prefix="analytics/metrics/")["KeyCount"] > 0
+        segments = [TranscriptSegment.model_validate_json(line) for line in transcript.read().splitlines()]
+    assert segments
+    assert all(0 <= segment.start_sec < segment.end_sec <= 30 for segment in segments)
+    assert [segment.start_sec for segment in segments] == sorted(segment.start_sec for segment in segments)
+    database_metrics = query(
+        "SELECT stage, duration_ms, items_processed FROM pipeline_metrics WHERE session_id = :id", id=session,
+    )
+    expected_stages = {"stt_api", "feature_encode", "model2_predict", "expand_clip"}
+    assert expected_stages <= {row.stage for row in database_metrics}
+    assert all(row.duration_ms >= 0 and row.items_processed >= 0 for row in database_metrics)
+    archived_metrics = []
+    for page in store.get_paginator("list_objects_v2").paginate(
+        Bucket=settings.minio_bucket, Prefix="analytics/metrics/",
+    ):
+        for artifact in page.get("Contents", []):
+            response = store.get_object(Bucket=settings.minio_bucket, Key=artifact["Key"])
+            with response["Body"] as body:
+                archived_metrics.extend(parquet.read_table(io.BytesIO(body.read())).to_pylist())
+    session_metrics = [record for record in archived_metrics if record["session_id"] == session]
+    assert expected_stages <= {record["stage"] for record in session_metrics}
+    assert all(record["duration_ms"] >= 0 and record["items_processed"] >= 0 for record in session_metrics)
+    highlight_metadata = query("SELECT metadata FROM highlights WHERE session_id = :id", id=session)[0][0]
+    assert highlight_metadata["seed_sec"] == 25
+    assert highlight_metadata["run_start_sec"] == 0
+    assert highlight_metadata["expansion_mode"] == "fixed"
+    assert isinstance(highlight_metadata["head_version"], str)
     seen = []
 
     def consume_final():
@@ -284,7 +333,8 @@ def test_v2_fanout_rocksdb_checkpoint_sinks_and_processing_time_timeouts(tmp_pat
         if message is not None and not message.error():
             model = {settings.kafka_topic_frames_ready: FramesReadyEvent,
                      settings.kafka_topic_highlights_seeds: HighlightSeedEvent,
-                     settings.kafka_topic_highlights_ready: HighlightsReadyEvent}[message.topic()]
+                     settings.kafka_topic_highlights_ready: HighlightsReadyEvent,
+                     settings.kafka_topic_dlq: PipelineDlqEvent}[message.topic()]
             parsed = model.model_validate_json(message.value())
             seen.append(parsed)
         return (any(isinstance(item, HighlightsReadyEvent) and item.session_id == session and item.is_final_batch
@@ -296,6 +346,39 @@ def test_v2_fanout_rocksdb_checkpoint_sinks_and_processing_time_timeouts(tmp_pat
     assert any(isinstance(item, HighlightSeedEvent) for item in seen)
     completions = [item for item in seen if isinstance(item, FramesReadyEvent)]
     assert {item.modality for item in completions} == {"stt", "encode"}
+    failed_session = seed_session()
+    failed_frames = event(failed_session, 0, final=True)
+    upload(failed_frames)
+    store.delete_object(Bucket=settings.minio_bucket, Key=session_frames_tar_key(failed_session, 0))
+    publish_event(producer, settings.kafka_topic_media_segments,
+                  media_segment_key(failed_session, 0), failed_frames, flush=True)
+    wait_until(lambda: query(
+        "SELECT highlights_finalized FROM sessions WHERE id = :id", id=failed_session,
+    )[0][0], "isolated missing-frame-archive failure finalization")
+
+    def consume_failed_modality():
+        consume_final()
+        failed_records = [item for item in seen if item.session_id == failed_session]
+        return (any(isinstance(item, PipelineDlqEvent) for item in failed_records)
+                and {item.modality for item in failed_records if isinstance(item, FramesReadyEvent)}
+                == {"stt", "encode"}
+                and any(isinstance(item, HighlightsReadyEvent) and item.is_final_batch
+                        for item in failed_records))
+
+    wait_until(consume_failed_modality, "degraded encoder, successful STT, DLQ, and final Kafka sentinel")
+    failed_records = [item for item in seen if item.session_id == failed_session]
+    failed_completions = {item.modality: item for item in failed_records if isinstance(item, FramesReadyEvent)}
+    assert failed_completions["encode"].status == "DEGRADED"
+    assert failed_completions["encode"].artifact_uri is None
+    assert failed_completions["encode"].has_image_flags == [False, False]
+    assert failed_completions["stt"].status == "OK"
+    dead_letters = [item for item in failed_records if isinstance(item, PipelineDlqEvent)]
+    assert len(dead_letters) == 1
+    assert dead_letters[0].stage == "feature_encode" and dead_letters[0].segment_index == 0
+    failed_final = [item for item in failed_records if isinstance(item, HighlightsReadyEvent) and item.is_final_batch]
+    assert len(failed_final) == 1
+    assert failed_final[0].highlights == [] and failed_final[0].total_highlights_emitted == 0
+    assert query("SELECT expected_clips FROM sessions WHERE id = :id", id=failed_session)[0][0] == 0
     docker("restart", "spark")
     for item in messages:
         publish_event(producer, settings.kafka_topic_media_segments,
@@ -335,4 +418,6 @@ def test_v2_fanout_rocksdb_checkpoint_sinks_and_processing_time_timeouts(tmp_pat
                             json.dumps([item.model_dump(mode="json") for item in [*final_pair, stalled]]),
                             capture_output=True, text=True)
     assert "TIMEOUT_PROBE_OK" in timeout_result.stdout, timeout_result.stderr
-    print(f"Verified v2 fan-out, ordered joins, final sentinels, FK-safe sinks, RocksDB recovery: {project}")
+    print(f"Verified {project}: 6 ordered frames, 1 seed, 1 highlight, 1 isolated encoder DLQ, "
+          f"{len(database_metrics)} database metrics, {len(session_metrics)} archived metrics; "
+          "restart replay, zero-highlight sentinel, join timeout, completed/stalled TTLs, and RocksDB recovery")
