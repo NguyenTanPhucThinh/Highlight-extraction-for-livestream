@@ -40,11 +40,12 @@ class AzureSTTProvider:
         started = perf_counter()
         duration = require_chunk_duration(request.audio_bytes, self.name)
         extension = "wav" if request.mime_type in {"audio/wav", "audio/x-wav"} else "flac"
+        language = "vi-VN" if request.language == "vi" else request.language
         payload = post_json(
             self._client, self._url, self.name, timeout=self._timeout_sec,
             params={"api-version": "2025-10-15"}, headers={"Ocp-Apim-Subscription-Key": self._speech_key},
             files={"audio": (f"chunk.{extension}", request.audio_bytes, request.mime_type),
-                   "definition": (None, json.dumps({"locales": ["vi-VN"]}), "application/json")},
+                   "definition": (None, json.dumps({"locales": [language]}), "application/json")},
         )
         try:
             segments = []
@@ -62,5 +63,5 @@ class AzureSTTProvider:
             normalized = normalize_segments(segments, duration=duration)
         except (KeyError, TypeError, ValueError, AttributeError):
             raise STTError("azure returned invalid timestamps", provider=self.name) from None
-        return STTResponse(provider=self.name, language="vi-VN", latency_ms=int((perf_counter() - started) * 1000),
+        return STTResponse(provider=self.name, language=language, latency_ms=int((perf_counter() - started) * 1000),
                            segments=normalized)

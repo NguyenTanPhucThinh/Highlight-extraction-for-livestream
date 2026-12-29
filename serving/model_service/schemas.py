@@ -6,18 +6,24 @@ from typing import Literal, Self
 from pydantic import BaseModel, Field, model_validator
 
 from serving.common.inference import (
-    HighlightPredictor,
+    ClipExpander,
+    ComponentHealth,
+    EncodeRequest,
+    EncodeResponse,
+    ExpandRequest,
+    ExpandResponse,
+    FrameEncoder,
+    Model2FramePrediction,
+    Model2Predictor,
+    Model2PredictRequest,
+    Model2PredictResponse,
     ModelHealthResponse,
-    PredictContext,
-    PredictRequest,
-    PredictResponse,
-    PredictSegmentInput,
-    SegmentScore,
 )
 
 __all__ = [
-    "HighlightPredictor", "ModelArtifactConfig", "ModelHealthResponse", "ModelInferenceError", "ModelLoadError",
-    "PredictContext", "PredictRequest", "PredictResponse", "PredictSegmentInput", "SegmentScore",
+    "ClipExpander", "ComponentHealth", "EncodeRequest", "EncodeResponse", "ExpandRequest", "ExpandResponse",
+    "FrameEncoder", "Model2FramePrediction", "Model2Predictor", "Model2PredictRequest", "Model2PredictResponse",
+    "ModelArtifactConfig", "ModelHealthResponse", "ModelInferenceError", "ModelLoadError", "TransientModelStorageError",
 ]
 
 

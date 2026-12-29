@@ -1,7 +1,9 @@
 """Configuration and retry policy for timestamped STT calls."""
 
+import logging
 import random
 import time
+from collections import Counter
 from collections.abc import Callable
 from math import isfinite
 from typing import Any
@@ -9,7 +11,32 @@ from typing import Any
 from serving.common.config import Settings, get_settings
 
 from .contracts import STTProvider, STTRequest, STTResponse, STTRetryableError
+from .hallucination_filter import HallucinationFilterConfig, filter_hallucinated_segments
 from .providers import AzureSTTProvider, DeepgramSTTProvider, GoogleSTTProvider, MockSTTProvider
+
+
+class FilteringSTTProvider:
+    """Apply shared filtering with last-call and cumulative rejection metrics."""
+
+    def __init__(self, provider: STTProvider, config: HallucinationFilterConfig) -> None:
+        self.name = provider.name
+        self._provider = provider
+        self._config = config
+        self.last_dropped_count = 0
+        self.dropped_count = 0
+        self.dropped_by_reason: Counter[str] = Counter()
+
+    def transcribe(self, request: STTRequest) -> STTResponse:
+        """Filter only successful provider responses, preserving their metadata."""
+        response = self._provider.transcribe(request)
+        result = filter_hallucinated_segments(response.segments, self._config)
+        self.last_dropped_count = result.dropped_count
+        self.dropped_count += result.dropped_count
+        self.dropped_by_reason.update(result.dropped_by_reason)
+        if result.dropped_count:
+            logging.getLogger(__name__).info("STT filtered %s segments: %s", result.dropped_count,
+                                             result.dropped_by_reason)
+        return response.model_copy(update={"segments": result.segments})
 
 
 class RetryingSTTProvider:
@@ -63,4 +90,11 @@ def create_stt_provider(
                 provider = GoogleSTTProvider(settings.google_application_credentials, **provider_kwargs)
             case "azure":
                 provider = AzureSTTProvider(settings.azure_speech_key, settings.azure_speech_region, **provider_kwargs)
-    return RetryingSTTProvider(provider, max_retries=settings.stt_max_retries) if wrap_retries else provider
+    if wrap_retries:
+        provider = RetryingSTTProvider(provider, max_retries=settings.stt_max_retries)
+    if settings.stt_hallucination_filter_enabled:
+        provider = FilteringSTTProvider(provider, HallucinationFilterConfig(
+            max_repeat=settings.stt_hallucination_max_repeat,
+            blocklist=tuple(settings.stt_hallucination_blocklist.split(",")),
+        ))
+    return provider

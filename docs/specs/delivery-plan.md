@@ -27,9 +27,9 @@
 - [x] Remove obsolete `serving/ingest/` and pass collector unit + FFmpeg integration tests.
 
 ## Phase 3: STT Hallucination Filter, `/v1/encode`, `/v1/model2/predict` & `/v1/expand`
-- [ ] Implement shared STT Hallucination Filter inside `serving/stt/` and keep `STTProvider` aligned with `training/`.
-- [ ] Implement `serving/model_service/` endpoints: `GET /health`, `POST /v1/encode` (SigLIP `float16[768]` Parquet writer + mock), `POST /v1/model2/predict` (batched causal 5s detector with missing-modality flags + mock), and `POST /v1/expand` (shared `HUONG_DAN.md` math using `O(1)` running stats, `total_frames`, pruned local-vocab `running_df_counts`, `expansion_head.json` validation, and `[-60s, +120s]` fallback).
-- [ ] Pass `tests/test_stt_and_model_service.py` including `HUONG_DAN.md` simulated test cases and `O(1)` vs. full-history numerical equivalence test.
+- [x] Implement shared STT Hallucination Filter inside `serving/stt/` and keep `STTProvider` aligned with `training/`.
+- [x] Implement `serving/model_service/` endpoints: `GET /health`, `POST /v1/encode` (SigLIP `float16[768]` Parquet writer + mock), `POST /v1/model2/predict` (batched causal 5s detector with missing-modality flags + mock), and `POST /v1/expand` (shared `HUONG_DAN.md` math using `O(1)` running stats, `total_frames`, pruned local-vocab `running_df_counts`, `expansion_head.json` validation, and `[-60s, +120s]` fallback).
+- [x] Pass `tests/test_stt_and_model_service.py` including `HUONG_DAN.md` simulated test cases and `O(1)` vs. full-history numerical equivalence test.
 
 ## Phase 4: Spark Stateless Fan-Out & Stateful Pipeline 1 + 2 (`serving/spark/`)
 - [ ] Consume `livestream.media.segments` (`session_id:seg_bucket`) for stateless STT + `/v1/encode` -> `livestream.frames.ready` (`session_id`, carrying `segment_metadata` on both modalities and `"DEGRADED"` tombstones on DLQ).
