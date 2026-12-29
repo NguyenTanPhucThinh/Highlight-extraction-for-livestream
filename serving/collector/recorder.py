@@ -453,33 +453,48 @@ def extract_frame_tar(
                     timestamp_sec = (frame_index + (image_number + 0.5) / images_per_frame) * frame_sec
                     local_sec = max(0.0, min(timestamp_sec - actual_start_sec, max_local))
                     jpeg_path = temp_path / entry_name
-                    command = [
-                        "ffmpeg",
-                        "-hide_banner",
-                        "-nostdin",
-                        "-v",
-                        "error",
-                        "-y",
-                        "-i",
-                        str(segment_path.resolve()),
-                        "-ss",
-                        f"{local_sec:.6f}",
-                        "-frames:v",
-                        "1",
-                        "-vf",
-                        f"scale={target_width}:-2",
-                        "-q:v",
-                        "3",
-                        str(jpeg_path.resolve()),
-                    ]
-                    result = _run_media_command(
-                        command,
-                        "FFmpeg frame extraction",
-                        policy.ffmpeg_timeout_sec,
-                        policy.max_retries,
-                        policy.retry_backoff_sec,
+                    seek_candidates = list(
+                        dict.fromkeys(
+                            [
+                                local_sec,
+                                *(max(0.0, local_sec - delta) for delta in (0.25, 0.75, 1.5)),
+                                0.0,
+                            ]
+                        )
                     )
-                    if result.returncode != 0 or not jpeg_path.is_file() or jpeg_path.stat().st_size == 0:
+                    extracted = False
+                    for candidate_sec in seek_candidates:
+                        jpeg_path.unlink(missing_ok=True)
+                        command = [
+                            "ffmpeg",
+                            "-hide_banner",
+                            "-nostdin",
+                            "-v",
+                            "error",
+                            "-y",
+                            "-i",
+                            str(segment_path.resolve()),
+                            "-ss",
+                            f"{candidate_sec:.6f}",
+                            "-frames:v",
+                            "1",
+                            "-vf",
+                            f"scale={target_width}:-2",
+                            "-q:v",
+                            "3",
+                            str(jpeg_path.resolve()),
+                        ]
+                        result = _run_media_command(
+                            command,
+                            "FFmpeg frame extraction",
+                            policy.ffmpeg_timeout_sec,
+                            policy.max_retries,
+                            policy.retry_backoff_sec,
+                        )
+                        if result.returncode == 0 and jpeg_path.is_file() and jpeg_path.stat().st_size > 0:
+                            extracted = True
+                            break
+                    if not extracted:
                         raise MediaError("FFmpeg could not extract a JPEG frame.")
                     archive.add(jpeg_path, arcname=entry_name)
                     entries.append((frame_index, entry_name))

@@ -84,13 +84,12 @@ def load_clip_siglip_vectors(
 
     vectors: dict[int, np.ndarray] = {}
     for key in keys:
-        if not key.endswith(".parquet"):
-            continue
         match = _PARQUET_RANGE_RE.search(key)
-        if match is not None:
-            file_from, file_to = int(match.group(1)), int(match.group(2))
-            if file_to < min_frame or file_from > max_frame:
-                continue
+        if match is None:
+            continue
+        file_from, file_to = int(match.group(1)), int(match.group(2))
+        if file_to < min_frame or file_from > max_frame:
+            continue
         try:
             body = s3_client.get_object(Bucket=bucket, Key=key)["Body"].read()
         except ClientError as exc:

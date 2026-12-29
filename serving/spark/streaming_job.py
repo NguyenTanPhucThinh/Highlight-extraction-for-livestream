@@ -19,7 +19,7 @@ from serving.common.storage import create_s3_client, parse_s3_uri
 from serving.common.stt import TranscriptSegment
 from serving.model_service.encoders import read_object
 
-from .interval_decoder import (
+from serving.spark.interval_decoder import (
     PipelineConfig,
     SeedStatusUpdate,
     SegmentFeaturePayload,
@@ -27,8 +27,8 @@ from .interval_decoder import (
     StatefulStepOutput,
     TimelineFrameRecord,
 )
-from .model_client import worker_model_service_client
-from .sinks import (
+from serving.spark.model_client import worker_model_service_client
+from serving.spark.sinks import (
     SparkSinkWriter,
     load_resolved_seed_decision_from_engine,
     process_stateful_microbatch,
@@ -123,7 +123,8 @@ def _load_segment_features(
                 continue
             present = bool(flags[index] and row["has_image"])
             has_audio = bool(row["has_audio"]) if "has_audio" in cols else bool(row.get("audio_vector"))
-            vectors[index] = (present, row["image_vector"] if present else None, has_audio)
+            image_vec = [float(v) for v in row["image_vector"]] if present and row["image_vector"] is not None else None
+            vectors[index] = (present, image_vec, has_audio)
             if "audio_stats" in cols and row.get("audio_stats") is not None:
                 audio_stats[index] = [float(v) for v in row["audio_stats"]]
             if "has_comment" in cols:
