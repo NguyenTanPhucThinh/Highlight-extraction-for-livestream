@@ -10,7 +10,6 @@ import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
-from pathlib import Path
 from queue import Empty, Queue
 from uuid import uuid4
 
@@ -26,7 +25,7 @@ from serving.api import sse
 from serving.api.main import create_app
 from serving.api.replay_manager import ReplayManager
 from serving.common.config import Settings
-from serving.common.db import PIPELINE_METRIC_STAGES
+from serving.common.db import PIPELINE_METRIC_STAGES, sqlite_compat_schema_statements
 from serving.common.events import ClipCutEvent, ClipsReadyEvent, HighlightSeedEvent, make_highlight_id, make_seed_id
 
 VIDEO = b"0123456789"
@@ -118,18 +117,9 @@ def stack(tmp_path):
     def configure(connection, _record):
         connection.execute("PRAGMA foreign_keys=ON")
 
-    schema = (Path(__file__).parents[1] / "serving/db/schema.sql").read_text(encoding="utf-8")
-    schema = (
-        schema.replace('CREATE EXTENSION IF NOT EXISTS "pgcrypto";', "")
-        .replace(" DEFAULT gen_random_uuid()", "")
-        .replace("DEFAULT NOW()", "DEFAULT CURRENT_TIMESTAMP")
-        .replace("'{}'::jsonb", "'{}'")
-        .replace("BIGSERIAL PRIMARY KEY", "INTEGER PRIMARY KEY")
-    )
     with engine.begin() as connection:
-        for statement in schema.split(";"):
-            if statement.strip():
-                connection.execute(text(statement))
+        for statement in sqlite_compat_schema_statements():
+            connection.execute(text(statement))
     replay_dir = tmp_path / "replay_data"
     replay_dir.mkdir()
     settings = Settings(
@@ -664,18 +654,9 @@ def test_replay_launch_path_confinement_and_stop(stack):
 
 def test_replay_manager_stop_event_stops_real_runner(tmp_path, monkeypatch):
     engine = create_engine(f"sqlite:///{tmp_path / 'rm.sqlite'}")
-    schema = (Path(__file__).parents[1] / "serving/db/schema.sql").read_text(encoding="utf-8")
-    schema = (
-        schema.replace('CREATE EXTENSION IF NOT EXISTS "pgcrypto";', "")
-        .replace(" DEFAULT gen_random_uuid()", "")
-        .replace("DEFAULT NOW()", "DEFAULT CURRENT_TIMESTAMP")
-        .replace("'{}'::jsonb", "'{}'")
-        .replace("BIGSERIAL PRIMARY KEY", "INTEGER PRIMARY KEY")
-    )
     with engine.begin() as connection:
-        for statement in schema.split(";"):
-            if statement.strip():
-                connection.execute(text(statement))
+        for statement in sqlite_compat_schema_statements():
+            connection.execute(text(statement))
     settings = Settings(_env_file=None, replay_data_dir=str(tmp_path))
     video = tmp_path / "demo.mp4"
     video.write_bytes(b"mp4")
@@ -723,18 +704,9 @@ def test_finalizing_session_preserves_status_and_records_segment_zero_telemetry(
         dbapi_conn.create_function("NOW", 0, lambda: datetime.now(UTC).isoformat())
         dbapi_conn.create_function("GREATEST", 2, max)
 
-    schema = (Path(__file__).parents[1] / "serving/db/schema.sql").read_text(encoding="utf-8")
-    schema = (
-        schema.replace('CREATE EXTENSION IF NOT EXISTS "pgcrypto";', "")
-        .replace(" DEFAULT gen_random_uuid()", "")
-        .replace("DEFAULT NOW()", "DEFAULT CURRENT_TIMESTAMP")
-        .replace("'{}'::jsonb", "'{}'")
-        .replace("BIGSERIAL PRIMARY KEY", "INTEGER PRIMARY KEY")
-    )
     with engine.begin() as connection:
-        for statement in schema.split(";"):
-            if statement.strip():
-                connection.execute(text(statement))
+        for statement in sqlite_compat_schema_statements():
+            connection.execute(text(statement))
 
     ts_path = tmp_path / "seg_00000.ts"
     subprocess.run(

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Protocol, Self
+from typing import Any, Protocol, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -65,6 +65,33 @@ class STTProvider(Protocol):
         ...
 
 
+class HighlightEvidenceItem(BaseModel):
+    """A grounded multimodal evidence item supporting a clip explanation."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    source_type: str = Field(min_length=1)
+    timestamp_sec: float = Field(ge=0.0)
+    quote: str = Field(min_length=1)
+    label: str | None = None
+
+
+class HighlightExplanation(BaseModel):
+    """Structured explanation of why a highlight clip was selected and bounded."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    highlight_type: str = Field(min_length=1)
+    summary: str = Field(min_length=1)
+    special_reason: str = Field(min_length=1)
+    call_to_action: str | None = None
+    evidence: list[HighlightEvidenceItem] = Field(default_factory=list)
+    boundary_reason_start: str | None = None
+    boundary_reason_end: str | None = None
+    uncertainties: list[str] = Field(default_factory=list)
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+
+
 class VLMKeyframeInput(BaseModel):
     """A single JPEG keyframe supplied to a post-clip VLM provider."""
 
@@ -88,11 +115,22 @@ class VLMExtractRequest(BaseModel):
     transcript: str
     shopping_snapshots: list[dict[str, object]] = Field(default_factory=list)
     keyframes: list[VLMKeyframeInput] = Field(min_length=1)
+    clip_start_sec: float | None = Field(default=None, ge=0.0)
+    clip_end_sec: float | None = Field(default=None, gt=0.0)
+    interaction_stats: dict[str, Any] | None = None
+    boundary_context: dict[str, Any] | None = None
+    transcript_segments: list[dict[str, Any]] | None = None
 
     @model_validator(mode="after")
     def _interval(self) -> Self:
         if self.end_sec <= self.start_sec:
             raise ValueError("end_sec must exceed start_sec")
+        if (
+            self.clip_start_sec is not None
+            and self.clip_end_sec is not None
+            and self.clip_end_sec <= self.clip_start_sec
+        ):
+            raise ValueError("clip_end_sec must exceed clip_start_sec")
         return self
 
 
@@ -109,6 +147,7 @@ class VLMExtractResponse(BaseModel):
     promo_text: str | None = None
     product_confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     best_frame_index: int = Field(ge=0)
+    explanation: HighlightExplanation | None = None
 
 
 class VLMProvider(Protocol):

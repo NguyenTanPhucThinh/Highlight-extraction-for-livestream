@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import copy
+import json
 import re
 from datetime import date, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import get_type_hints
 from unittest.mock import MagicMock, Mock
-from uuid import NAMESPACE_URL, UUID, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import pytest
 import yaml
@@ -18,9 +19,10 @@ from confluent_kafka import KafkaError, KafkaException
 from pglast import ast, parse_sql
 from pglast.stream import RawStream
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import Connection, Engine
+from sqlalchemy import Connection, Engine, create_engine, event, inspect, text
 from sqlalchemy.dialects.postgresql import dialect
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError
 
 import serving
 from serving.common import Settings, db, events, get_settings, inference, kafka, storage, stt
@@ -148,6 +150,10 @@ EXPECTED_ENV_VALUES = {
     "API_PORT": "8000",
     "CORS_ORIGINS": "http://localhost:5173",
     "VITE_API_BASE_URL": "http://localhost:8000",
+    "MAX_UPLOAD_BYTES": "2147483648",
+    "UPLOAD_CHUNK_SIZE_BYTES": "8388608",
+    "UPLOAD_RETENTION_HOURS": "72",
+    "EXPORT_ZIP_TTL_HOURS": "24",
 }
 
 SHOPPING_SNAPSHOT = {
@@ -1520,10 +1526,12 @@ def test_ddl_parses_and_matches_canonical_contract():
 
     assert isinstance(actual[0], ast.CreateExtensionStmt) and actual[0].extname == "pgcrypto"
     assert actual[0].if_not_exists
-    assert sum(isinstance(stmt, ast.CreateStmt) for stmt in actual) == 8
-    assert sum(isinstance(stmt, ast.IndexStmt) for stmt in actual) == 8
+    assert sum(isinstance(stmt, ast.CreateStmt) for stmt in actual) == 12
+    assert sum(isinstance(stmt, ast.AlterTableStmt) for stmt in actual) == 7
+    assert sum(isinstance(stmt, ast.IndexStmt) for stmt in actual) == 14
     assert [stmt.relation.relname for stmt in actual if isinstance(stmt, ast.CreateStmt)] == [
         "channels",
+        "system_settings",
         "sessions",
         "media_segments",
         "timeline_frames_5s",
@@ -1531,16 +1539,23 @@ def test_ddl_parses_and_matches_canonical_contract():
         "highlights",
         "clips",
         "pipeline_metrics",
+        "pipeline_trace_events",
+        "upload_sessions",
+        "export_jobs",
     ]
-    for stmt in actual[1:]:
-        assert stmt.if_not_exists
-        stmt.if_not_exists = False
+    for stmt in actual:
+        if isinstance(stmt, (ast.CreateExtensionStmt, ast.CreateStmt, ast.IndexStmt)):
+            assert stmt.if_not_exists
+        elif isinstance(stmt, ast.AlterTableStmt):
+            assert stmt.cmds
+            assert all(isinstance(cmd, ast.AlterTableCmd) and cmd.missing_ok for cmd in stmt.cmds)
     assert [RawStream()(stmt) for stmt in actual] == [RawStream()(stmt) for stmt in canonical]
 
 
 def test_db_exports_v2_tables_stages_and_strenums():
     table_constants = {
         "TABLE_CHANNELS": "channels",
+        "TABLE_SYSTEM_SETTINGS": "system_settings",
         "TABLE_SESSIONS": "sessions",
         "TABLE_MEDIA_SEGMENTS": "media_segments",
         "TABLE_TIMELINE_FRAMES_5S": "timeline_frames_5s",
@@ -1548,13 +1563,28 @@ def test_db_exports_v2_tables_stages_and_strenums():
         "TABLE_HIGHLIGHTS": "highlights",
         "TABLE_CLIPS": "clips",
         "TABLE_PIPELINE_METRICS": "pipeline_metrics",
+        "TABLE_PIPELINE_TRACE_EVENTS": "pipeline_trace_events",
+        "TABLE_UPLOAD_SESSIONS": "upload_sessions",
+        "TABLE_EXPORT_JOBS": "export_jobs",
     }
     for name, expected_value in table_constants.items():
         assert _symbol(db, name) == expected_value
     all_tables = _symbol(db, "ALL_TABLES")
-    assert len(all_tables) == 8
+    assert len(all_tables) == 12
     assert set(all_tables) == set(table_constants.values())
     assert Path(_symbol(db, "SCHEMA_SQL_PATH")).resolve() == ROOT / "serving" / "db" / "schema.sql"
+
+    tuple_constants = {
+        "CHANNEL_PRIORITIES": ("high", "normal", "low"),
+        "REVIEW_STATUSES": ("UNREVIEWED", "APPROVED", "REJECTED"),
+        "TRACE_ENTITY_TYPES": ("segment", "seed", "clip", "session"),
+        "TRACE_STATUSES": ("QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "RETRYING", "SKIPPED"),
+        "UPLOAD_STATUSES": ("INITIATED", "UPLOADING", "VALIDATING", "COMPLETED", "ABORTED", "FAILED", "EXPIRED"),
+        "EXPORT_SCOPES": ("selected", "session", "channel"),
+        "EXPORT_STATUSES": ("PENDING", "BUILDING", "READY", "FAILED", "EXPIRED"),
+    }
+    for name, expected_tuple in tuple_constants.items():
+        assert _symbol(db, name) == expected_tuple
 
     stages = (
         "collect_segment",
@@ -1574,6 +1604,7 @@ def test_db_exports_v2_tables_stages_and_strenums():
 
     enum_values = {
         "ChannelLiveStatus": {"OFFLINE", "LIVE", "RECORDING", "ERROR"},
+        "ChannelPriority": {"high", "normal", "low"},
         "SessionSourceMode": {"live", "replay"},
         "SessionStatus": {"RECORDING", "STREAMING", "FINALIZING", "READY", "PARTIAL", "FAILED"},
         "WsStatus": {"CONNECTED", "DEGRADED", "REPLAY", "DISCONNECTED"},
@@ -1583,13 +1614,402 @@ def test_db_exports_v2_tables_stages_and_strenums():
         "ClipCutStatus": {"READY", "FAILED"},
         "ClipCutMode": {"stream_copy", "accurate_reencode"},
         "ClipVlmStatus": {"PENDING", "READY", "FAILED"},
+        "ClipReviewStatus": {"UNREVIEWED", "APPROVED", "REJECTED"},
         "PipelineMetricStage": set(stages),
         "DeploymentMode": {"served_ai", "embedded_ai"},
+        "TraceEntityType": {"segment", "seed", "clip", "session"},
+        "TraceEventStatus": {"QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "RETRYING", "SKIPPED"},
+        "UploadSessionStatus": {
+            "INITIATED",
+            "UPLOADING",
+            "VALIDATING",
+            "COMPLETED",
+            "ABORTED",
+            "FAILED",
+            "EXPIRED",
+        },
+        "ExportJobScope": {"selected", "session", "channel"},
+        "ExportJobStatus": {"PENDING", "BUILDING", "READY", "FAILED", "EXPIRED"},
     }
     for enum_name, expected_values in enum_values.items():
         enum_cls = _symbol(db, enum_name)
         assert issubclass(enum_cls, StrEnum), enum_name
         assert {member.value for member in enum_cls} == expected_values, enum_name
+
+
+def test_settings_upload_and_export_defaults_overrides_and_validation(settings, monkeypatch):
+    assert settings.max_upload_bytes == 2 * 1024 * 1024 * 1024
+    assert settings.upload_chunk_size_bytes == 8 * 1024 * 1024
+    assert settings.upload_retention_hours == 72
+    assert settings.export_zip_ttl_hours == 24
+
+    monkeypatch.setenv("MAX_UPLOAD_BYTES", "1048576")
+    monkeypatch.setenv("UPLOAD_CHUNK_SIZE_BYTES", "262144")
+    monkeypatch.setenv("UPLOAD_RETENTION_HOURS", "48")
+    monkeypatch.setenv("EXPORT_ZIP_TTL_HOURS", "12")
+    overridden = Settings(_env_file=None)
+    assert overridden.max_upload_bytes == 1048576
+    assert overridden.upload_chunk_size_bytes == 262144
+    assert overridden.upload_retention_hours == 48
+    assert overridden.export_zip_ttl_hours == 12
+
+    base = settings.model_dump()
+    for mutation in (
+        {"max_upload_bytes": 0},
+        {"max_upload_bytes": -1},
+        {"upload_chunk_size_bytes": 0},
+        {"upload_chunk_size_bytes": base["max_upload_bytes"] + 1},
+        {"upload_retention_hours": 0},
+        {"export_zip_ttl_hours": 0},
+    ):
+        with pytest.raises(ValidationError):
+            Settings(**(base | mutation))
+
+
+def test_vlm_explanation_contracts_and_backward_compatibility():
+    evidence_cls = _symbol(stt, "HighlightEvidenceItem")
+    explanation_cls = _symbol(stt, "HighlightExplanation")
+    request_cls = _symbol(stt, "VLMExtractRequest")
+    response_cls = _symbol(stt, "VLMExtractResponse")
+    keyframe_cls = _symbol(stt, "VLMKeyframeInput")
+
+    keyframe = keyframe_cls(frame_index=4, image_bytes=b"jpeg")
+    legacy_req = request_cls(
+        session_id=SESSION_ID,
+        clip_id=CLIP_ID,
+        highlight_id=HIGHLIGHT_ID,
+        start_sec=10.0,
+        end_sec=60.0,
+        transcript="Ao thun giam gia 99k",
+        keyframes=[keyframe],
+    )
+    assert legacy_req.clip_start_sec is None
+    assert legacy_req.clip_end_sec is None
+    assert legacy_req.interaction_stats is None
+    assert legacy_req.boundary_context is None
+    assert legacy_req.transcript_segments is None
+
+    extended_req = request_cls(
+        session_id=SESSION_ID,
+        clip_id=CLIP_ID,
+        highlight_id=HIGHLIGHT_ID,
+        start_sec=10.0,
+        end_sec=60.0,
+        transcript="Ao thun giam gia 99k",
+        keyframes=[keyframe],
+        clip_start_sec=12.5,
+        clip_end_sec=58.0,
+        interaction_stats={"comments_count": 20, "sales_keywords_count": 7},
+        boundary_context={"before_sec": 12.5, "after_sec": 10.0},
+        transcript_segments=[{"start_sec": 12.5, "end_sec": 16.0, "text": "Chot don ngay"}],
+    )
+    assert extended_req.clip_start_sec == 12.5
+    assert extended_req.clip_end_sec == 58.0
+
+    for invalid_req in (
+        {"clip_start_sec": -0.1},
+        {"clip_end_sec": 0.0},
+        {"clip_start_sec": 20.0, "clip_end_sec": 20.0},
+        {"clip_start_sec": 25.0, "clip_end_sec": 20.0},
+        {"unexpected": "value"},
+    ):
+        with pytest.raises(ValidationError):
+            request_cls.model_validate(legacy_req.model_dump() | invalid_req)
+
+    evidence = evidence_cls(
+        source_type="transcript",
+        timestamp_sec=15.0,
+        quote="Chot don ao thun 99k ngay bay gio",
+        label="flash_sale",
+    )
+    explanation = explanation_cls(
+        highlight_type="flash_sale",
+        summary="Streamer announces flash sale price for cotton t-shirt.",
+        special_reason="Sharp spike in sales keywords and live comments.",
+        call_to_action="Comment size to lock 99k price.",
+        evidence=[evidence],
+        boundary_reason_start="Host introduces the product SKU.",
+        boundary_reason_end="Host switches to next item.",
+        uncertainties=["Background music partially masks size options."],
+        confidence=0.91,
+    )
+    assert explanation_cls.model_validate_json(explanation.model_dump_json()) == explanation
+
+    for bad_ev in (
+        {"source_type": ""},
+        {"timestamp_sec": -0.1},
+        {"quote": ""},
+        {"extra_key": 1},
+    ):
+        with pytest.raises(ValidationError):
+            evidence_cls.model_validate(evidence.model_dump() | bad_ev)
+
+    for bad_exp in (
+        {"highlight_type": ""},
+        {"summary": ""},
+        {"special_reason": ""},
+        {"confidence": -0.01},
+        {"confidence": 1.01},
+        {"extra_key": 1},
+    ):
+        with pytest.raises(ValidationError):
+            explanation_cls.model_validate(explanation.model_dump() | bad_exp)
+
+    legacy_resp = response_cls(provider="mock", model="mock-vlm", latency_ms=5, best_frame_index=4)
+    assert legacy_resp.explanation is None
+
+    rich_resp = response_cls(
+        provider="mock",
+        model="mock-vlm",
+        latency_ms=5,
+        product_name="Ao thun cotton",
+        best_frame_index=4,
+        explanation=explanation,
+    )
+    assert response_cls.model_validate_json(rich_resp.model_dump_json()) == rich_resp
+
+
+def test_sqlite_compat_schema_statements_executes_and_enforces_checks(tmp_path):
+    sqlite_compat = _symbol(db, "sqlite_compat_schema_statements")
+    statements = sqlite_compat()
+    assert statements
+    assert not any(stmt.upper().startswith("CREATE EXTENSION") for stmt in statements)
+    assert not any(stmt.upper().startswith("ALTER TABLE") for stmt in statements)
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'compat.sqlite'}")
+
+    @event.listens_for(engine, "connect")
+    def _fk_on(dbapi_conn, _record):
+        dbapi_conn.execute("PRAGMA foreign_keys=ON")
+
+    try:
+        with engine.begin() as conn:
+            for stmt in statements:
+                conn.execute(text(stmt))
+
+        inspector = inspect(engine)
+        assert set(db.ALL_TABLES).issubset(set(inspector.get_table_names()))
+        channel_cols = {col["name"] for col in inspector.get_columns("channels")}
+        assert {"priority", "group_name", "skip_reason"}.issubset(channel_cols)
+        clip_cols = {col["name"] for col in inspector.get_columns("clips")}
+        assert {"explanation_json", "review_status", "review_note", "reviewed_at"}.issubset(clip_cols)
+
+        chan_id = str(uuid4())
+        sess_id = str(uuid4())
+        seed_id = str(uuid4())
+        hl_id = str(uuid4())
+        clip_id = str(uuid4())
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO channels (id, unique_id, priority) VALUES (:id, :uid, :priority)"
+                ),
+                {"id": chan_id, "uid": "shop_ok", "priority": "high"},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO sessions (id, channel_id, source_mode, status) "
+                    "VALUES (:id, :cid, 'replay', 'STREAMING')"
+                ),
+                {"id": sess_id, "cid": chan_id},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO highlight_seeds "
+                    "(id, session_id, run_start_frame, run_end_frame, seed_frame, seed_sec, "
+                    "run_frame_count, confidence, model_version) "
+                    "VALUES (:id, :sid, 1, 3, 3, 15.0, 3, 0.9, 'm2')"
+                ),
+                {"id": seed_id, "sid": sess_id},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO highlights "
+                    "(id, session_id, source_seed_id, start_sec, end_sec, confidence, "
+                    "expansion_mode, head_version) "
+                    "VALUES (:id, :sid, :seed_id, 10.0, 40.0, 0.9, 'fixed', 'v1')"
+                ),
+                {"id": hl_id, "sid": sess_id, "seed_id": seed_id},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO clips "
+                    "(id, session_id, highlight_id, cut_status, review_status) "
+                    "VALUES (:id, :sid, :hid, 'FAILED', 'APPROVED')"
+                ),
+                {"id": clip_id, "sid": sess_id, "hid": hl_id},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO upload_sessions (id, status, minio_prefix, expires_at) "
+                    "VALUES (:id, 'INITIATED', 'uploads/test/', '2026-12-31T00:00:00Z')"
+                ),
+                {"id": str(uuid4())},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO export_jobs (id, scope, status) VALUES (:id, 'selected', 'PENDING')"
+                ),
+                {"id": str(uuid4())},
+            )
+
+        for sql_stmt, params in (
+            (
+                "INSERT INTO channels (id, unique_id, priority) VALUES (:id, 'bad_prio', 'urgent')",
+                {"id": str(uuid4())},
+            ),
+            (
+                "INSERT INTO clips (id, session_id, highlight_id, cut_status, review_status) "
+                "VALUES (:id, :sid, :hid, 'FAILED', 'MAYBE')",
+                {"id": str(uuid4()), "sid": sess_id, "hid": hl_id},
+            ),
+            (
+                "INSERT INTO pipeline_trace_events "
+                "(session_id, entity_type, entity_id, stage, service_name, status) "
+                "VALUES (:sid, 'unknown_entity', '1', 'stt_api', 'stt', 'QUEUED')",
+                {"sid": sess_id},
+            ),
+            (
+                "INSERT INTO pipeline_trace_events "
+                "(session_id, entity_type, entity_id, stage, service_name, status) "
+                "VALUES (:sid, 'segment', '1', 'stt_api', 'stt', 'UNKNOWN')",
+                {"sid": sess_id},
+            ),
+            (
+                "INSERT INTO upload_sessions (id, status, minio_prefix, expires_at) "
+                "VALUES (:id, 'BAD_STATUS', 'uploads/x/', '2026-12-31T00:00:00Z')",
+                {"id": str(uuid4())},
+            ),
+            (
+                "INSERT INTO export_jobs (id, scope, status) VALUES (:id, 'global', 'PENDING')",
+                {"id": str(uuid4())},
+            ),
+            (
+                "INSERT INTO export_jobs (id, scope, status) VALUES (:id, 'session', 'DONE')",
+                {"id": str(uuid4())},
+            ),
+        ):
+            with pytest.raises(IntegrityError):
+                with engine.begin() as conn:
+                    conn.execute(text(sql_stmt), params)
+    finally:
+        engine.dispose()
+
+
+def test_ensure_schema_columns_upgrades_legacy_sqlite_and_postgres(tmp_path):
+    ensure_cols = _symbol(db, "ensure_schema_columns")
+    engine = create_engine(f"sqlite:///{tmp_path / 'legacy.sqlite'}")
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE TABLE channels ("
+                    "id TEXT PRIMARY KEY, unique_id TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 1)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE TABLE clips ("
+                    "id TEXT PRIMARY KEY, session_id TEXT NOT NULL, cut_status TEXT NOT NULL)"
+                )
+            )
+            conn.execute(text("INSERT INTO channels (id, unique_id) VALUES ('c1', 'legacy_shop')"))
+            conn.execute(text("INSERT INTO clips (id, session_id, cut_status) VALUES ('k1', 's1', 'READY')"))
+
+        ensure_cols(engine)
+        ensure_cols(engine)
+
+        inspector = inspect(engine)
+        channel_cols = {col["name"] for col in inspector.get_columns("channels")}
+        clip_cols = {col["name"] for col in inspector.get_columns("clips")}
+        assert {"priority", "group_name", "skip_reason"}.issubset(channel_cols)
+        assert {"explanation_json", "review_status", "review_note", "reviewed_at"}.issubset(clip_cols)
+
+        with engine.connect() as conn:
+            chan_row = conn.execute(text("SELECT unique_id, priority FROM channels WHERE id = 'c1'")).one()
+            clip_row = conn.execute(text("SELECT cut_status, review_status FROM clips WHERE id = 'k1'")).one()
+            assert chan_row == ("legacy_shop", "normal")
+            assert clip_row == ("READY", "UNREVIEWED")
+    finally:
+        engine.dispose()
+
+    pg_engine = MagicMock(spec=Engine)
+    pg_engine.dialect = dialect()
+    pg_conn = pg_engine.begin.return_value.__enter__.return_value
+    ensure_cols(pg_engine)
+    assert pg_engine.begin.call_count == 1
+    assert pg_conn.exec_driver_sql.call_count == 7
+    executed_sqls = [call.args[0] for call in pg_conn.exec_driver_sql.call_args_list]
+    assert all("ADD COLUMN IF NOT EXISTS" in sql for sql in executed_sqls)
+
+
+def test_insert_trace_event_supports_sqlite_and_postgres_bindings(tmp_path):
+    insert_trace = _symbol(db, "insert_trace_event")
+    sqlite_compat = _symbol(db, "sqlite_compat_schema_statements")
+    engine = create_engine(f"sqlite:///{tmp_path / 'trace.sqlite'}")
+    try:
+        with engine.begin() as conn:
+            for stmt in sqlite_compat():
+                conn.execute(text(stmt))
+            conn.execute(
+                text("INSERT INTO sessions (id, source_mode, status) VALUES (:id, 'replay', 'STREAMING')"),
+                {"id": SESSION_ID},
+            )
+            payload = {
+                "session_id": SESSION_ID,
+                "entity_type": "segment",
+                "entity_id": "2",
+                "stage": "stt_api",
+                "service_name": "feature-fanout",
+                "status": "SUCCEEDED",
+                "metadata_json": {"segment_index": 2, "provider": "mock"},
+            }
+            original = copy.deepcopy(payload)
+            insert_trace(conn, payload)
+            assert payload == original
+
+            row = conn.execute(
+                text(
+                    "SELECT session_id, entity_type, entity_id, stage, service_name, "
+                    "status, retry_count, metadata_json "
+                    "FROM pipeline_trace_events"
+                )
+            ).one()
+            assert row[:7] == (SESSION_ID, "segment", "2", "stt_api", "feature-fanout", "SUCCEEDED", 0)
+            assert json.loads(row[7]) == {"segment_index": 2, "provider": "mock"}
+
+            for bad_payload in (
+                payload | {"entity_type": "invalid"},
+                payload | {"status": "INVALID"},
+                payload | {"stage": ""},
+                payload | {"retry_count": -1},
+            ):
+                with pytest.raises(ValueError):
+                    insert_trace(conn, bad_payload)
+    finally:
+        engine.dispose()
+
+    pg_conn = Mock(spec=Connection)
+    pg_conn.dialect = dialect()
+    pg_payload = {
+        "session_id": SESSION_ID,
+        "entity_type": "clip",
+        "entity_id": CLIP_ID,
+        "stage": "vlm_enrich",
+        "service_name": "vlm-worker",
+        "status": "RUNNING",
+        "metadata_json": {"attempt": 1},
+    }
+    insert_trace(pg_conn, pg_payload)
+    sql, bound = _executed_sql(pg_conn)
+    assert "INSERT INTO pipeline_trace_events " in sql
+    assert "CAST(" in sql and "AS UUID)" in sql.upper()
+    _assert_parameterized(
+        sql,
+        bound,
+        forbidden_literals=[SESSION_ID, CLIP_ID, "vlm_enrich", "vlm-worker"],
+        required_values=(SESSION_ID, CLIP_ID, "vlm_enrich", "vlm-worker", "RUNNING"),
+    )
 
 
 def test_engine_session_and_schema_bootstrap(settings):
