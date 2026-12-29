@@ -9,6 +9,7 @@ from serving.api.deps import HealthChecker, KafkaConsumerFactory, KafkaLagProvid
 from serving.api.errors import register_error_handlers
 from serving.api.replay_manager import ReplayLauncher
 from serving.api.routes import channels, clips, health, sessions, telemetry
+from serving.api.routes import settings as settings_routes
 from serving.common.config import Settings, get_settings
 from serving.common.kafka import create_consumer, get_consumer_lag_total
 
@@ -53,6 +54,7 @@ def create_app(
     )
     app.include_router(health.router)
     app.include_router(channels.router)
+    app.include_router(settings_routes.router)
     app.include_router(sessions.router)
     app.include_router(clips.router)
     app.include_router(telemetry.router)

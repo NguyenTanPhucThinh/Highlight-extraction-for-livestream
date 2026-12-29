@@ -102,7 +102,7 @@ class CollectorWorker:
         self.s3_client = s3_client
         self.kafka_producer = kafka_producer
         self._allow_loopback_media = allow_loopback_media
-        self._executor = ThreadPoolExecutor(max_workers=settings.collector_max_concurrent_channels)
+        self._executor = ThreadPoolExecutor(max_workers=max(64, int(settings.collector_max_concurrent_channels)))
         self._jobs: dict[str, _CaptureJob] = {}
         self._stopping = Event()
         self._store = PostgresChannelStore(db_engine)

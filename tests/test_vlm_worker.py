@@ -107,6 +107,7 @@ CREATE TABLE clips (
     vlm_model TEXT,
     vlm_latency_ms INTEGER,
     vlm_error TEXT,
+    explanation_json TEXT,
     created_at TEXT NOT NULL DEFAULT '2026-12-29T10:00:00+00:00',
     updated_at TEXT NOT NULL DEFAULT '2026-12-29T10:00:00+00:00'
 );
