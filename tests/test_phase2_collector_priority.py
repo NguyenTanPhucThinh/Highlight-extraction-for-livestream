@@ -127,7 +127,7 @@ def test_ac6_claim_channels_sql_orders_by_priority_and_preserves_skip_locked() -
 
 def test_ac6_postgres_channel_store_claims_by_priority_and_last_checked_on_sqlite(db_engine: Engine) -> None:
     watcher_mod = _watcher_mod()
-    now = datetime(2026, 12, 30, 2, 0, 0, tzinfo=UTC)
+    now = datetime.now(UTC)
 
     _insert_channel(db_engine, "low_oldest", priority="low", last_checked_at=now - timedelta(hours=3))
     _insert_channel(db_engine, "normal_null", priority="normal", last_checked_at=None)
