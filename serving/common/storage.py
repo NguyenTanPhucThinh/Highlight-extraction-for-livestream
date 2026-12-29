@@ -16,7 +16,7 @@ from .config import Settings
 
 logger = logging.getLogger(__name__)
 
-MODEL_ACTIVE_COMPONENTS = ("encoder", "model2", "expansion")
+MODEL_ACTIVE_COMPONENTS = ("encoder", "model2", "expansion", "text_encoder")
 
 
 def validate_uuid_str(value: str | UUID, field_name: str = "id") -> str:
@@ -86,6 +86,19 @@ def frame_entry_name(frame_index: int) -> str:
     return f"frame_{index:06d}.jpg"
 
 
+def frame_sample_entry_name(frame_index: int, image_number: int = 0, images_per_frame: int = 1) -> str:
+    """Return the JPEG entry name for a 5-second frame sample."""
+    index = _non_negative_index(frame_index, "frame_index")
+    if isinstance(images_per_frame, bool) or not isinstance(images_per_frame, int) or images_per_frame < 1:
+        raise ValueError("images_per_frame must be a positive integer")
+    sample = _non_negative_index(image_number, "image_number")
+    if sample >= images_per_frame:
+        raise ValueError("image_number must be smaller than images_per_frame")
+    if images_per_frame == 1:
+        return f"frame_{index:06d}.jpg"
+    return f"frame_{index:06d}_{sample}.jpg"
+
+
 def features_prefix(session_id: str | UUID) -> str:
     """Return the immutable Feature Store prefix for a session."""
     return f"features/{validate_uuid_str(session_id, 'session_id')}/"
@@ -99,6 +112,16 @@ def features_frames_parquet_key(session_id: str | UUID, from_frame: int, to_fram
     if end < start:
         raise ValueError("to_frame must not be smaller than from_frame")
     return f"features/{session_key}/frames_{start:06d}_{end:06d}.parquet"
+
+
+def features_speech_parquet_key(session_id: str | UUID, from_frame: int, to_frame: int) -> str:
+    """Return the append-only speech-embedding Parquet key for an inclusive frame range."""
+    session_key = validate_uuid_str(session_id, "session_id")
+    start = _non_negative_index(from_frame, "from_frame")
+    end = _non_negative_index(to_frame, "to_frame")
+    if end < start:
+        raise ValueError("to_frame must not be smaller than from_frame")
+    return f"features/{session_key}/speech_{start:06d}_{end:06d}.parquet"
 
 
 def features_segments_jsonl_key(session_id: str | UUID, segment_index: int) -> str:
@@ -147,7 +170,7 @@ def analytics_metrics_key(metric_date: date | str, filename: str) -> str:
 def model_active_key(component: str, filename: str) -> str:
     """Return the key for an active model artifact or configuration."""
     if component not in MODEL_ACTIVE_COMPONENTS:
-        raise ValueError("component must be one of encoder, model2, expansion")
+        raise ValueError("component must be one of encoder, model2, expansion, text_encoder")
     return f"models/active/{component}/{_path_part(filename)}"
 
 

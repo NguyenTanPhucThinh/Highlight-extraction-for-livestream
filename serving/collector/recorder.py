@@ -39,7 +39,7 @@ from serving.common.events import (
 from serving.common.kafka import publish_event
 from serving.common.storage import (
     build_s3_uri,
-    frame_entry_name,
+    frame_sample_entry_name,
     session_audio_flac_key,
     session_events_jsonl_key,
     session_frames_tar_key,
@@ -448,13 +448,10 @@ def extract_frame_tar(
             for frame_index in unique_indices:
                 if frame_index < 0:
                     raise ValueError("frame_index must be non-negative")
-                midpoint = (frame_index + 0.5) * frame_sec
-                local_sec = max(0.0, min(midpoint - actual_start_sec, max_local))
                 for image_number in range(images_per_frame):
-                    if images_per_frame == 1:
-                        entry_name = frame_entry_name(frame_index)
-                    else:
-                        entry_name = f"frame_{frame_index:06d}_{image_number}.jpg"
+                    entry_name = frame_sample_entry_name(frame_index, image_number, images_per_frame)
+                    timestamp_sec = (frame_index + (image_number + 0.5) / images_per_frame) * frame_sec
+                    local_sec = max(0.0, min(timestamp_sec - actual_start_sec, max_local))
                     jpeg_path = temp_path / entry_name
                     command = [
                         "ffmpeg",

@@ -8,12 +8,12 @@
 
 ## 1. Rolling 10s Segmenting, Clock Sync & 5s Frame Cadence (Tier 0A)
 
-- `SEG_DURATION_SEC = 10`, `FRAME_SEC = 5`, `IMAGES_PER_FRAME = 1` (default), `AUDIO_OVERLAP_SEC = 2.0`.
+- `SEG_DURATION_SEC = 10`, `FRAME_SEC = 5`, `IMAGES_PER_FRAME = 1` (default, supports `1..5`), `AUDIO_OVERLAP_SEC = 2.0`.
 1. **Session Clock Lock:** Record `recording.started_at` when FFmpeg writes the first frame; align every Webcast event using `timestamp_iso - recording.started_at` (avoiding the measured 2.6-2.9s `elapsed_sec` drift).
 2. **Reconnect Rule:** Any stream disconnect/reconnect opens a **new `session_id`** so `frame_index = k` covers `[5k, 5k+5)` contiguously with no gaps.
 3. **Rolling MPEG-TS:** Run FFmpeg `-c copy -f segment -segment_time 10 -reset_timestamps 0` into `seg_XXXXX.ts`; probe true bounds with `ffprobe` so `actual_start_sec(k) = actual_end_sec(k - 1)` and `actual_end_sec(k) = round(actual_start_sec(k) + d_k, 3)`.
 4. **Overlapped FLAC:** For `k > 0`, prepend the final `2.0s` of `seg_{k-1}.ts` (`audio_start_sec = max(0.0, actual_start_sec(k) - 2.0)`) and export 16 kHz mono FLAC.
-5. **5s Frame Bundle:** Extract `IMAGES_PER_FRAME=1` JPEG per fixed 5-second frame `k` (~480 px width, `frame_XXXXXX.jpg`) into `seg_XXXXX_frames.tar`.
+5. **5s Frame Bundle:** Extract `IMAGES_PER_FRAME` (`1..5`, default `1`) JPEGs per fixed 5-second frame `k` (~480 px width) at `(k + (i + 0.5) / IMAGES_PER_FRAME) * FRAME_SEC` into `seg_XXXXX_frames.tar` (`frame_XXXXXX.jpg` when `1`, `frame_XXXXXX_i.jpg` when `> 1`).
 6. **Anonymous Chat Counts & Pinned Product Context:** Aggregate `comments_count`, `sales_keywords_count`, `likes_count`, `gift_diamonds`, `shares_count`, `follows_count`, `joins_count`, `viewer_count`, and `shopping_events_count` per 5s frame (never send usernames or user IDs into Kafka), and track the latest pinned `OecLiveShoppingEvent` in memory per session as nullable `active_shopping_snapshot`.
 
 ---
@@ -95,4 +95,4 @@ Parameters from `expansion_head.json`: `FRAME_SEC = 5`, `BACK = 24` (`-120s`), `
 2. **SigLIP-Guided Keyframe Selection (`serving/vlm_worker/`):**
    - Load existing SigLIP vectors from `features/<session_id>/frames_*.parquet` over `[start_sec, end_sec)`.
    - Select **4-6 diverse keyframes** (including `seed_frame`, start/middle/end representatives, and greedy max-cosine-distance diversity picks), reducing VLM token cost ~90%.
-   - Extract those JPEG bytes directly from `seg_XXXXX_frames.tar` via Python `tarfile` (zero FFmpeg invocation) and upload the chosen `best_frame_index` JPEG to `clips/<session_id>/<highlight_id>_product.jpg`.
+   - Extract those JPEG bytes directly from `seg_XXXXX_frames.tar` via Python `tarfile` (preferring `frame_XXXXXX.jpg` and falling back to the middle `frame_XXXXXX_i.jpg` sample, with zero FFmpeg invocation) and upload the chosen `best_frame_index` JPEG to `clips/<session_id>/<highlight_id>_product.jpg`.

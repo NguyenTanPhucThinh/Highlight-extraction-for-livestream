@@ -28,6 +28,7 @@ from .schemas import ModelLoadError, TransientModelStorageError
 
 logger = logging.getLogger(__name__)
 _FRAME_SHARD = re.compile(r"frames_(\d+)_(\d+)\.parquet$")
+_SPEECH_SHARD = re.compile(r"speech_(\d+)_(\d+)\.parquet$")
 _SEGMENT_SHARD = re.compile(r"segments_(\d+)\.jsonl$")
 _CUES = ("qua mã", "qua mà", "hoa mã", "hết mã", "tiếp tục", "tiếp theo")
 
@@ -93,26 +94,47 @@ def _object_keys(store: Any, bucket: str, prefix: str) -> list[str]:
 def load_feature_slice(
     store: Any, uri: str, first: int, end: int, *, frame_sec: int = 5,
     available_frames: int | None = None, load_segments: bool = True,
+    load_speech: bool = False,
 ) -> tuple[dict[int, dict[str, Any]], list[TranscriptSegment]]:
-    """Read bounded feature bodies and infer transcript cadence from snapshot-local shards."""
+    """Read bounded feature bodies and optionally speech embeddings or transcript cadence."""
     bucket, prefix = checked_s3_uri(uri)
     prefix = prefix.rstrip("/") + "/"
     keys = _object_keys(store, bucket, prefix)
     shards = []
+    speech_shards = []
     for key in keys:
-        match = _FRAME_SHARD.fullmatch(key.removeprefix(prefix))
+        rel = key.removeprefix(prefix)
+        match = _FRAME_SHARD.fullmatch(rel)
         if match:
             lower, upper = int(match[1]), int(match[2])
             if upper >= first and lower < end:
                 shards.append((lower, upper, key))
+            continue
+        if load_speech:
+            speech_match = _SPEECH_SHARD.fullmatch(rel)
+            if speech_match:
+                lower, upper = int(speech_match[1]), int(speech_match[2])
+                if upper >= first and lower < end:
+                    speech_shards.append((lower, upper, key))
     shards.sort()
-    rows = {}
+    rows: dict[int, dict[str, Any]] = {}
     for _lower, _upper, key in shards:
         table = pq.read_table(io.BytesIO(read_object(store, bucket, key)),
                               filters=[("frame_index", ">=", first), ("frame_index", "<", end)])
         for row in table.to_pylist():
             if first <= row["frame_index"] < end:
                 rows[row["frame_index"]] = row
+    if load_speech:
+        speech_shards.sort()
+        for _lower, _upper, key in speech_shards:
+            table = pq.read_table(io.BytesIO(read_object(store, bucket, key)),
+                                  filters=[("frame_index", ">=", first), ("frame_index", "<", end)])
+            for row in table.to_pylist():
+                idx = row["frame_index"]
+                if first <= idx < end:
+                    target = rows.setdefault(idx, {"frame_index": idx})
+                    target["has_speech"] = bool(row.get("has_speech"))
+                    target["speech_vector"] = row.get("speech_vector")
     segments = []
     if load_segments:
         canonical_cadence = max(1, 10 // frame_sec)
