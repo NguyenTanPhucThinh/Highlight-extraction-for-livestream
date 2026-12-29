@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -35,9 +35,10 @@ from .recorder import (
     MediaTimeoutError,
     RollingSegmentRecorder,
     build_rolling_segment_cmd,
+    finish_session,
     probe_media,
 )
-from .sync import compute_synced_sec, parse_iso_utc
+from .sync import TimedEvent, normalize_event, parse_iso_utc, segment_event_horizon
 
 
 def parse_replay_speed(speed: str | float) -> float | None:
@@ -99,6 +100,8 @@ def _load_events(events_path: Path) -> list[dict[str, Any]]:
 def _resolve_recording_started_at(
     recording_started_at: str | datetime | None,
     session_json_path: Path | None,
+    *,
+    has_events: bool,
 ) -> datetime:
     if recording_started_at is not None:
         return parse_iso_utc(recording_started_at)
@@ -118,47 +121,34 @@ def _resolve_recording_started_at(
                 value = payload.get("recording_started_at") or payload.get("started_at")
             if value is not None:
                 return parse_iso_utc(value)
-    return parse_iso_utc("2026-01-01T00:00:00Z")
+    if has_events:
+        raise ValueError("Replay with events requires recording.started_at in session.json or --started-at.")
+    return datetime.now(UTC)
 
 
-def _event_synced_sec(event: Mapping[str, Any], recording_started_at: datetime) -> float | None:
-    timestamp = event.get("timestamp_iso") or event.get("timestampIso")
-    if timestamp is not None and timestamp != "":
-        try:
-            return compute_synced_sec(timestamp, recording_started_at)
-        except (TypeError, ValueError):
-            return None
-    elapsed = event.get("elapsed_sec")
-    if elapsed is not None and not isinstance(elapsed, bool):
-        try:
-            value = float(elapsed)
-        except (TypeError, ValueError):
-            return None
-        return value if math.isfinite(value) else None
-    return None
+class ReplayEventCursor:
+    """Normalize and sort once, then advance only over newly eligible events."""
 
+    def __init__(self, events: Sequence[Mapping[str, Any]], started_at: datetime) -> None:
+        self._timed: list[tuple[float, Mapping[str, Any]]] = []
+        self._untimed: list[TimedEvent] = []
+        self._position = 0
+        for event in events:
+            offset, normalized = normalize_event(event, started_at)
+            if offset is None:
+                self._untimed.append((None, normalized))
+            else:
+                self._timed.append((offset, normalized))
+        self._timed.sort(key=lambda item: item[0])
 
-def _events_for_segment(
-    events: Sequence[Mapping[str, Any]],
-    segment_index: int,
-    bounds: Sequence[tuple[float, float]],
-    recording_started_at: datetime,
-) -> list[dict[str, Any]]:
-    if not bounds:
-        return []
-    start, end = bounds[segment_index]
-    selected: list[dict[str, Any]] = []
-    for event in events:
-        synced_sec = _event_synced_sec(event, recording_started_at)
-        if synced_sec is None:
-            if segment_index == 0:
-                selected.append(dict(event))
-            continue
-        if segment_index == 0 and synced_sec < end:
-            selected.append(dict(event))
-        elif start <= synced_sec < end:
-            selected.append(dict(event))
-    return selected
+    def take_before(self, horizon: float) -> list[TimedEvent]:
+        """Consume timestamps strictly before the exclusive deadline."""
+        start = self._position
+        while self._position < len(self._timed) and self._timed[self._position][0] < horizon:
+            self._position += 1
+        batch: list[TimedEvent] = [*self._timed[start:self._position], *self._untimed]
+        self._untimed.clear()
+        return batch
 
 
 class LiveReplayRunner:
@@ -209,7 +199,13 @@ class LiveReplayRunner:
             events = _load_events(events_file)
 
         resolved_session_json = Path(session_json_path) if session_json_path is not None else None
-        started_at = _resolve_recording_started_at(recording_started_at, resolved_session_json)
+        if resolved_session_json is None and events_path is not None:
+            sibling = Path(events_path).with_name("session.json")
+            if sibling.is_file():
+                resolved_session_json = sibling
+        started_at = _resolve_recording_started_at(
+            recording_started_at, resolved_session_json, has_events=events_path is not None,
+        )
 
         if session_id is None:
             resolved_session_id = str(uuid4())
@@ -277,14 +273,6 @@ class LiveReplayRunner:
         if not ts_files:
             raise MediaError("FFmpeg replay produced no MPEG-TS segments.")
 
-        bounds: list[tuple[float, float]] = []
-        cursor = 0.0
-        for ts_file in ts_files:
-            probed = probe_media(ts_file, policy=self.policy)
-            end = round(cursor + probed.duration_sec, 3)
-            bounds.append((cursor, end))
-            cursor = end
-
         if self.db_engine is not None:
             with self.db_engine.begin() as connection:
                 connection.execute(
@@ -316,27 +304,32 @@ class LiveReplayRunner:
             policy=self.policy,
         )
 
+        event_cursor = ReplayEventCursor(events, started_at)
         artifacts = []
+        start = 0.0
         for index, ts_file in enumerate(ts_files):
             is_final = index == len(ts_files) - 1
-            segment_events = _events_for_segment(events, index, bounds, started_at)
+            try:
+                probed = probe_media(ts_file, policy=self.policy)
+            except MediaError as exc:
+                recorder.record_failure(index, exc)
+                raise
+            end = round(start + probed.duration_sec, 3)
+            horizon = segment_event_horizon(start, end, self.settings.frame_sec, final=is_final)
             artifact = recorder.process_closed_segment(
                 index,
                 ts_file,
-                segment_events,
                 is_final_segment=is_final,
+                timed_events=event_cursor.take_before(horizon),
+                probed=probed,
             )
             artifacts.append(artifact)
+            start = end
             if parsed_speed is not None and not is_final:
                 duration = artifact.actual_end_sec - artifact.actual_start_sec
                 self.sleep_fn(duration / parsed_speed)
 
-        if self.db_engine is not None:
-            with self.db_engine.begin() as connection:
-                connection.execute(
-                    text("UPDATE sessions SET ended_at = NOW(), updated_at = NOW() WHERE id = :session_id"),
-                    {"session_id": resolved_session_id},
-                )
+        finish_session(self.db_engine, resolved_session_id)
 
         total_frames = sum(len(artifact.event.frames_5s) for artifact in artifacts)
         return ReplayResult(

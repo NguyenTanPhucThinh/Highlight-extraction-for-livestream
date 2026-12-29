@@ -16,6 +16,8 @@ from typing import Any, Literal
 
 from serving.common.events import WsStatusLiteral
 
+from .media_proxy import validate_live_url
+
 logger = logging.getLogger(__name__)
 
 StreamSource = Literal["live_core_sdk_data", "flv", "hls"]
@@ -65,7 +67,9 @@ def _url_text(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     text = value.strip()
-    if not text or "://" not in text:
+    try:
+        validate_live_url(text, allow_loopback=True)
+    except ValueError:
         return None
     return text
 
@@ -110,7 +114,7 @@ def _append_unique(
     candidates.append(StreamCandidate(url=text, source=source, quality=quality or "default"))
 
 
-def extract_stream_candidates(room_info: Mapping[str, Any]) -> list[StreamCandidate]:
+def extract_stream_candidates(room_info: Mapping[str, Any], *, allow_loopback: bool = False) -> list[StreamCandidate]:
     """Return deduplicated candidates ordered SDK -> FLV -> HLS."""
     if not isinstance(room_info, Mapping):
         return []
@@ -157,7 +161,14 @@ def extract_stream_candidates(room_info: Mapping[str, Any]) -> list[StreamCandid
     hls_url = stream_url.get("hls_pull_url") or stream_url.get("hlsPullUrl")
     _append_unique(candidates, seen, hls_url, "hls", "default")
 
-    return candidates
+    accepted: list[StreamCandidate] = []
+    for candidate in candidates:
+        try:
+            validate_live_url(candidate.url, allow_loopback=allow_loopback)
+        except ValueError:
+            continue
+        accepted.append(candidate)
+    return accepted
 
 
 async def _maybe_await(value: Any) -> Any:
@@ -435,8 +446,6 @@ class TikTokLiveAdapter:
                 if converted:
                     payload["timestamp_iso"] = converted
                     break
-            else:
-                payload["timestamp_iso"] = datetime.now(UTC).isoformat()
         if default_kind == "gift" and (gift := getattr(event, "gift", None)) is not None:
             payload["diamond_count"] = getattr(gift, "diamond_count", 0)
             payload["streakable"] = getattr(gift, "streakable", False)

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from threading import Event
@@ -12,7 +13,7 @@ from time import monotonic
 from typing import Any, Protocol
 from uuid import uuid4
 
-from sqlalchemy import text
+from sqlalchemy import Connection, text
 
 from serving.common.config import Settings
 from serving.common.storage import normalize_uuid_str
@@ -41,7 +42,7 @@ UPDATE channels
 SET lease_expires_at = NOW() + make_interval(secs => :lease_ttl_sec),
     updated_at = NOW()
 WHERE id = :channel_id AND lease_owner = :lease_owner AND enabled = TRUE
-  AND lease_expires_at >= NOW()
+  AND lease_expires_at > clock_timestamp()
 RETURNING id
 """
 
@@ -89,6 +90,35 @@ SET active_session_id = NULL,
     updated_at = NOW()
 WHERE id = :channel_id
 """
+
+_LOCK_LEASE_SQL = """
+SELECT id FROM channels
+WHERE id = :channel_id AND enabled = TRUE AND lease_owner = :lease_owner
+  AND lease_expires_at > clock_timestamp()
+FOR UPDATE
+"""
+
+_LOCK_SESSION_SQL = _LOCK_LEASE_SQL.replace("FOR UPDATE", "  AND active_session_id = :session_id\nFOR UPDATE")
+
+
+class LeaseLost(RuntimeError):
+    """This replica no longer has authority to capture or publish for the channel."""
+
+
+@dataclass(frozen=True)
+class SessionFence:
+    """Serialize live publication with lease takeover on the channel row."""
+
+    store: PostgresChannelStore
+    channel_id: str
+    lease_owner: str
+    session_id: str
+
+    @contextmanager
+    def transaction(self) -> Iterator[Connection]:
+        """Hold the verified channel lease until the guarded operation commits."""
+        with self.store.lock_lease(self.channel_id, self.lease_owner, self.session_id) as connection:
+            yield connection
 
 
 @dataclass(frozen=True)
@@ -155,6 +185,34 @@ class PostgresChannelStore:
 
     def __init__(self, engine: Any) -> None:
         self._engine = engine
+
+    @contextmanager
+    def lock_lease(
+        self, channel_id: str, lease_owner: str, session_id: str | None = None,
+    ) -> Iterator[Connection]:
+        """Lock and recheck the lease using the database's current wall clock."""
+        params = {"channel_id": channel_id, "lease_owner": lease_owner, "session_id": session_id}
+        with self._engine.begin() as connection:
+            statement = text(_LOCK_LEASE_SQL if session_id is None else _LOCK_SESSION_SQL)
+            if connection.execute(statement, params).first() is None:
+                raise LeaseLost("Live channel lease is no longer current.")
+            yield connection
+
+    def bind_live_session(
+        self, *, lease: ChannelLease, lease_owner: str, session_id: str,
+        room_id: str | None, room_title: str | None,
+    ) -> None:
+        """Insert and bind a new session atomically under the current lease."""
+        with self.lock_lease(lease.channel_id, lease_owner) as connection:
+            inserted = connection.execute(text(_INSERT_SESSION_SQL), {
+                "session_id": session_id, "channel_id": lease.channel_id, "source_mode": "live",
+                "room_id": room_id, "room_title": room_title, "ws_status": "CONNECTED",
+            })
+            if inserted.rowcount != 1:
+                raise ValueError("Live session ID must be new.")
+            connection.execute(text(_MARK_CHANNEL_RECORDING_SQL), {
+                "channel_id": lease.channel_id, "session_id": session_id,
+            })
 
     def claim_channels(self, *, lease_owner: str, limit: int, lease_ttl_sec: int) -> list[ChannelLease]:
         if limit <= 0:
@@ -318,14 +376,19 @@ class ChannelWatcher:
     def start_channel_session(self, lease: ChannelLease, capture: PreparedCapture | None = None) -> str:
         """Create a brand-new session and start its capture runner."""
         session_id = normalize_uuid_str(self._id_factory(), "session_id")
-        self.store.create_session(
-            session_id=session_id,
-            channel_id=lease.channel_id,
-            source_mode="live",
-            room_id=capture.room_id if capture else None,
-            room_title=capture.room_title if capture else None,
-        )
-        self.store.mark_channel_recording(channel_id=lease.channel_id, session_id=session_id)
+        room_id = capture.room_id if capture else None
+        room_title = capture.room_title if capture else None
+        if isinstance(self.store, PostgresChannelStore):
+            self.store.bind_live_session(
+                lease=lease, lease_owner=self._lease_owner, session_id=session_id,
+                room_id=room_id, room_title=room_title,
+            )
+        else:
+            self.store.create_session(
+                session_id=session_id, channel_id=lease.channel_id, source_mode="live",
+                room_id=room_id, room_title=room_title,
+            )
+            self.store.mark_channel_recording(channel_id=lease.channel_id, session_id=session_id)
         self._active_sessions[lease.channel_id] = session_id
         self._active_leases[lease.channel_id] = lease
         self._backoff_until.pop(lease.channel_id, None)
@@ -431,7 +494,7 @@ class ChannelWatcher:
         except Exception:
             logger.warning("Failed to release channel lease")
 
-    def renew_active_leases(self) -> list[str]:
+    def renew_active_leases(self, on_lost: Callable[[str], None] | None = None) -> list[str]:
         """Renew every active lease and return channels whose lease was lost."""
         lost: list[str] = []
         for channel_id in list(self._active_leases):
@@ -445,7 +508,9 @@ class ChannelWatcher:
                 renewed = False
             if not renewed:
                 lost.append(channel_id)
-                self.handle_channel_disconnect(channel_id, error=RuntimeError("lease lost"))
+                if on_lost is not None:
+                    on_lost(channel_id)
+                self.handle_channel_disconnect(channel_id, error=LeaseLost("Live channel lease renewal failed."))
         return lost
 
     def stop(self) -> None:

@@ -58,6 +58,19 @@ def compute_synced_sec(
     return (parse_iso_utc(timestamp_iso) - parse_iso_utc(recording_started_at)).total_seconds()
 
 
+TimedEvent = tuple[float | None, Mapping[str, Any]]
+
+
+def normalize_event(event: Mapping[str, Any], started_at: datetime) -> TimedEvent:
+    """Read the authoritative timestamp once, retaining untimed rows for JSONL only."""
+    timestamp = event.get("timestamp_iso") or event.get("timestampIso")
+    try:
+        offset = (parse_iso_utc(timestamp) - started_at).total_seconds()
+    except (TypeError, ValueError):
+        offset = None
+    return offset, event
+
+
 def count_sales_keywords(text: str) -> int:
     """Count sales-intent keyword occurrences in a normalized comment string."""
     if not isinstance(text, str) or not text:
@@ -244,6 +257,12 @@ def compute_segment_frame_indices(
     return indices
 
 
+def segment_event_horizon(start: float, end: float, frame_sec: int, *, final: bool) -> float:
+    """Return the exclusive event deadline for the TS and the last frame it owns."""
+    indices = compute_segment_frame_indices(start, end, frame_sec=frame_sec)
+    return max(end, (indices[-1] + 1) * frame_sec) if indices and not final else end
+
+
 def _extract_msg_id(event: Mapping[str, Any]) -> str | None:
     value = _first_text(event.get("msg_id"), event.get("msgId"), event.get("message_id"), event.get("id"))
     return value or None
@@ -331,6 +350,12 @@ class EventSynchronizer:
         self._seen_msg_ids: OrderedDict[str, None] = OrderedDict()
         self._active_shopping_snapshot: ActiveShoppingSnapshot | None = None
         self._last_viewer_count = 0
+        self._viewer_state_sec = -math.inf
+        self._logged_until = -math.inf
+        self._next_frame = 0
+        self._pending_logs: list[tuple[float, dict[str, Any]]] = []
+        self._pending_frames: dict[int, Frame5sSummary] = {}
+        self._viewer_updates: dict[int, tuple[float, int]] = {}
 
     @property
     def active_shopping_snapshot(self) -> ActiveShoppingSnapshot | None:
@@ -348,46 +373,69 @@ class EventSynchronizer:
             self._seen_msg_ids.popitem(last=False)
         return True
 
-    def _event_synced_sec(self, event: Mapping[str, Any]) -> float | None:
-        timestamp = event.get("timestamp_iso") or event.get("timestampIso")
-        if timestamp is not None and timestamp != "":
-            try:
-                return compute_synced_sec(timestamp, self._recording_started_at)
-            except (TypeError, ValueError):
-                return None
-        elapsed = event.get("elapsed_sec")
-        if elapsed is not None and not isinstance(elapsed, bool):
-            try:
-                value = float(elapsed)
-            except (TypeError, ValueError):
-                return None
-            return value if math.isfinite(value) else None
-        return None
-
     def ingest_event(self, raw_event: Mapping[str, Any]) -> dict[str, Any] | None:
         """Deduplicate, clock-align, and update session-level state for one event."""
         if not isinstance(raw_event, Mapping):
             raise ValueError("raw_event must be a mapping")
+        offset, event = normalize_event(raw_event, self._recording_started_at)
+        processed = self._deduplicate(offset, event)
+        if processed is not None and offset is not None:
+            self._update_shopping(processed, offset)
+            if _event_kind(processed) == "viewer":
+                self._update_viewer(offset, _extract_viewer_count(processed))
+        return processed
+
+    def _deduplicate(self, offset: float | None, raw_event: Mapping[str, Any]) -> dict[str, Any] | None:
         event = dict(raw_event)
         msg_id = _extract_msg_id(event)
         if msg_id is not None and not self._remember_msg_id(msg_id):
             return None
-        synced_sec = self._event_synced_sec(event)
-        event["synced_sec"] = synced_sec
-        if synced_sec is not None:
-            kind = _event_kind(event)
-            if kind == "viewer":
-                count = _extract_viewer_count(event)
-                if count is not None:
-                    self._last_viewer_count = count
-            elif kind == "shopping":
-                snapshot = extract_active_shopping_snapshot(event, synced_sec)
-                if snapshot is not None and (
-                    self._active_shopping_snapshot is None
-                    or snapshot.pinned_at_sec >= self._active_shopping_snapshot.pinned_at_sec
-                ):
-                    self._active_shopping_snapshot = snapshot
+        event["synced_sec"] = offset
         return event
+
+    def _update_shopping(self, event: Mapping[str, Any], offset: float) -> None:
+        snapshot = extract_active_shopping_snapshot(event, offset)
+        if snapshot is not None and (
+            self._active_shopping_snapshot is None
+            or snapshot.pinned_at_sec >= self._active_shopping_snapshot.pinned_at_sec
+        ):
+            self._active_shopping_snapshot = snapshot
+
+    def _update_viewer(self, offset: float, count: int | None) -> None:
+        if count is not None and offset >= self._viewer_state_sec:
+            self._last_viewer_count = count
+            self._viewer_state_sec = offset
+
+    def _count_event(self, offset: float, event: Mapping[str, Any]) -> None:
+        kind = _event_kind(event)
+        index = math.floor(offset / self._frame_sec)
+        if kind == "viewer":
+            count = _extract_viewer_count(event)
+            if count is not None:
+                if index < self._next_frame:
+                    self._update_viewer(offset, count)
+                elif index not in self._viewer_updates or offset >= self._viewer_updates[index][0]:
+                    self._viewer_updates[index] = (offset, count)
+        if index < self._next_frame or kind not in {"comment", "like", "gift", "share", "follow", "join", "shopping"}:
+            return
+        frame = self._pending_frames.get(index)
+        if frame is None:
+            frame = self._pending_frames[index] = Frame5sSummary(frame_index=index, frame_entry=frame_entry_name(index))
+        if kind == "comment":
+            frame.comments_count += 1
+            frame.sales_keywords_count += count_sales_keywords(_extract_comment_text(event))
+        elif kind == "like":
+            frame.likes_count += _extract_like_count(event)
+        elif kind == "gift" and not _should_skip_gift(event):
+            frame.gift_diamonds += _extract_gift_diamonds(event)
+        elif kind == "share":
+            frame.shares_count += 1
+        elif kind == "follow":
+            frame.follows_count += 1
+        elif kind == "join":
+            frame.joins_count += 1
+        elif kind == "shopping":
+            frame.shopping_events_count += 1
 
     def build_segment_frames(
         self,
@@ -399,6 +447,7 @@ class EventSynchronizer:
         ws_status: WsStatusLiteral,
         has_chat_enabled: bool = True,
         is_final_segment: bool = False,
+        timed_events: Sequence[TimedEvent] | None = None,
     ) -> tuple[list[Frame5sSummary], ActiveShoppingSnapshot | None, list[dict[str, Any]]]:
         """Aggregate one segment's events into anonymous 5-second frame counters."""
         frame_indices = compute_segment_frame_indices(
@@ -409,70 +458,40 @@ class EventSynchronizer:
             is_final_segment=is_final_segment,
         )
         chat_enabled = bool(has_chat_enabled) and ws_status != "DEGRADED"
-        frames = [
-            Frame5sSummary(
-                frame_index=index,
-                frame_entry=frame_entry_name(index),
-                has_chat=chat_enabled,
+        if timed_events is None:
+            timed_events = sorted(
+                (normalize_event(event, self._recording_started_at) for event in raw_events),
+                key=lambda item: math.inf if item[0] is None else item[0],
             )
-            for index in frame_indices
-        ]
-        by_index = {frame.frame_index: frame for frame in frames}
-
-        ordered_events: list[tuple[bool, float, int, Mapping[str, Any]]] = []
-        for position, raw_event in enumerate(raw_events):
-            if not isinstance(raw_event, Mapping):
+        for offset, raw_event in timed_events:
+            if (processed := self._deduplicate(offset, raw_event)) is None:
                 continue
-            synced_sec = self._event_synced_sec(raw_event)
-            ordered_events.append(
-                (synced_sec is None, synced_sec if synced_sec is not None else 0.0, position, raw_event)
-            )
-        ordered_events.sort(key=lambda item: (item[0], item[1], item[2]))
+            if offset is not None:
+                self._count_event(offset, processed)
+            self._pending_logs.append((self._logged_until if offset is None else offset, processed))
 
-        base_viewer_count = self._last_viewer_count
-        viewer_updates: list[tuple[float, int]] = []
         synced_events: list[dict[str, Any]] = []
-        for _, _, _, raw_event in ordered_events:
-            processed = self.ingest_event(raw_event)
-            if processed is None:
-                continue
-            synced_events.append(processed)
-            synced_sec = processed.get("synced_sec")
-            if synced_sec is None:
-                continue
-            kind = _event_kind(processed)
-            if kind == "viewer":
-                count = _extract_viewer_count(processed)
-                if count is not None and synced_sec < actual_end_sec:
-                    viewer_updates.append((synced_sec, count))
-            if synced_sec < 0 or synced_sec >= actual_end_sec:
-                continue
-            frame = by_index.get(int(math.floor(synced_sec / self._frame_sec)))
-            if frame is None:
-                continue
-            if kind == "comment":
-                frame.comments_count += 1
-                frame.sales_keywords_count += count_sales_keywords(_extract_comment_text(processed))
-            elif kind == "like":
-                frame.likes_count += _extract_like_count(processed)
-            elif kind == "gift":
-                if not _should_skip_gift(processed):
-                    frame.gift_diamonds += _extract_gift_diamonds(processed)
-            elif kind == "share":
-                frame.shares_count += 1
-            elif kind == "follow":
-                frame.follows_count += 1
-            elif kind == "join":
-                frame.joins_count += 1
-            elif kind == "shopping":
-                frame.shopping_events_count += 1
+        future_logs: list[tuple[float, dict[str, Any]]] = []
+        for offset, processed in self._pending_logs:
+            if offset >= actual_end_sec:
+                future_logs.append((offset, processed))
+            elif offset >= self._logged_until:
+                synced_events.append(processed)
+                if processed["synced_sec"] is not None:
+                    self._update_shopping(processed, offset)
+        self._pending_logs = future_logs
+        self._logged_until = actual_end_sec
 
-        for frame in frames:
-            frame_end = (frame.frame_index + 1) * self._frame_sec
-            latest = base_viewer_count
-            for sec, count in viewer_updates:
-                if sec < frame_end:
-                    latest = count
-            frame.viewer_count = latest
-
+        frames: list[Frame5sSummary] = []
+        for index in frame_indices:
+            counts = self._pending_frames.pop(index, None)
+            frame = counts if chat_enabled and counts is not None else Frame5sSummary(
+                frame_index=index, frame_entry=frame_entry_name(index),
+            )
+            if viewer_update := self._viewer_updates.pop(index, None):
+                self._update_viewer(*viewer_update)
+            frame.has_chat = chat_enabled
+            frame.viewer_count = self._last_viewer_count if chat_enabled else 0
+            self._next_frame = index + 1
+            frames.append(frame)
         return frames, self._active_shopping_snapshot, synced_events

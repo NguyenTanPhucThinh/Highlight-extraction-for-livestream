@@ -10,14 +10,15 @@ import subprocess
 import tarfile
 import tempfile
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Literal
 
-from sqlalchemy import text
+from sqlalchemy import Connection, text
 
 from serving.common.config import Settings
 from serving.common.db import (
@@ -46,7 +47,8 @@ from serving.common.storage import (
     validate_uuid_str,
 )
 
-from .sync import EventSynchronizer, parse_iso_utc
+from .sync import EventSynchronizer, TimedEvent, parse_iso_utc
+from .watcher import LeaseLost, SessionFence
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +59,28 @@ class MediaError(RuntimeError):
 
 class MediaTimeoutError(MediaError):
     """A media subprocess exhausted its deadline and retry budget."""
+
+
+class SegmentDeliveryError(MediaError):
+    """The broker did not confirm delivery of the media segment."""
+
+
+def finish_session(db_engine: Any, session_id: str, *, error: Exception | None = None) -> None:
+    """Close collection, leaving successful sessions for downstream finalization."""
+    if db_engine is None:
+        return
+    with db_engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE sessions SET ended_at = NOW(), updated_at = NOW(), "
+                "status = CASE WHEN total_segments = 0 THEN 'FAILED' "
+                "WHEN :failed THEN 'PARTIAL' ELSE status END, "
+                "error_message = COALESCE(:failure, error_message), "
+                "ws_status = CASE WHEN ws_status = 'CONNECTED' THEN 'DISCONNECTED' ELSE ws_status END "
+                "WHERE id = :session_id AND status IN ('RECORDING', 'STREAMING')"
+            ),
+            {"session_id": session_id, "failed": error is not None, "failure": type(error).__name__ if error else None},
+        )
 
 
 @dataclass(frozen=True)
@@ -126,6 +150,7 @@ def build_rolling_segment_cmd(
     *,
     seg_duration_sec: int = 10,
     input_args: Sequence[str] = (),
+    output_args: Sequence[str] = (),
 ) -> list[str]:
     """Build the stream-copy FFmpeg command that writes rolling MPEG-TS segments."""
     if isinstance(seg_duration_sec, bool) or not isinstance(seg_duration_sec, int) or seg_duration_sec <= 0:
@@ -150,6 +175,7 @@ def build_rolling_segment_cmd(
         "0",
         "-segment_format",
         "mpegts",
+        *output_args,
         str(output_pattern),
     ]
 
@@ -402,10 +428,10 @@ def extract_frame_tar(
                         "-v",
                         "error",
                         "-y",
-                        "-ss",
-                        f"{local_sec:.6f}",
                         "-i",
                         str(segment_path.resolve()),
+                        "-ss",
+                        f"{local_sec:.6f}",
                         "-frames:v",
                         "1",
                         "-vf",
@@ -445,6 +471,7 @@ class RollingSegmentRecorder:
         has_chat_enabled: bool = True,
         work_dir: Path | None = None,
         policy: MediaSubprocessPolicy = DEFAULT_MEDIA_POLICY,
+        fence: SessionFence | None = None,
     ) -> None:
         self.session_id = validate_uuid_str(session_id, "session_id")
         if source_mode not in {"live", "replay"}:
@@ -458,6 +485,7 @@ class RollingSegmentRecorder:
         self.kafka_producer = kafka_producer
         self.db_engine = db_engine
         self.policy = policy
+        self._fence = fence
         self._ws_status: WsStatusLiteral = ws_status
         self._has_chat_enabled = bool(has_chat_enabled)
         self._synchronizer = EventSynchronizer(recording_started_at, frame_sec=settings.frame_sec)
@@ -487,6 +515,11 @@ class RollingSegmentRecorder:
     def work_dir(self) -> Path:
         return self._work_dir
 
+    def _transaction(self):
+        if self._fence is not None:
+            return self._fence.transaction()
+        return self.db_engine.begin() if self.db_engine is not None else nullcontext()
+
     def mark_ws_degraded(self, reason: str | None = None) -> None:
         """Degrade WebSocket metadata while keeping media capture active."""
         self._ws_status = "DEGRADED"
@@ -494,7 +527,7 @@ class RollingSegmentRecorder:
         if self.db_engine is None:
             return
         try:
-            with self.db_engine.begin() as connection:
+            with self._transaction() as connection:
                 connection.execute(
                     text(
                         "UPDATE sessions SET ws_status = :ws_status, error_message = :error_message, "
@@ -506,6 +539,8 @@ class RollingSegmentRecorder:
                         "session_id": self.session_id,
                     },
                 )
+        except LeaseLost:
+            raise
         except Exception:
             logger.warning("Failed to persist degraded ws_status for session")
 
@@ -523,6 +558,7 @@ class RollingSegmentRecorder:
 
     def _persist_telemetry(
         self,
+        connection: Connection,
         *,
         segment_index: int,
         actual_start_sec: float,
@@ -535,10 +571,7 @@ class RollingSegmentRecorder:
         events_jsonl_uri: str,
         collect_latency_ms: int,
     ) -> None:
-        if self.db_engine is None:
-            return
-        with self.db_engine.begin() as connection:
-            upsert_media_segment(
+        upsert_media_segment(
                 connection,
                 {
                     "session_id": self.session_id,
@@ -554,7 +587,7 @@ class RollingSegmentRecorder:
                     "status": SegmentStatus.COLLECTED.value,
                 },
             )
-            connection.execute(
+        connection.execute(
                 text(
                     "UPDATE sessions SET status = :status, "
                     "total_segments = GREATEST(total_segments, :total_segments), "
@@ -569,7 +602,7 @@ class RollingSegmentRecorder:
                     "session_id": self.session_id,
                 },
             )
-            insert_pipeline_metric(
+        insert_pipeline_metric(
                 connection,
                 {
                     "session_id": self.session_id,
@@ -579,24 +612,32 @@ class RollingSegmentRecorder:
                 },
             )
 
-    def _emit_dlq(self, segment_index: int, exc: BaseException) -> None:
+    def record_failure(self, segment_index: int, exc: Exception) -> None:
+        """Mark failed collection explicitly and attempt one privacy-safe DLQ delivery."""
+        if isinstance(exc, LeaseLost):
+            return
+        error_code = "MEDIA_ERROR"
+        if isinstance(exc, MediaTimeoutError):
+            error_code = "MEDIA_TIMEOUT"
+        elif isinstance(exc, SegmentDeliveryError):
+            error_code = "DELIVERY_FAILED"
+        try:
+            finish_session(self.db_engine, self.session_id, error=exc)
+        except Exception:
+            logger.warning("Failed to persist collection failure")
         if self.kafka_producer is None:
             return
-        error_code = "MEDIA_TIMEOUT" if isinstance(exc, MediaTimeoutError) else "MEDIA_ERROR"
         try:
             event = PipelineDlqEvent(
                 session_id=self.session_id,
                 stage="collect_segment",
                 segment_index=segment_index,
                 error_code=error_code,
-                error_message=str(exc) or "segment collection failed",
+                error_message=str(exc) if isinstance(exc, MediaError) else type(exc).__name__,
             )
-            publish_event(
-                self.kafka_producer,
-                self.settings.kafka_topic_dlq,
-                dlq_key(self.session_id),
-                event,
-            )
+            with self._transaction():
+                publish_event(self.kafka_producer, self.settings.kafka_topic_dlq, dlq_key(self.session_id), event,
+                              flush=True)
         except Exception:
             logger.warning("Failed to publish collect_segment DLQ event")
 
@@ -607,7 +648,8 @@ class RollingSegmentRecorder:
         raw_events: Sequence[Mapping[str, Any]] = (),
         *,
         is_final_segment: bool = False,
-        events_for_bounds: Callable[[float, float], Sequence[Mapping[str, Any]]] | None = None,
+        timed_events: Sequence[TimedEvent] | None = None,
+        probed: ProbeResult | None = None,
     ) -> SegmentArtifact:
         """Probe, bundle, upload, persist, and publish one closed rolling segment."""
         started = perf_counter()
@@ -615,9 +657,13 @@ class RollingSegmentRecorder:
             raise ValueError("segment_index must be a non-negative integer")
         segment_path = Path(ts_path)
         try:
-            probed = probe_media(segment_path, policy=self.policy)
+            if self._fence is not None:
+                with self._fence.transaction():
+                    pass
+            if probed is None:
+                probed = probe_media(segment_path, policy=self.policy)
         except MediaError as exc:
-            self._emit_dlq(segment_index, exc)
+            self.record_failure(segment_index, exc)
             raise
 
         if segment_index == 0:
@@ -632,7 +678,7 @@ class RollingSegmentRecorder:
         actual_end_sec = round(actual_start_sec + probed.duration_sec, 3)
         if actual_end_sec <= actual_start_sec:
             exc = MediaError("segment duration must be positive")
-            self._emit_dlq(segment_index, exc)
+            self.record_failure(segment_index, exc)
             raise exc
 
         segment_dir = self._work_dir / f"seg_{segment_index:05d}"
@@ -655,8 +701,6 @@ class RollingSegmentRecorder:
             audio_end_sec = actual_end_sec
             audio_overlap_sec = round(actual_start_sec - audio_start_sec, 3)
 
-            if events_for_bounds is not None:
-                raw_events = events_for_bounds(actual_start_sec, actual_end_sec)
             frames, snapshot, synced_events = self._synchronizer.build_segment_frames(
                 segment_index,
                 actual_start_sec,
@@ -665,6 +709,7 @@ class RollingSegmentRecorder:
                 ws_status=self._ws_status,
                 has_chat_enabled=self._has_chat_enabled,
                 is_final_segment=is_final_segment,
+                timed_events=timed_events,
             )
             extract_frame_tar(
                 segment_path,
@@ -715,30 +760,34 @@ class RollingSegmentRecorder:
                 frames_5s=frames,
             )
             collect_latency_ms = max(0, round((perf_counter() - started) * 1000))
-            self._persist_telemetry(
-                segment_index=segment_index,
-                actual_start_sec=actual_start_sec,
-                actual_end_sec=actual_end_sec,
-                audio_overlap_sec=audio_overlap_sec,
-                is_final_segment=is_final_segment,
-                video_ts_uri=video_ts_uri,
-                audio_flac_uri=audio_flac_uri,
-                frames_tar_uri=frames_tar_uri,
-                events_jsonl_uri=events_jsonl_uri,
-                collect_latency_ms=collect_latency_ms,
-            )
-            publish_event(
-                self.kafka_producer,
-                self.settings.kafka_topic_media_segments,
-                media_segment_key(self.session_id, segment_index, self.settings.kafka_segment_partitions),
-                event,
-            )
-        except MediaError as exc:
+            with self._transaction() as connection:
+                try:
+                    publish_event(
+                        self.kafka_producer,
+                        self.settings.kafka_topic_media_segments,
+                        media_segment_key(self.session_id, segment_index, self.settings.kafka_segment_partitions),
+                        event,
+                        flush=True,
+                    )
+                except Exception as exc:
+                    raise SegmentDeliveryError("Broker did not confirm media segment delivery.") from exc
+                if connection is not None:
+                    self._persist_telemetry(
+                        connection,
+                        segment_index=segment_index,
+                        actual_start_sec=actual_start_sec,
+                        actual_end_sec=actual_end_sec,
+                        audio_overlap_sec=audio_overlap_sec,
+                        is_final_segment=is_final_segment,
+                        video_ts_uri=video_ts_uri,
+                        audio_flac_uri=audio_flac_uri,
+                        frames_tar_uri=frames_tar_uri,
+                        events_jsonl_uri=events_jsonl_uri,
+                        collect_latency_ms=collect_latency_ms,
+                    )
+        except Exception as exc:
             shutil.rmtree(segment_dir, ignore_errors=True)
-            self._emit_dlq(segment_index, exc)
-            raise
-        except Exception:
-            shutil.rmtree(segment_dir, ignore_errors=True)
+            self.record_failure(segment_index, exc)
             raise
 
         self._segment_bounds[segment_index] = (actual_start_sec, actual_end_sec)
