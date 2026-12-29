@@ -9,9 +9,10 @@
 
 | Method | Path | Pipeline Stage | Notes |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/health` | Readiness | Reports independent status, version, mode (`mock`/`pytorch`/`onnx`/`learned`/`fixed`), and artifact URI for `encoder`, `model2`, and `expansion` |
-| `POST` | `/v1/encode` | Tier 0B (Stateless) | Runs SigLIP (`siglip-base-patch16-224`, `IMAGES_PER_FRAME=1`) + audio encoder ONCE per 5s frame; writes `features/<session_id>/frames_<from>_<to>.parquet` |
-| `POST` | `/v1/model2/predict` | Pipeline 1 (5s Detector) | Causal 5s highlight detector (12-36 frame history, missing-modality flags including dual-chat dropout) |
+| `GET` | `/health` | Readiness | Reports independent status, version, mode (`mock`/`pytorch`/`onnx`/`learned`/`fixed`), and artifact URI for `encoder`, `model2`, and `expansion` (fails closed `503` if internal `text_encoder` fails startup) |
+| `POST` | `/v1/encode` | Tier 0B (Stateless) | Runs SigLIP (`siglip-base-patch16-224`, `IMAGES_PER_FRAME=1..5` averaged without L2 normalization) + pure-NumPy 7-stat audio extractor + optional PhoBERT comment encoder ONCE per 5s frame; writes `features/<session_id>/frames_<from>_<to>.parquet` |
+| `POST` | `/v1/encode-text` | Tier 0B (Stateless) | Runs PhoBERT `[CLS]` text encoder ONCE per 5s speech frame; writes immutable `features/<session_id>/speech_<from>_<to>.parquet` |
+| `POST` | `/v1/model2/predict` | Pipeline 1 (5s Detector) | Causal 5-branch (`vision`, `speech`, `audio`, `comment`, `events`) `CTX=12` 5s highlight detector with missing-modality flags and backward-compatible mock/legacy support |
 | `POST` | `/v1/expand` | Pipeline 2 (Expansion) | `O(1)` 6-feature linear expansion using `expansion_head.json` + `[-60s, +120s]` safe fallback |
 
 *Note:* Pipeline 3 (async post-clip VLM product extraction) runs separately in `serving/vlm_worker/` behind `VLMProvider` (see [`stt-provider-contract.md`](stt-provider-contract.md)) so heavy VLM calls never share the low-latency `model-service` process.
@@ -30,13 +31,15 @@
   }
 }
 ```
-Returns HTTP `503` if any required artifact or `expansion_head.json` fails schema/NaN/feature-name validation.
+Returns HTTP `503` if any required artifact, `text_encoder`, or `expansion_head.json` fails schema/NaN/feature-name validation.
+The `models` object preserves the exact three keys `{"encoder", "model2", "expansion"}`.
 
 ---
 
 ## 3. `POST /v1/encode` (Single-Pass Multimodal Feature Extractor)
 
-Consumes a batch of 5-second frames from one rolling 10s segment, reads JPEGs from `frames_tar_uri`, runs SigLIP once per frame (`float16[768]`) and optional audio encoding, and writes immutable `features/<session_id>/frames_<from>_<to>.parquet` to MinIO.
+Consumes a batch of 5-second frames from one rolling 10s segment and reads JPEGs from `frames_tar_uri`.
+It runs SigLIP once per frame sample (averaging samples per frame into raw finite `float16[768]` without L2 unit normalization), strips `audio_overlap_sec` before computing pure-NumPy 7-dim `audio_stats` (`[db_mean, db_max, db_std, f0_mean, f0_std, silence_ratio, spectral_centroid_mean]`), optionally reads last-5 comments per frame from MinIO `events_jsonl_uri` via `TextEncoder`, and writes immutable 8-column `features/<session_id>/frames_<from>_<to>.parquet` to MinIO.
 
 **Request:**
 ```json
@@ -46,6 +49,10 @@ Consumes a batch of 5-second frames from one rolling 10s segment, reads JPEGs fr
   "segment_index": 2,
   "frames_tar_uri": "s3://highlight-lake/sessions/9f11a4f4-31be-450b-8c7e-1234567890ab/frames/seg_00002_frames.tar",
   "audio_flac_uri": "s3://highlight-lake/sessions/9f11a4f4-31be-450b-8c7e-1234567890ab/audio/seg_00002.flac",
+  "actual_start_sec": 20.04,
+  "audio_overlap_sec": 2.0,
+  "events_jsonl_uri": "s3://highlight-lake/sessions/9f11a4f4-31be-450b-8c7e-1234567890ab/events/seg_00002.jsonl",
+  "enable_comment_embedding": true,
   "frames": [
     {"frame_index": 4, "frame_entry": "frame_000004.jpg"},
     {"frame_index": 5, "frame_entry": "frame_000005.jpg"}
@@ -61,7 +68,39 @@ Consumes a batch of 5-second frames from one rolling 10s segment, reads JPEGs fr
   "model_version": "siglip-base-patch16-224",
   "artifact_uri": "s3://highlight-lake/features/9f11a4f4-31be-450b-8c7e-1234567890ab/frames_000004_000005.parquet",
   "has_image_flags": [true, true],
+  "has_comment_flags": [true, false],
   "inference_latency_ms": 620
+}
+```
+
+---
+
+## 3.1. `POST /v1/encode-text` (PhoBERT Speech Text Embedding)
+
+Encodes per-frame midpoint speech transcripts into `float16[768]` `[CLS]` embeddings and writes immutable `features/<session_id>/speech_<from>_<to>.parquet` (`[frame_index, has_speech, speech_vector]`) with `IfNoneMatch="*"`.
+
+**Request:**
+```json
+{
+  "schema_version": "2.0",
+  "session_id": "9f11a4f4-31be-450b-8c7e-1234567890ab",
+  "segment_index": 2,
+  "frames": [
+    {"frame_index": 4, "text": "Chot don ao cotton 99k"},
+    {"frame_index": 5, "text": ""}
+  ]
+}
+```
+
+**Response:**
+```json
+{
+  "schema_version": "2.0",
+  "session_id": "9f11a4f4-31be-450b-8c7e-1234567890ab",
+  "model_version": "phobert-base",
+  "artifact_uri": "s3://highlight-lake/features/9f11a4f4-31be-450b-8c7e-1234567890ab/speech_000004_000005.parquet",
+  "has_speech_flags": [true, false],
+  "inference_latency_ms": 12
 }
 ```
 
@@ -69,8 +108,9 @@ Consumes a batch of 5-second frames from one rolling 10s segment, reads JPEGs fr
 
 ## 4. `POST /v1/model2/predict` (Pipeline 1: 5s Causal Highlight Detector)
 
-Scores one or more 5-second frames using causal history (`<= t`, typically 12-36 frames = 60-180s) with explicit missing-modality flags so `DEVICE_BLOCKED` dual-chat outages degrade gracefully.
+Scores one or more 5-second frames using causal history (`<= t`, up to `ctx_frames=12` frames via optional `context_frames`) across the 5 branches (`vision`, `speech`, `audio`, `comment`, `events`) with explicit inverted `missing_flags` (`1.0=missing`) so `DEVICE_BLOCKED` dual-chat outages and disabled text toggles degrade gracefully.
 Spark batches ready frames across the active micro-batch into batched `/v1/model2/predict` calls using HTTP keep-alive connection pooling and bounded timeouts rather than issuing per-frame serial requests.
+When the exported ONNX manifest sets `tokenizer_or_encoder="external_feature_store"`, `OnnxModel2Predictor` reads `vision`, `comment`, and `speech` vectors from MinIO (`load_segments=False`), reads `audio_features_z` and `events_features_z` from the request, groups causal sliding windows by sequence length `T`, and scores `scores[:, -1]` against `manifest.threshold` (falling back to `HIGHLIGHT_SEED_THRESHOLD`).
 
 **Request:**
 ```json
@@ -78,6 +118,7 @@ Spark batches ready frames across the active micro-batch into batched `/v1/model
   "schema_version": "2.0",
   "session_id": "9f11a4f4-31be-450b-8c7e-1234567890ab",
   "features_uri": "s3://highlight-lake/features/9f11a4f4-31be-450b-8c7e-1234567890ab/",
+  "context_frames": [],
   "frames": [
     {
       "frame_index": 96,
@@ -85,6 +126,7 @@ Spark batches ready frames across the active micro-batch into batched `/v1/model
       "has_audio": true,
       "has_text": true,
       "has_chat": true,
+      "has_comment": true,
       "text": "Giam soc chi con 99k trong 2 phut nha",
       "chat_counts_z": {
         "comments_count": 2.4,
@@ -93,7 +135,9 @@ Spark batches ready frames across the active micro-batch into batched `/v1/model
         "gift_diamonds": 0.5,
         "viewer_count": 0.9,
         "shopping_events_count": 2.0
-      }
+      },
+      "audio_features_z": [0.1, 0.2, 0.0, 0.4, -0.1, 0.5, -0.3, 0.2],
+      "events_features_z": [1.1, 0.8, 0.0, 0.2, 0.5, 0.3, 0.4, 1.5]
     }
   ]
 }

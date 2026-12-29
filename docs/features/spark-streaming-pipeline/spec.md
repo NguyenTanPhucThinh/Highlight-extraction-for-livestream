@@ -11,11 +11,11 @@
 Execute Tier 0B stateless feature fan-out (`session_id:seg_bucket`) and stateful Spark Structured Streaming (`session_id` with **RocksDB State Store**) powering **Pipeline 1** (`model2` + `group_runs` last-frame seed) and **Pipeline 2** (`O(1)` running stats + `+195s` lookahead + `/v1/expand` + `finish()`).
 
 ### In-Scope
-- [ ] **Tier 0B Fan-Out:** Consume `livestream.media.segments` (key `session_id:seg_bucket`), invoke `STTProvider` (+ hallucination filter + 2s midpoint dedup -> `segments_<k>.jsonl`) and `POST /v1/encode` (-> `frames_<from>_<to>.parquet`), emit `livestream.frames.ready` re-keyed by `session_id` carrying compact `segment_metadata` on **both** `stt` and `encode`.
+- [x] **Tier 0B Fan-Out:** Consume `livestream.media.segments` (key `session_id:seg_bucket`), invoke `STTProvider` (+ hallucination filter + 2s midpoint dedup -> `segments_<k>.jsonl`, plus optional `POST /v1/encode-text` -> `speech_<from>_<to>.parquet` when `ENABLE_SPEECH_EMBEDDING=True` with clean fallback) and `POST /v1/encode` (forwarding `actual_start_sec`, `audio_overlap_sec`, `events_jsonl_uri` -> `frames_<from>_<to>.parquet`), emit `livestream.frames.ready` re-keyed by `session_id` carrying compact `segment_metadata` on **both** `stt` and `encode`.
   On permanent segment failure (DLQ), emit a `"status": "DEGRADED"` tombstone so Spark never deadlocks.
-- [ ] **Tier 1 - Pipeline 1 (`applyInPandasWithState` + RocksDB):**
-  - Maintain online causal z-score stats, `img_sum[768]`, `img_count`, and `df_count` inside checkpointed Spark state (preventing replay split-brain), advancing frames sequentially by `frame_index` with `SEGMENT_JOIN_TIMEOUT_SEC=30` safety-net timeout.
-  - Batch ready frames across the micro-batch into `POST /v1/model2/predict` (HTTP keep-alive pool, bounded timeout, passing `has_chat=false` on `DEVICE_BLOCKED`).
+- [x] **Tier 1 - Pipeline 1 (`applyInPandasWithState` + RocksDB):**
+  - Maintain online causal z-score stats (`online_zscore`, `events_zscore` 8 cols, `audio_zscore` 8 cols), `last_viewer_count`, `img_sum[768]`, `img_count`, and `df_count` inside checkpointed Spark state (preventing replay split-brain), advancing frames sequentially by `frame_index` with `SEGMENT_JOIN_TIMEOUT_SEC=30` safety-net timeout.
+  - Batch ready frames across the micro-batch into `POST /v1/model2/predict` (HTTP keep-alive pool, bounded timeout, passing up to `MODEL2_CTX_FRAMES - 1` `context_frames`, `audio_features_z`, `events_features_z`, `has_comment`, and `has_chat=false` on `DEVICE_BLOCKED`).
   - Run stateful `group_runs(gap=2, shortest=3, longest=12)` choosing **last frame** as `seed_frame` -> persist `highlight_seeds` & emit `livestream.highlights.seeds`.
 - [ ] **Tier 2 - Pipeline 2:**
   - Wait until `finalized_until_sec >= seed_sec + 195.0` (or `is_final_segment=true`), snapshotting `img_sum`/`df_count` at exact `frame == seed + 37`.

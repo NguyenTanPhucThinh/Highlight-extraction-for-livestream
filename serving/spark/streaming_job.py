@@ -102,19 +102,39 @@ def _load_segment_features(
 ) -> SegmentFeaturePayload:
     transcripts = []
     vectors = {}
-    if stt_event is not None and stt_event.status == "OK" and stt_event.artifact_uri is not None:
-        content = read_object(store, *parse_s3_uri(stt_event.artifact_uri))
-        transcripts = [TranscriptSegment.model_validate_json(line) for line in content.splitlines() if line.strip()]
+    audio_stats: dict[int, list[float]] = {}
+    has_comment: dict[int, bool] = {}
+    has_speech: dict[int, bool] = {}
+    if stt_event is not None and stt_event.status == "OK":
+        if stt_event.artifact_uri is not None:
+            content = read_object(store, *parse_s3_uri(stt_event.artifact_uri))
+            transcripts = [TranscriptSegment.model_validate_json(line) for line in content.splitlines() if line.strip()]
+        if stt_event.speech_artifact_uri is not None:
+            speech_table = pq.read_table(io.BytesIO(read_object(store, *parse_s3_uri(stt_event.speech_artifact_uri))))
+            for row in speech_table.to_pylist():
+                has_speech[int(row["frame_index"])] = bool(row.get("has_speech"))
     if encode_event is not None and encode_event.status == "OK" and encode_event.artifact_uri is not None:
         table = pq.read_table(io.BytesIO(read_object(store, *parse_s3_uri(encode_event.artifact_uri))))
         flags = dict(zip(encode_event.frame_indices, encode_event.has_image_flags or [], strict=True))
+        cols = set(table.column_names)
         for row in table.to_pylist():
             index = row["frame_index"]
             if index not in flags:
                 continue
             present = bool(flags[index] and row["has_image"])
-            vectors[index] = (present, row["image_vector"] if present else None, bool(row.get("audio_vector")))
-    return SegmentFeaturePayload(vectors, transcripts)
+            has_audio = bool(row["has_audio"]) if "has_audio" in cols else bool(row.get("audio_vector"))
+            vectors[index] = (present, row["image_vector"] if present else None, has_audio)
+            if "audio_stats" in cols and row.get("audio_stats") is not None:
+                audio_stats[index] = [float(v) for v in row["audio_stats"]]
+            if "has_comment" in cols:
+                has_comment[index] = bool(row.get("has_comment"))
+    return SegmentFeaturePayload(
+        vectors,
+        transcripts,
+        audio_stats=audio_stats,
+        has_comment=has_comment,
+        has_speech=has_speech,
+    )
 
 
 def _encode_output(output: StatefulStepOutput) -> str:

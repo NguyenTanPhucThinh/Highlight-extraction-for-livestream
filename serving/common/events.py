@@ -145,6 +145,7 @@ class FramesReadyEvent(KafkaEventBase):
     has_text: bool | None = None
     features_uri: S3Reference
     artifact_uri: S3Reference | None = None
+    speech_artifact_uri: S3Reference | None = None
     latency_ms: int = Field(ge=0)
     segment_metadata: SegmentMetadata
 
@@ -156,6 +157,8 @@ class FramesReadyEvent(KafkaEventBase):
             raise ValueError("artifact_uri is required when status is OK")
         if self.status == "DEGRADED" and self.artifact_uri is not None:
             raise ValueError("artifact_uri must be null when status is DEGRADED")
+        if self.speech_artifact_uri is not None and (self.modality != "stt" or self.status != "OK"):
+            raise ValueError("speech_artifact_uri is allowed only on OK stt events")
         if self.modality == "encode":
             if self.has_text is not None:
                 raise ValueError("has_text must be null for encode events")

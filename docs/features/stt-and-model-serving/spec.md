@@ -12,10 +12,11 @@ Provide pluggable Vietnamese STT (with mandatory shared hallucination filter), t
 
 ### In-Scope
 - [ ] `STTProvider` (`deepgram`, `google`, `azure`, `mock`) aligned with `training/` STT choice + shared **STT Hallucination Filter** (repetitive loops, music hallucinations, promo boilerplate).
-- [ ] `serving/model_service/` endpoints:
-  - `GET /health` (independent status for `encoder`, `model2`, `expansion`; HTTP `503` on bad manifest/`expansion_head.json`)
-  - `POST /v1/encode` (single-pass SigLIP `siglip-base-patch16-224` `float16[768]` + audio encoder writing `features/<session_id>/frames_<from>_<to>.parquet`, plus deterministic mock mode)
-  - `POST /v1/model2/predict` (Pipeline 1 batched causal 5s highlight detector with missing-modality flags including dual-chat dropout, plus mock mode)
+- [x] `serving/model_service/` endpoints:
+  - `GET /health` (independent status for `encoder`, `model2`, `expansion`; HTTP `503` on bad manifest/`text_encoder`/`expansion_head.json`)
+  - `POST /v1/encode` (single-pass SigLIP `siglip-base-patch16-224` averaged across `IMAGES_PER_FRAME` samples into raw finite `float16[768]` + pure-NumPy 7-dim acoustic stats stripping `audio_overlap_sec` + optional MinIO-only PhoBERT comment embeddings writing 8-column `features/<session_id>/frames_<from>_<to>.parquet`, plus deterministic mock mode)
+  - `POST /v1/encode-text` (PhoBERT `[CLS]` speech text encoder writing immutable `features/<session_id>/speech_<from>_<to>.parquet`)
+  - `POST /v1/model2/predict` (Pipeline 1 batched causal `CTX=12` 5-branch highlight detector with missing-modality flags, `context_frames`, and backward-compatible mock/legacy mode)
   - `POST /v1/expand` (Pipeline 2 `O(1)` 6-feature expansion using `HUONG_DAN.md` math + `total_frames` + pruned local-vocab `running_df_counts` + `expansion_head.json` + `[-60s, +120s]` fallback)
 - [ ] `VLMProvider` protocol (`mock`, `gemini`, `openai_compatible`) isolated under `serving/vlm_worker/providers/`, accepting `active_shopping_snapshot_at_start` alongside in-clip shopping events.
 

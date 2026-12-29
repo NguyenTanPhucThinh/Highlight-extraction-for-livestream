@@ -13,12 +13,15 @@ from serving.common.inference import (
     ClipExpander,
     EncodeRequest,
     EncodeResponse,
+    EncodeTextRequest,
+    EncodeTextResponse,
     ExpandRequest,
     ExpandResponse,
     FrameEncoder,
     Model2Predictor,
     Model2PredictRequest,
     Model2PredictResponse,
+    TextEncoder,
 )
 
 TRANSIENT_STATUSES = frozenset({429, 502, 503, 504})
@@ -43,6 +46,7 @@ class ModelServiceClient(Protocol):
     """Identical inference ports for HTTP and embedded deployments."""
 
     def encode(self, request: EncodeRequest) -> EncodeResponse: ...
+    def encode_text(self, request: EncodeTextRequest) -> EncodeTextResponse: ...
     def predict_model2(self, request: Model2PredictRequest) -> Model2PredictResponse: ...
     def expand(self, request: ExpandRequest) -> ExpandResponse: ...
     def close(self) -> None: ...
@@ -99,6 +103,13 @@ class HttpModelServiceClient:
             raise ModelClientError("encoder response does not match the requested frames")
         return response
 
+    def encode_text(self, request: EncodeTextRequest) -> EncodeTextResponse:
+        """Encode frame speech transcripts using the configured remote text encoder."""
+        response = self._post("/v1/encode-text", request, EncodeTextResponse)
+        if response.session_id != request.session_id or len(response.has_speech_flags) != len(request.frames):
+            raise ModelClientError("text encoder response does not match the requested frames")
+        return response
+
     def predict_model2(self, request: Model2PredictRequest) -> Model2PredictResponse:
         """Score every requested frame in the same order."""
         response = self._post("/v1/model2/predict", request, Model2PredictResponse)
@@ -125,21 +136,33 @@ class EmbeddedModelServiceClient:
 
     def __init__(
         self, *, settings: Settings | None = None, encoder: FrameEncoder | None = None,
+        text_encoder: TextEncoder | None = None,
         predictor: Model2Predictor | None = None, expander: ClipExpander | None = None,
         s3_client: Any | None = None,
     ) -> None:
-        from serving.model_service.encoders import create_encoder
+        from serving.model_service.encoders import create_encoder, create_text_encoder
         from serving.model_service.expansion import create_clip_expander
         from serving.model_service.predictors import create_model2_predictor
 
         settings = settings or get_settings()
-        self.encoder = encoder if encoder is not None else create_encoder(settings, s3_client=s3_client)
+        self.text_encoder = (
+            text_encoder if text_encoder is not None else create_text_encoder(settings, s3_client=s3_client)
+        )
+        self.encoder = (
+            encoder
+            if encoder is not None
+            else create_encoder(settings, s3_client=s3_client, text_encoder=self.text_encoder)
+        )
         self.predictor = predictor if predictor is not None else create_model2_predictor(settings, s3_client=s3_client)
         self.expander = expander if expander is not None else create_clip_expander(settings, s3_client=s3_client)
 
     def encode(self, request: EncodeRequest) -> EncodeResponse:
         """Encode with the embedded encoder."""
         return self.encoder.encode(request)
+
+    def encode_text(self, request: EncodeTextRequest) -> EncodeTextResponse:
+        """Encode frame speech transcripts with the embedded text encoder."""
+        return self.text_encoder.encode_speech(request)
 
     def predict_model2(self, request: Model2PredictRequest) -> Model2PredictResponse:
         """Score with the embedded detector."""
@@ -151,7 +174,7 @@ class EmbeddedModelServiceClient:
 
     def close(self) -> None:
         """Release optional resources owned by embedded components."""
-        for component in (self.encoder, self.predictor, self.expander):
+        for component in (self.encoder, self.text_encoder, self.predictor, self.expander):
             close = getattr(component, "close", None)
             if close is not None:
                 close()

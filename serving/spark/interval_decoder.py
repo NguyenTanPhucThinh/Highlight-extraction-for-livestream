@@ -32,6 +32,26 @@ CHAT_ZSCORE_FIELDS = (
     "shopping_events_count",
 )
 COUNT_FIELDS = (*CHAT_ZSCORE_FIELDS, "shares_count", "follows_count", "joins_count")
+EVENTS_FEATURE_NAMES: tuple[str, ...] = (
+    "comments_count",
+    "likes_count",
+    "shares_count",
+    "follows_count",
+    "gift_diamonds",
+    "joins_count",
+    "viewer_delta",
+    "shopping_flag",
+)
+AUDIO_FEATURE_NAMES: tuple[str, ...] = (
+    "db_mean",
+    "db_max",
+    "db_std",
+    "f0_mean",
+    "f0_std",
+    "words_per_sec",
+    "silence_ratio",
+    "spectral_centroid_mean",
+)
 
 
 @dataclass(frozen=True)
@@ -39,6 +59,7 @@ class PipelineConfig:
     """The bounded reference algorithm parameters."""
 
     frame_sec: int = 5
+    ctx_frames: int = 12
     seed_threshold: float = 0.50
     run_gap_frames: int = 2
     run_min_frames: int = 3
@@ -59,7 +80,8 @@ class PipelineConfig:
     def from_settings(cls, settings: Settings) -> PipelineConfig:
         """Use shared settings without introducing another configuration surface."""
         return cls(
-            frame_sec=settings.frame_sec, seed_threshold=settings.highlight_seed_threshold,
+            frame_sec=settings.frame_sec, ctx_frames=settings.model2_ctx_frames,
+            seed_threshold=settings.highlight_seed_threshold,
             run_gap_frames=settings.highlight_run_gap_frames, run_min_frames=settings.highlight_run_min_frames,
             run_max_frames=settings.highlight_run_max_frames,
             clip_min_duration_sec=settings.clip_min_duration_sec, clip_max_duration_sec=settings.clip_max_duration_sec,
@@ -229,6 +251,9 @@ class SegmentFeaturePayload:
 
     frame_vectors: dict[int, tuple[bool, list[float] | None, bool]]
     transcript_segments: list[TranscriptSegment]
+    audio_stats: dict[int, list[float]] = field(default_factory=dict)
+    has_comment: dict[int, bool] = field(default_factory=dict)
+    has_speech: dict[int, bool] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -264,6 +289,9 @@ class SessionStreamState:
         self.df_frames = 0
         self.frame_grams: dict[int, list[str]] = {}
         self.online_zscore = {name: OnlineZScoreStats() for name in CHAT_ZSCORE_FIELDS}
+        self.events_zscore = {name: OnlineZScoreStats() for name in EVENTS_FEATURE_NAMES}
+        self.audio_zscore = {name: OnlineZScoreStats() for name in AUDIO_FEATURE_NAMES}
+        self.last_viewer_count: int | None = None
         self.total_frames = 0
         self.open_run: dict[str, Any] | None = None
         self.pending_seeds: list[dict[str, Any]] = []
@@ -504,6 +532,38 @@ class SessionStreamState:
                 has_chat = frame.has_chat and event.segment_metadata.ws_status != "DEGRADED"
                 counts_z = {name: self.online_zscore[name].observe(getattr(frame, name))
                             for name in CHAT_ZSCORE_FIELDS} if has_chat else {}
+                if has_chat:
+                    if frame.viewer_count > 0 or self.last_viewer_count is None:
+                        current_viewer = frame.viewer_count
+                    else:
+                        current_viewer = self.last_viewer_count
+                    viewer_delta = (
+                        float(current_viewer - self.last_viewer_count)
+                        if self.last_viewer_count is not None
+                        else 0.0
+                    )
+                    self.last_viewer_count = current_viewer
+                    raw_events = {
+                        "comments_count": math.log1p(max(0, frame.comments_count)),
+                        "likes_count": math.log1p(max(0, frame.likes_count)),
+                        "shares_count": math.log1p(max(0, frame.shares_count)),
+                        "follows_count": math.log1p(max(0, frame.follows_count)),
+                        "gift_diamonds": math.log1p(max(0, frame.gift_diamonds)),
+                        "joins_count": math.log1p(max(0, frame.joins_count)),
+                        "viewer_delta": (
+                            math.copysign(math.log1p(abs(viewer_delta)), viewer_delta)
+                            if viewer_delta != 0.0
+                            else 0.0
+                        ),
+                        "shopping_flag": 1.0 if frame.shopping_events_count > 0 else 0.0,
+                    }
+                    events_features_z = [
+                        max(-5.0, min(5.0, self.events_zscore[name].observe(raw_events[name])))
+                        for name in EVENTS_FEATURE_NAMES
+                    ]
+                else:
+                    events_features_z = [0.0] * len(EVENTS_FEATURE_NAMES)
+
                 words = []
                 for segment in payload.transcript_segments:
                     tokens = segment.text.split()
@@ -514,17 +574,55 @@ class SessionStreamState:
                                  if index * self.config.frame_sec <= segment.start_sec + (offset + 0.5) * width
                                  < (index + 1) * self.config.frame_sec)
                 text = " ".join(words)
-                has_text = speech is not None and speech.status == "OK"
+                stt_ok = speech is not None and speech.status == "OK"
+                has_text = bool(stt_ok and payload.has_speech.get(index, True))
+                has_comment = (
+                    bool(encoded is not None and encoded.status == "OK" and payload.has_comment[index])
+                    if index in payload.has_comment
+                    else None
+                )
+                if has_audio:
+                    stats = payload.audio_stats.get(index, [0.0] * 7)
+                    if len(stats) != 7:
+                        stats = [0.0] * 7
+                    words_per_sec = len(words) / self.config.frame_sec if stt_ok else 0.0
+                    raw_audio = {
+                        "db_mean": float(stats[0]),
+                        "db_max": float(stats[1]),
+                        "db_std": float(stats[2]),
+                        "f0_mean": float(stats[3]),
+                        "f0_std": float(stats[4]),
+                        "words_per_sec": words_per_sec,
+                        "silence_ratio": float(stats[5]),
+                        "spectral_centroid_mean": float(stats[6]),
+                    }
+                    audio_features_z = [
+                        max(-5.0, min(5.0, self.audio_zscore[name].observe(raw_audio[name])))
+                        for name in AUDIO_FEATURE_NAMES
+                    ]
+                else:
+                    audio_features_z = [0.0] * len(AUDIO_FEATURE_NAMES)
                 model_input = Model2FrameInput(
                     frame_index=index, has_image=present, has_audio=has_audio, has_text=has_text,
-                    has_chat=has_chat, chat_counts_z=counts_z, text=text if has_text else "",
+                    has_chat=has_chat, has_comment=has_comment, chat_counts_z=counts_z,
+                    text=text if has_text else "",
+                    audio_features_z=audio_features_z, events_features_z=events_features_z,
                 )
                 staged.append((event, frame, vector if present else None, model_input))
         if not staged:
             return output
         self.transcript_segments.sort(key=lambda segment: (segment.start_sec, segment.end_sec))
+        context_limit = max(0, self.config.ctx_frames - 1)
+        first_staged_index = staged[0][3].frame_index
+        prior_indices = [idx for idx in sorted(self.hot_frames) if idx < first_staged_index][-context_limit:]
+        context_frames = [
+            Model2FrameInput.model_validate(self.hot_frames[idx]["model2_input"])
+            for idx in prior_indices
+            if "model2_input" in self.hot_frames[idx]
+        ]
         predicted = model_client.predict_model2(Model2PredictRequest(
-            session_id=self.session_id, features_uri=self.features_uri, frames=[item[3] for item in staged],
+            session_id=self.session_id, features_uri=self.features_uri,
+            context_frames=context_frames, frames=[item[3] for item in staged],
         ))
         expected = [item[3].frame_index for item in staged]
         if predicted.session_id != self.session_id or [item.frame_index for item in predicted.predictions] != expected:
@@ -542,7 +640,10 @@ class SessionStreamState:
                 self.img_count += 1
             self.total_frames = index + 1
             self.finalized_until_sec = min((index + 1) * self.config.frame_sec, event.segment_metadata.actual_end_sec)
-            self.hot_frames[index] = {"has_image": model_input.has_image}
+            self.hot_frames[index] = {
+                "has_image": model_input.has_image,
+                "model2_input": model_input.model_dump(mode="json"),
+            }
             self.open_run, closed = _advance_run(
                 self.open_run, index, prediction.score, threshold=self.config.seed_threshold,
                 gap=self.config.run_gap_frames, shortest=self.config.run_min_frames, longest=self.config.run_max_frames,
@@ -593,6 +694,8 @@ class SessionStreamState:
         values = dict(vars(self))
         values["config"] = asdict(self.config)
         values["online_zscore"] = {name: asdict(stats) for name, stats in self.online_zscore.items()}
+        values["events_zscore"] = {name: asdict(stats) for name, stats in self.events_zscore.items()}
+        values["audio_zscore"] = {name: asdict(stats) for name, stats in self.audio_zscore.items()}
         values["transcript_segments"] = [segment.model_dump(mode="json") for segment in self.transcript_segments]
         return json.dumps(values, separators=(",", ":"), allow_nan=False)
 
@@ -605,6 +708,19 @@ class SessionStreamState:
         for name in ("segment_buffer", "hot_frames", "segment_refs", "frame_grams"):
             values[name] = {int(index): value for index, value in values[name].items()}
         values["online_zscore"] = {name: OnlineZScoreStats(**stats) for name, stats in values["online_zscore"].items()}
+        if "events_zscore" in values:
+            values["events_zscore"] = {
+                name: OnlineZScoreStats(**stats) for name, stats in values["events_zscore"].items()
+            }
+        else:
+            values["events_zscore"] = {name: OnlineZScoreStats() for name in EVENTS_FEATURE_NAMES}
+        if "audio_zscore" in values:
+            values["audio_zscore"] = {
+                name: OnlineZScoreStats(**stats) for name, stats in values["audio_zscore"].items()
+            }
+        else:
+            values["audio_zscore"] = {name: OnlineZScoreStats() for name in AUDIO_FEATURE_NAMES}
+        values.setdefault("last_viewer_count", None)
         values["transcript_segments"] = [TranscriptSegment.model_validate(segment)
                                          for segment in values["transcript_segments"]]
         if "df_last_seen" not in values:

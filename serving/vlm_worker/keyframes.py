@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 _PARQUET_RANGE_RE = re.compile(r"(?:^|/)frames_(\d+)_(\d+)\.parquet$")
 _FRAME_JPG_RE = re.compile(r"frame_(\d{6})\.jpg$")
+_FRAME_SAMPLE_JPG_RE = re.compile(r"frame_(\d{6})_(\d+)\.jpg$")
 
 
 def _is_not_found(exc: ClientError) -> bool:
@@ -219,9 +220,10 @@ def extract_keyframes_from_tars(
     frames_tar_uris: Sequence[str],
     target_frame_indices: Sequence[int] | None = None,
 ) -> dict[int, bytes]:
-    """Extract canonical ``frame_XXXXXX.jpg`` JPEG bytes safely using Python ``tarfile``."""
+    """Extract canonical ``frame_XXXXXX.jpg`` or middle sample JPEG bytes safely using Python ``tarfile``."""
     target_set = set(target_frame_indices) if target_frame_indices is not None else None
     extracted: dict[int, bytes] = {}
+    samples: dict[int, dict[int, bytes]] = {}
 
     for uri in frames_tar_uris:
         bucket, key = parse_s3_uri(uri)
@@ -244,18 +246,31 @@ def extract_keyframes_from_tars(
                     continue
                 if len(posix_parts) > 2 or (len(posix_parts) == 2 and posix_parts[0] != "."):
                     continue
-                match = _FRAME_JPG_RE.fullmatch(posix_parts[-1])
-                if match is None:
+                filename = posix_parts[-1]
+                single_match = _FRAME_JPG_RE.fullmatch(filename)
+                sample_match = None if single_match is not None else _FRAME_SAMPLE_JPG_RE.fullmatch(filename)
+                if single_match is None and sample_match is None:
                     continue
-                frame_idx = int(match.group(1))
+                frame_idx = int((single_match or sample_match).group(1))
                 if target_set is not None and frame_idx not in target_set:
                     continue
                 handle = tf.extractfile(member)
                 if handle is None:
                     continue
                 data = handle.read()
-                if data:
+                if not data:
+                    continue
+                if single_match is not None:
                     extracted[frame_idx] = data
+                else:
+                    assert sample_match is not None
+                    samples.setdefault(frame_idx, {})[int(sample_match.group(2))] = data
+
+    for frame_idx, per_sample in samples.items():
+        if frame_idx in extracted or not per_sample:
+            continue
+        ordered = [per_sample[idx] for idx in sorted(per_sample)]
+        extracted[frame_idx] = ordered[len(ordered) // 2]
     return extracted
 
 

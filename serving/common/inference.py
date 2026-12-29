@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import math
-from typing import Literal, Protocol, Self
+from typing import TYPE_CHECKING, Literal, Protocol, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .storage import S3Reference, UuidText
 
+if TYPE_CHECKING:
+    import numpy as np
+
 ENCODER_EMBEDDING_DIM = 768
+MODEL2_BRANCHES: tuple[str, ...] = ("vision", "speech", "audio", "comment", "events")
+AUDIO_STAT_DIM: int = 7
+AUDIO_FEATURE_DIM: int = 8
+EVENTS_FEATURE_DIM: int = 8
 CANONICAL_EXPANSION_FEATURES: tuple[str, ...] = (
     "image_same",
     "word_same",
@@ -161,7 +168,7 @@ class EncodeFrameInput(BaseModel):
 class EncodeRequest(BaseModel):
     """Request to extract SigLIP and audio features for one rolling segment."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     schema_version: Literal["2.0"] = "2.0"
     session_id: UuidText
@@ -169,6 +176,10 @@ class EncodeRequest(BaseModel):
     frames_tar_uri: S3Reference
     audio_flac_uri: S3Reference
     frames: list[EncodeFrameInput] = Field(min_length=1)
+    actual_start_sec: float | None = Field(default=None, ge=0.0)
+    audio_overlap_sec: float = Field(default=0.0, ge=0.0)
+    events_jsonl_uri: S3Reference | None = None
+    enable_comment_embedding: bool = True
 
 
 class EncodeResponse(BaseModel):
@@ -181,6 +192,40 @@ class EncodeResponse(BaseModel):
     model_version: str = Field(min_length=1)
     artifact_uri: S3Reference
     has_image_flags: list[bool]
+    has_comment_flags: list[bool] | None = None
+    inference_latency_ms: int = Field(ge=0)
+
+
+class EncodeTextFrameInput(BaseModel):
+    """One 5-second frame transcript text for PhoBERT speech embedding."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    frame_index: int = Field(ge=0)
+    text: str = ""
+
+
+class EncodeTextRequest(BaseModel):
+    """Request to encode per-frame speech transcripts into speech Parquet."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["2.0"] = "2.0"
+    session_id: UuidText
+    segment_index: int = Field(ge=0)
+    frames: list[EncodeTextFrameInput] = Field(min_length=1)
+
+
+class EncodeTextResponse(BaseModel):
+    """Location and flags of the immutable Parquet speech-embedding artifact."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["2.0"] = "2.0"
+    session_id: UuidText
+    model_version: str = Field(min_length=1)
+    artifact_uri: S3Reference
+    has_speech_flags: list[bool]
     inference_latency_ms: int = Field(ge=0)
 
 
@@ -194,8 +239,25 @@ class Model2FrameInput(BaseModel):
     has_audio: bool
     has_text: bool
     has_chat: bool
+    has_comment: bool | None = None
     text: str = ""
     chat_counts_z: dict[str, float] = Field(default_factory=dict)
+    audio_features_z: list[float] = Field(default_factory=list)
+    events_features_z: list[float] = Field(default_factory=list)
+
+    @field_validator("audio_features_z")
+    @classmethod
+    def _validate_audio_features_z(cls, value: list[float]) -> list[float]:
+        if value and len(value) != AUDIO_FEATURE_DIM:
+            raise ValueError(f"audio_features_z must be empty or contain {AUDIO_FEATURE_DIM} values")
+        return value
+
+    @field_validator("events_features_z")
+    @classmethod
+    def _validate_events_features_z(cls, value: list[float]) -> list[float]:
+        if value and len(value) != EVENTS_FEATURE_DIM:
+            raise ValueError(f"events_features_z must be empty or contain {EVENTS_FEATURE_DIM} values")
+        return value
 
 
 class Model2PredictRequest(BaseModel):
@@ -206,6 +268,7 @@ class Model2PredictRequest(BaseModel):
     schema_version: Literal["2.0"] = "2.0"
     session_id: UuidText
     features_uri: S3Reference
+    context_frames: list[Model2FrameInput] = Field(default_factory=list)
     frames: list[Model2FrameInput] = Field(min_length=1)
 
 
@@ -238,6 +301,21 @@ class FrameEncoder(Protocol):
 
     def encode(self, request: EncodeRequest) -> EncodeResponse:
         """Encode every requested 5-second frame exactly once."""
+        ...
+
+
+class TextEncoder(Protocol):
+    """The PhoBERT text encoder interface shared by served and embedded inference."""
+
+    model_version: str
+    mode: str
+
+    def encode_texts(self, texts: list[str]) -> tuple[np.ndarray, list[bool]]:
+        """Encode a batch of texts into float32/float16 [N, 768] embeddings and non-empty flags."""
+        ...
+
+    def encode_speech(self, request: EncodeTextRequest) -> EncodeTextResponse:
+        """Encode per-frame speech transcripts and persist immutable speech Parquet."""
         ...
 
 

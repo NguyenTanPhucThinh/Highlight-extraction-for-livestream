@@ -1,5 +1,6 @@
 """Stateless, independently degradable speech and feature extraction workers."""
 
+import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -14,14 +15,16 @@ from serving.common.events import (
     PipelineDlqEvent,
     SegmentMetadata,
 )
-from serving.common.inference import EncodeFrameInput, EncodeRequest
+from serving.common.inference import EncodeFrameInput, EncodeRequest, EncodeTextFrameInput, EncodeTextRequest
 from serving.common.kafka import create_consumer, create_producer
 from serving.common.storage import build_s3_uri, create_s3_client, features_prefix
-from serving.common.stt import STTProvider
+from serving.common.stt import STTProvider, TranscriptSegment
 from serving.stt.factory import create_stt_provider
 
 from .model_client import ModelServiceClient, create_model_service_client
 from .stt_adapter import transcribe_media_segment
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -50,6 +53,26 @@ def build_segment_metadata(event: MediaSegmentEvent) -> SegmentMetadata:
     return SegmentMetadata.model_validate({name: getattr(event, name) for name in SegmentMetadata.model_fields})
 
 
+def _midpoint_frame_texts(
+    segments: list[TranscriptSegment],
+    frame_indices: list[int],
+    *,
+    frame_sec: int,
+) -> dict[int, str]:
+    words_by_frame: dict[int, list[str]] = {idx: [] for idx in frame_indices}
+    for segment in segments:
+        words = segment.text.split()
+        if not words or segment.end_sec <= segment.start_sec:
+            continue
+        width = (segment.end_sec - segment.start_sec) / len(words)
+        for offset, word in enumerate(words):
+            midpoint = segment.start_sec + (offset + 0.5) * width
+            frame_idx = int(midpoint // frame_sec)
+            if frame_idx in words_by_frame:
+                words_by_frame[frame_idx].append(word)
+    return {idx: " ".join(words) for idx, words in words_by_frame.items()}
+
+
 def process_media_segment(
     event: MediaSegmentEvent, *, settings: Settings, stt_provider: STTProvider,
     model_client: ModelServiceClient, s3_client: Any, sink: Any | None = None,
@@ -74,9 +97,30 @@ def process_media_segment(
                 speech = transcribe_media_segment(
                     event, settings=settings, stt_provider=stt_provider, s3_client=s3_client,
                 )
+                speech_artifact_uri: str | None = None
+                if settings.enable_speech_embedding:
+                    frame_texts = _midpoint_frame_texts(
+                        speech.segments,
+                        [frame.frame_index for frame in frames],
+                        frame_sec=settings.frame_sec,
+                    )
+                    try:
+                        text_resp = model_client.encode_text(EncodeTextRequest(
+                            session_id=event.session_id,
+                            segment_index=event.segment_index,
+                            frames=[
+                                EncodeTextFrameInput(frame_index=frame.frame_index, text=frame_texts[frame.frame_index])
+                                for frame in frames
+                            ],
+                        ))
+                        speech_artifact_uri = text_resp.artifact_uri
+                    except Exception as text_error:
+                        logger.warning("Speech embedding degraded cleanly (%s)", type(text_error).__name__)
+                        speech_artifact_uri = None
                 result = FramesReadyEvent(
                     **common, modality="stt", status="OK", has_text=True,
-                    artifact_uri=speech.artifact_uri, latency_ms=speech.latency_ms,
+                    artifact_uri=speech.artifact_uri, speech_artifact_uri=speech_artifact_uri,
+                    latency_ms=speech.latency_ms,
                 )
             else:
                 encoded = model_client.encode(EncodeRequest(
@@ -84,6 +128,10 @@ def process_media_segment(
                     frames_tar_uri=event.frames_tar_uri, audio_flac_uri=event.audio_flac_uri,
                     frames=[EncodeFrameInput(frame_index=frame.frame_index, frame_entry=frame.frame_entry)
                             for frame in frames],
+                    actual_start_sec=event.actual_start_sec,
+                    audio_overlap_sec=event.audio_overlap_sec,
+                    events_jsonl_uri=event.events_jsonl_uri,
+                    enable_comment_embedding=settings.enable_comment_embedding,
                 ))
                 result = FramesReadyEvent(
                     **common, modality="encode", status="OK", has_image_flags=encoded.has_image_flags,

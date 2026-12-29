@@ -65,7 +65,7 @@ class Settings(BaseSettings):
     # --- Rolling segments, 5s frames and audio ---
     seg_duration_sec: int = Field(default=10, ge=1)
     frame_sec: int = Field(default=5, ge=1)
-    images_per_frame: int = Field(default=1, ge=1, le=1)
+    images_per_frame: int = Field(default=1, ge=1, le=5)
     audio_overlap_sec: float = Field(default=2.0, ge=0.0)
     audio_sample_rate_hz: Literal[16000] = 16000
 
@@ -99,9 +99,15 @@ class Settings(BaseSettings):
     encoder_mode: Literal["mock", "pytorch", "onnx"] = "mock"
     encoder_model_version: str = "siglip-base-patch16-224"
     encoder_artifact_uri: str = "s3://highlight-lake/models/active/encoder/siglip-base-patch16-224"
+    text_encoder_mode: Literal["mock", "pytorch", "onnx"] = "mock"
+    text_encoder_model_version: str = "phobert-base"
+    text_encoder_artifact_uri: str = "s3://highlight-lake/models/active/text_encoder/phobert-base"
+    enable_speech_embedding: bool = True
+    enable_comment_embedding: bool = True
     model2_mode: Literal["mock", "pytorch", "onnx"] = "mock"
     model2_model_version: str = "model2-v1-mock"
     model2_artifact_uri: str = "s3://highlight-lake/models/active/model2/model2.onnx"
+    model2_ctx_frames: int = Field(default=12, ge=1)
     expansion_head_path: str = "models/active/expansion/expansion_head.json"
 
     # --- Pipeline 1 and 2: highlight runs, expansion and zero-edit clip cutting ---
