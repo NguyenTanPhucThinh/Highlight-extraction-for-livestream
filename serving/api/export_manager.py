@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Lock
-from typing import Any
+from typing import Any, cast, get_args
 from uuid import UUID, uuid4
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -27,6 +27,7 @@ from serving.api.schemas import (
     ExportDeleteResponse,
     ExportFilter,
     ExportJobSummary,
+    ExportStatus,
 )
 from serving.common.config import Settings
 from serving.common.storage import (
@@ -40,6 +41,7 @@ from serving.common.storage import (
 logger = logging.getLogger(__name__)
 _STREAM_CHUNK_BYTES = 64 * 1024
 _SLUG_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+EXPORT_STATUSES: tuple[ExportStatus, ...] = get_args(ExportStatus)
 
 
 def _parse_utc(value: Any) -> datetime:
@@ -264,7 +266,10 @@ class ExportManager:
     def _row_to_summary(self, row: Any) -> ExportJobSummary:
         now = datetime.now(UTC)
         job_id = UUID(str(row["id"]))
-        status = str(row["status"])
+        raw_status = str(row["status"])
+        if raw_status not in EXPORT_STATUSES:
+            raise ValueError(f"Unsupported export job status {raw_status!r}")
+        status = cast(ExportStatus, raw_status)
         expires_at = _parse_utc(row["expires_at"]) if row["expires_at"] is not None else None
         if status == "READY" and expires_at is not None and expires_at <= now:
             status = "EXPIRED"
@@ -272,7 +277,7 @@ class ExportManager:
         return ExportJobSummary(
             job_id=job_id,
             scope=row["scope"],
-            status=status,  # type: ignore[arg-type]
+            status=status,
             total_clips=int(row["total_clips"]),
             processed_clips=int(row["processed_clips"]),
             file_size_bytes=int(row["file_size_bytes"]) if row["file_size_bytes"] is not None else None,
