@@ -40,7 +40,12 @@ from serving.common.kafka import create_consumer, create_producer, publish_event
 from serving.common.storage import build_s3_uri, clip_product_image_key, create_s3_client, validate_uuid_str
 from serving.common.stt import VLMExtractRequest, VLMExtractResponse, VLMProvider
 
-from .context import load_clip_shopping_snapshots, load_clip_transcript
+from .context import (
+    load_clip_boundary_context,
+    load_clip_interaction_stats,
+    load_clip_shopping_snapshots,
+    load_clip_transcript_segments,
+)
 from .contracts import VLMConfigurationError, VLMError, VLMRetryableError
 from .keyframes import select_keyframes
 from .providers import create_vlm_provider
@@ -72,6 +77,7 @@ _UPDATE_CLIP_VLM_SQLITE = text(
         vlm_model = :vlm_model,
         vlm_latency_ms = :vlm_latency_ms,
         vlm_error = :vlm_error,
+        explanation_json = :explanation_json,
         updated_at = :updated_at
     WHERE id = :id AND highlight_id = :highlight_id
     """
@@ -233,7 +239,12 @@ class VLMWorker:
         if conn.dialect.name == "postgresql":
             update_clip_vlm(conn, payload)
         else:
-            conn.execute(_UPDATE_CLIP_VLM_SQLITE, {**payload, "updated_at": now.isoformat()})
+            expl = payload.get("explanation_json")
+            expl_text = json.dumps(expl, ensure_ascii=False) if expl is not None and not isinstance(expl, str) else expl
+            conn.execute(
+                _UPDATE_CLIP_VLM_SQLITE,
+                {**payload, "explanation_json": expl_text, "updated_at": now.isoformat()},
+            )
 
     def _resolve_end_to_end_anchor(self, conn: Connection, event: ClipCutEvent) -> datetime:
         anchor = conn.execute(_SEED_ANCHOR_SQL, {"highlight_id": event.highlight_id}).scalar_one_or_none()
@@ -271,13 +282,14 @@ class VLMWorker:
             if not keyframes:
                 raise VLMError("no keyframes available for clip enrichment")
 
-            transcript = load_clip_transcript(
+            transcript_segments = load_clip_transcript_segments(
                 self.s3_client,
                 event.features_uri,
                 event.start_sec,
                 event.end_sec,
                 session_id=event.session_id,
             )
+            transcript = " ".join(seg["text"] for seg in transcript_segments)
             shopping_snapshots = load_clip_shopping_snapshots(
                 self.s3_client,
                 active_shopping_snapshot_at_start=event.active_shopping_snapshot_at_start,
@@ -285,14 +297,29 @@ class VLMWorker:
                 start_sec=event.start_sec,
                 end_sec=event.end_sec,
             )
+            interaction_stats = load_clip_interaction_stats(
+                self.engine,
+                session_id=event.session_id,
+                start_sec=event.start_sec,
+                end_sec=event.end_sec,
+            )
+            boundary_context = load_clip_boundary_context(
+                self.engine,
+                highlight_id=event.highlight_id,
+            )
             request = VLMExtractRequest(
                 session_id=event.session_id,
                 clip_id=event.clip_id,
                 highlight_id=event.highlight_id,
                 start_sec=event.start_sec,
                 end_sec=event.end_sec,
+                clip_start_sec=event.start_sec,
+                clip_end_sec=event.end_sec,
                 transcript=transcript,
+                transcript_segments=transcript_segments,
                 shopping_snapshots=shopping_snapshots,
+                interaction_stats=interaction_stats,
+                boundary_context=boundary_context,
                 keyframes=keyframes,
             )
             response = self._extract_with_throttling(
@@ -313,6 +340,9 @@ class VLMWorker:
             )
             product_image_uri = build_s3_uri(self.settings.minio_bucket, product_key)
             now = _as_utc(self._clock())
+            explanation_payload = (
+                response.explanation.model_dump(mode="json") if response.explanation is not None else None
+            )
 
             with self.engine.begin() as conn:
                 self._update_clip_vlm(
@@ -330,6 +360,7 @@ class VLMWorker:
                         "vlm_model": response.model,
                         "vlm_latency_ms": response.latency_ms,
                         "vlm_error": None,
+                        "explanation_json": explanation_payload,
                     },
                     now,
                 )
@@ -393,6 +424,7 @@ class VLMWorker:
                         "vlm_model": None,
                         "vlm_latency_ms": None,
                         "vlm_error": error_message,
+                        "explanation_json": None,
                     },
                     now,
                 )

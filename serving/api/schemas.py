@@ -10,6 +10,9 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from serving.common.stt import HighlightExplanation
+
+ChannelPriority = Literal["high", "normal", "low"]
 ChannelLiveStatus = Literal["OFFLINE", "LIVE", "RECORDING", "ERROR"]
 SessionSourceMode = Literal["live", "replay"]
 SessionStatus = Literal["RECORDING", "STREAMING", "FINALIZING", "READY", "PARTIAL", "FAILED"]
@@ -18,6 +21,8 @@ SeedStatus = Literal["PENDING", "EXPANDED", "SKIPPED_COVERED", "DROPPED_SHORT"]
 ExpansionMode = Literal["learned", "fixed"]
 ClipCutStatus = Literal["READY", "FAILED"]
 ClipVlmStatus = Literal["PENDING", "READY", "FAILED"]
+ClipReviewStatus = Literal["UNREVIEWED", "APPROVED", "REJECTED"]
+BulkConflictMode = Literal["skip", "update"]
 
 _HANDLE_PATTERN = re.compile(r"^[a-z0-9_][a-z0-9._]{1,63}$")
 
@@ -75,6 +80,8 @@ class ChannelCreateRequest(BaseModel):
 
     unique_id: str = Field(min_length=1, max_length=255)
     display_name: str | None = Field(default=None, max_length=120)
+    priority: ChannelPriority = "normal"
+    group_name: str | None = Field(default=None, max_length=80)
     poll_interval_sec: int = Field(default=30, ge=5, le=86400)
     enabled: bool = True
 
@@ -92,9 +99,9 @@ class ChannelCreateRequest(BaseModel):
     def _validate_unique_id(cls, value: str) -> str:
         return normalize_tiktok_unique_id(value)
 
-    @field_validator("display_name")
+    @field_validator("display_name", "group_name")
     @classmethod
-    def _clean_display_name(cls, value: str | None) -> str | None:
+    def _clean_optional_text(cls, value: str | None) -> str | None:
         if value is None:
             return None
         cleaned = value.strip()
@@ -105,12 +112,14 @@ class ChannelUpdateRequest(BaseModel):
     """Partial update for a watched TikTok channel."""
 
     display_name: str | None = Field(default=None, max_length=120)
+    priority: ChannelPriority | None = None
+    group_name: str | None = Field(default=None, max_length=80)
     enabled: bool | None = None
     poll_interval_sec: int | None = Field(default=None, ge=5, le=86400)
 
-    @field_validator("display_name")
+    @field_validator("display_name", "group_name")
     @classmethod
-    def _clean_display_name(cls, value: str | None) -> str | None:
+    def _clean_optional_text(cls, value: str | None) -> str | None:
         if value is None:
             return None
         cleaned = value.strip()
@@ -124,6 +133,9 @@ class ChannelSummary(BaseModel):
     unique_id: str
     display_name: str | None = None
     enabled: bool
+    priority: ChannelPriority = "normal"
+    group_name: str | None = None
+    skip_reason: str | None = None
     live_status: ChannelLiveStatus
     poll_interval_sec: int
     active_session_id: UUID | None = None
@@ -134,6 +146,79 @@ class ChannelSummary(BaseModel):
     last_error: str | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class BulkChannelItem(BaseModel):
+    """One item inside a bulk channel watchlist request (validated independently)."""
+
+    unique_id: str
+    display_name: str | None = None
+    priority: str | None = None
+    group_name: str | None = None
+    poll_interval_sec: int | None = None
+    enabled: bool | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_handle_aliases(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "unique_id" not in data:
+            for alias in ("handle", "url", "channel"):
+                if alias in data and isinstance(data[alias], str):
+                    return {**data, "unique_id": data[alias]}
+        return data
+
+
+class BulkChannelsRequest(BaseModel):
+    """Bulk add or update watched TikTok channels with shared defaults."""
+
+    items: list[BulkChannelItem] = Field(min_length=1, max_length=100)
+    priority: ChannelPriority = "normal"
+    group_name: str | None = Field(default=None, max_length=80)
+    poll_interval_sec: int = Field(default=30, ge=5, le=86400)
+    enabled: bool = True
+    on_conflict: BulkConflictMode = "skip"
+
+    @field_validator("group_name")
+    @classmethod
+    def _clean_group_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class BulkChannelResult(BaseModel):
+    """Per-item outcome for a bulk watchlist operation."""
+
+    input: str
+    unique_id: str | None = None
+    status: Literal["created", "updated", "skipped", "invalid"]
+    channel: ChannelSummary | None = None
+    error: str | None = None
+
+
+class BulkChannelsResponse(BaseModel):
+    """Aggregated counts and per-item results for ``POST /api/v1/channels/bulk``."""
+
+    created_count: int
+    updated_count: int
+    skipped_count: int
+    invalid_count: int
+    results: list[BulkChannelResult]
+
+
+class CollectorSettingsResponse(BaseModel):
+    """Effective collector runtime concurrency setting."""
+
+    max_concurrent_recordings: int
+    source: Literal["database", "env_default"]
+    updated_at: datetime | None = None
+
+
+class CollectorSettingsUpdateRequest(BaseModel):
+    """Runtime update payload for collector concurrency cap (validated with 422 INVALID_SETTING_VALUE)."""
+
+    max_concurrent_recordings: Any
 
 
 class DeleteChannelResponse(BaseModel):
@@ -269,6 +354,17 @@ class ClipProductInfo(BaseModel):
     image_url: str | None = None
 
 
+class ClipConfidenceBreakdown(BaseModel):
+    """Transparent scoring and ranking breakdown for an extracted highlight clip."""
+
+    seed_peak_score: float | None = None
+    seed_threshold: float
+    expansion_mode: ExpansionMode
+    product_confidence: float | None = None
+    rank: int = Field(ge=1)
+    rank_reason: str
+
+
 class ClipSummary(BaseModel):
     """Two-phase clip status covering zero-edit cutting and async VLM enrichment."""
 
@@ -287,7 +383,44 @@ class ClipSummary(BaseModel):
     vlm_model: str | None = None
     vlm_latency_ms: int | None = None
     vlm_error: str | None = None
+    review_status: ClipReviewStatus = "UNREVIEWED"
+    review_note: str | None = None
+    reviewed_at: datetime | None = None
     product: ClipProductInfo | None = None
+    explanation: HighlightExplanation | None = None
+    confidence_breakdown: ClipConfidenceBreakdown | None = None
+
+
+class ClipReviewRequest(BaseModel):
+    """Curator review decision for an extracted clip."""
+
+    review_status: str
+    review_note: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("review_note")
+    @classmethod
+    def _clean_review_note(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class ClipReviewResponse(BaseModel):
+    """Updated review metadata returned by ``PATCH /api/v1/clips/{clip_id}/review``."""
+
+    clip_id: UUID
+    review_status: ClipReviewStatus
+    review_note: str | None = None
+    reviewed_at: datetime
+
+
+class ClipRetryVlmResponse(BaseModel):
+    """Accepted response returned when queuing a VLM retry for a ready clip."""
+
+    clip_id: UUID
+    vlm_status: Literal["PENDING"] = "PENDING"
+    queued: bool = True
 
 
 class HighlightWithClip(BaseModel):

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID, uuid4
 
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import APIRouter, Header, Query, Request
+from pydantic import ValidationError
 from sqlalchemy import text
 from starlette.responses import StreamingResponse
 
@@ -15,6 +16,7 @@ from serving.api.deps import Resources
 from serving.api.errors import ApiError
 from serving.api.replay_manager import resolve_replay_inputs
 from serving.api.schemas import (
+    ClipConfidenceBreakdown,
     ClipProductInfo,
     ClipSummary,
     DeleteSessionResponse,
@@ -30,6 +32,7 @@ from serving.api.schemas import (
 )
 from serving.api.sse import stream_sessions
 from serving.common.storage import delete_session_objects
+from serving.common.stt import HighlightExplanation
 
 router = APIRouter(prefix="/api/v1/sessions", tags=["sessions"])
 
@@ -66,17 +69,33 @@ _HIGHLIGHTS = text("""
     SELECT h.id AS highlight_id, h.source_seed_id, h.start_sec, h.end_sec,
            h.confidence, h.expansion_mode, h.head_version, h.batch_seq,
            ROW_NUMBER() OVER (PARTITION BY h.session_id ORDER BY h.confidence DESC, h.start_sec ASC, h.id) AS rank,
+           hs.confidence AS seed_confidence,
            cl.id AS clip_id, cl.cut_status, cl.cut_error, cl.cut_mode,
            cl.actual_start_sec, cl.actual_end_sec, cl.duration_sec,
            cl.file_size_bytes, cl.cut_latency_ms,
            cl.vlm_status, cl.product_name, cl.price_text, cl.promo_text,
            cl.product_confidence, cl.product_image_uri, cl.best_frame_index,
-           cl.vlm_model, cl.vlm_latency_ms, cl.vlm_error
+           cl.vlm_model, cl.vlm_latency_ms, cl.vlm_error,
+           cl.explanation_json, cl.review_status, cl.review_note, cl.reviewed_at
     FROM highlights h
+    LEFT JOIN highlight_seeds hs ON hs.id = h.source_seed_id
     LEFT JOIN clips cl ON cl.highlight_id = h.id
     WHERE h.session_id = :session_id
     ORDER BY rank
 """)
+
+
+def _parse_explanation_json(raw: Any) -> HighlightExplanation | None:
+    if raw is None:
+        return None
+    try:
+        if isinstance(raw, str):
+            return HighlightExplanation.model_validate_json(raw)
+        if isinstance(raw, dict):
+            return HighlightExplanation.model_validate(raw)
+    except (ValidationError, ValueError, TypeError):
+        return None
+    return None
 
 
 def _session_not_found() -> ApiError:
@@ -218,12 +237,30 @@ def session_detail(session_id: UUID, resources: Resources) -> SessionDetail:
                         best_frame_index=row["best_frame_index"],
                         image_url=image_url,
                     )
+                rank = int(row["rank"])
+                seed_peak_score = float(row["seed_confidence"]) if row["seed_confidence"] is not None else None
+                product_conf = float(row["product_confidence"]) if row["product_confidence"] is not None else None
+                expansion_mode = str(row["expansion_mode"])
+                confidence_breakdown = ClipConfidenceBreakdown(
+                    seed_peak_score=seed_peak_score,
+                    seed_threshold=float(resources.settings.highlight_seed_threshold),
+                    expansion_mode=expansion_mode,
+                    product_confidence=product_conf,
+                    rank=rank,
+                    rank_reason=(
+                        f"Ranked #{rank} by highlight confidence ({float(row['confidence']):.2f}) "
+                        f"with {expansion_mode} boundary expansion"
+                    ),
+                )
                 clip = ClipSummary.model_validate(
                     {
                         **row,
+                        "review_status": row["review_status"] or "UNREVIEWED",
                         "stream_url": stream_url,
                         "download_url": download_url,
                         "product": product,
+                        "explanation": _parse_explanation_json(row["explanation_json"]),
+                        "confidence_breakdown": confidence_breakdown,
                     },
                 )
             highlights.append(HighlightWithClip.model_validate({**row, "clip": clip}))

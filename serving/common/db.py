@@ -470,7 +470,24 @@ SET vlm_status = :vlm_status,
     vlm_model = :vlm_model,
     vlm_latency_ms = :vlm_latency_ms,
     vlm_error = :vlm_error,
+    explanation_json = :explanation_json,
     updated_at = NOW()
+WHERE id = :id AND highlight_id = :highlight_id
+""").bindparams(bindparam("explanation_json", type_=JSONB))
+
+_UPDATE_CLIP_VLM_SQLITE = text("""UPDATE clips
+SET vlm_status = :vlm_status,
+    product_name = :product_name,
+    price_text = :price_text,
+    promo_text = :promo_text,
+    product_confidence = :product_confidence,
+    product_image_uri = :product_image_uri,
+    best_frame_index = :best_frame_index,
+    vlm_model = :vlm_model,
+    vlm_latency_ms = :vlm_latency_ms,
+    vlm_error = :vlm_error,
+    explanation_json = :explanation_json,
+    updated_at = CURRENT_TIMESTAMP
 WHERE id = :id AND highlight_id = :highlight_id
 """)
 
@@ -573,8 +590,18 @@ def update_clip_vlm(conn: Connection, payload: Mapping[str, Any]) -> None:
         "vlm_model": None,
         "vlm_latency_ms": None,
         "vlm_error": None,
+        "explanation_json": None,
     }
-    conn.execute(_UPDATE_CLIP_VLM, {**defaults, **payload})
+    params: dict[str, Any] = {**defaults, **payload}
+    expl = params.get("explanation_json")
+    if _dialect_name(conn) == "sqlite":
+        if expl is not None and not isinstance(expl, str):
+            params["explanation_json"] = json.dumps(expl, ensure_ascii=False)
+        conn.execute(_UPDATE_CLIP_VLM_SQLITE, params)
+    else:
+        if isinstance(expl, str):
+            params["explanation_json"] = json.loads(expl)
+        conn.execute(_UPDATE_CLIP_VLM, params)
 
 
 def insert_pipeline_metric(conn: Connection, payload: Mapping[str, Any]) -> None:

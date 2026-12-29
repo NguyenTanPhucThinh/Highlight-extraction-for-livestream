@@ -26,7 +26,7 @@
 
 ## Phase 2 - API Endpoints: Watchlist Bulk, Settings, Uploads, Exports, Library & Review
 
-- [ ] Implement `POST /api/v1/channels/bulk`, priority/group/skip fields on `/api/v1/channels`, and `GET`/`PATCH /api/v1/settings/collector`.
+- [x] Implement `POST /api/v1/channels/bulk`, priority/group/skip fields on `/api/v1/channels`, and `GET`/`PATCH /api/v1/settings/collector`.
 - [ ] Implement resumable chunked uploads (`POST /api/v1/uploads/init`, `PUT .../parts/{part_number}`, `GET .../uploads/{upload_id}`, `POST .../complete`, `DELETE .../uploads/{upload_id}`) backed by MinIO `uploads/<upload_id>/` and 72h TTL cleanup.
 - [ ] Implement async zip exports (`POST /api/v1/exports`, `GET /api/v1/exports`, `GET .../exports/{job_id}`, `GET .../download`, `DELETE .../exports/{job_id}`) building `manifest.json`, `manifest.csv`, and MP4 folders in `exports/<job_id>.zip` (excluding `REJECTED` by default).
 - [ ] Implement 3-level library & search (`GET /api/v1/library/channels`, `/channels/{channel_id}/sessions`, `/library/clips`), `GET /api/v1/sessions/{session_id}/progress`, `PATCH /api/v1/clips/{clip_id}/review`, `POST /api/v1/clips/{clip_id}/retry-vlm`, and updated workspace SSE events.
@@ -35,8 +35,8 @@
 
 ## Phase 3 - Single-Call VLM Explanations & Collector Priority/Concurrency
 
-- [ ] Extend `serving/vlm_worker/` to pass `clip_start_sec`, `clip_end_sec`, `interaction_stats`, `boundary_context`, and `transcript_segments` into `VLMProvider.extract_product()`, validate `HighlightExplanation`, and persist `clips.explanation_json` across `mock`, `gemini`, and `openai_compatible` providers.
-- [ ] Update `serving/collector/` to honor `channels.priority`, enforce `system_settings["collector.max_concurrent_recordings"]` (fallback `COLLECTOR_MAX_CONCURRENT_CHANNELS`), and maintain `channels.skip_reason`.
+- [x] Extend `serving/vlm_worker/` to pass `clip_start_sec`, `clip_end_sec`, `interaction_stats`, `boundary_context`, and `transcript_segments` into `VLMProvider.extract_product()`, validate `HighlightExplanation`, and persist `clips.explanation_json` across `mock`, `gemini`, and `openai_compatible` providers.
+- [x] Update `serving/collector/` to honor `channels.priority`, enforce `system_settings["collector.max_concurrent_recordings"]` (fallback `COLLECTOR_MAX_CONCURRENT_CHANNELS`), and maintain `channels.skip_reason`.
 
 ---
 
