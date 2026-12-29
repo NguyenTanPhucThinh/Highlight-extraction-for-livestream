@@ -141,8 +141,7 @@ def test_ac14_o1_ignores_outside_rows_in_overlapping_two_frame_shards(tmp_path, 
     np.testing.assert_array_equal(after.log_odds, before.log_odds)
 
 
-@pytest.mark.parametrize("frames_per_segment", [1, 2])
-def test_ac14_removing_old_parquet_preserves_transcript_identity_and_expansion(tmp_path, frames_per_segment):
+def _textual_expansion_snapshot(frames_per_segment):
     store = MemoryS3()
     vectors = feature_store(store, count=400, span=(140, 173), transcripts=False)
     if frames_per_segment == 2:
@@ -175,6 +174,12 @@ def test_ac14_removing_old_parquet_preserves_transcript_identity_and_expansion(t
     payload = expansion_payload(seed=160, available=400, total=197,
                                 running_img_mean=vectors[:197].mean(axis=0).tolist(),
                                 running_df_counts=pruned_df)
+    return store, payload
+
+
+@pytest.mark.parametrize("frames_per_segment", [1, 2])
+def test_ac14_removing_old_parquet_preserves_transcript_identity_and_expansion(tmp_path, frames_per_segment):
+    store, payload = _textual_expansion_snapshot(frames_per_segment)
     request = ExpandRequest.model_validate(payload)
     settings = configured_settings(tmp_path)
     expander = public_module("serving.model_service").create_clip_expander(settings, s3_client=store)
@@ -209,6 +214,68 @@ def test_ac14_removing_old_parquet_preserves_transcript_identity_and_expansion(t
     np.testing.assert_array_equal(after.features, before.features)
     np.testing.assert_array_equal(after.log_odds, before.log_odds)
     assert not set(removed).intersection(store.read_keys)
+
+
+@pytest.mark.parametrize("first_frame", [3, 300, 400])
+def test_ac14_outside_slice_shard_width_cannot_change_snapshot(tmp_path, first_frame):
+    store, payload = _textual_expansion_snapshot(2)
+    request = ExpandRequest.model_validate(payload)
+    settings = configured_settings(tmp_path)
+    expander = public_module("serving.model_service").create_clip_expander(settings, s3_client=store)
+    before = expander.feature_trace(request)
+    assert before.mode == "learned"
+    assert (before.start_sec, before.end_sec) == (700.0, 875.0)
+    table = pq.read_table(io.BytesIO(store.objects[BUCKET, f"{FEATURE_PREFIX}frames_000398_000399.parquet"]))
+    row = table.to_pylist()[0]
+    output = io.BytesIO()
+    rows = [{**row, "frame_index": index} for index in range(first_frame, first_frame + 3)]
+    pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), output)
+    key = f"{FEATURE_PREFIX}frames_{first_frame:06d}_{first_frame + 2:06d}.parquet"
+    with service_client(settings, store) as client:
+        before_http = client.post("/v1/expand", json=payload)
+        assert before_http.status_code == 200, before_http.text
+        original_objects = dict(store.objects)
+        store.objects[BUCKET, key] = output.getvalue()
+        assert {identity: content for identity, content in store.objects.items()
+                if identity != (BUCKET, key)} == original_objects
+        store.read_keys.clear()
+        after = expander.feature_trace(request)
+        after_embedded = expander.expand(request)
+        after_http = client.post("/v1/expand", json=payload)
+    assert after_http.status_code == 200, after_http.text
+    assert after.mode == after_embedded.mode == before_http.json()["mode"] == after_http.json()["mode"] == "learned"
+    expected_bounds = (before.start_sec, before.end_sec)
+    assert (after.start_sec, after.end_sec) == expected_bounds
+    assert (after_embedded.start_sec, after_embedded.end_sec) == expected_bounds
+    for response in [before_http, after_http]:
+        assert (response.json()["start_sec"], response.json()["end_sec"]) == expected_bounds
+    np.testing.assert_array_equal(after.features, before.features)
+    np.testing.assert_array_equal(after.log_odds, before.log_odds)
+    assert key not in store.read_keys
+
+
+@pytest.mark.parametrize(("widths", "expected_cadence"), [([2, 2, 3], 2), ([3, 2], 2), ([1, 1, 2], 1)])
+def test_transcript_cadence_uses_local_mode_and_canonical_tie_break(widths, expected_cadence):
+    store = MemoryS3()
+    feature_store(store, count=1, transcripts=False)
+    table = pq.read_table(io.BytesIO(next(iter(store.objects.values()))))
+    row = table.to_pylist()[0]
+    store.objects.clear()
+    first_frame = 10
+    for width in widths:
+        output = io.BytesIO()
+        rows = [{**row, "frame_index": index} for index in range(first_frame, first_frame + width)]
+        pq.write_table(pa.Table.from_pylist(rows, schema=table.schema), output)
+        key = f"{FEATURE_PREFIX}frames_{first_frame:06d}_{first_frame + width - 1:06d}.parquet"
+        store.objects[BUCKET, key] = output.getvalue()
+        first_frame += width
+    segment = {"start_sec": 90.0, "end_sec": 95.0, "text": "áo cotton"}
+    segment_key = f"{FEATURE_PREFIX}segments_{18 // expected_cadence:05d}.jsonl"
+    store.objects[BUCKET, segment_key] = (json.dumps(segment) + "\n").encode()
+    module = public_module("serving.model_service.expansion")
+    _, segments = module.load_feature_slice(store, f"s3://{BUCKET}/{FEATURE_PREFIX}", 10, 20, available_frames=20)
+    assert [item.model_dump(include={"start_sec", "end_sec", "text"}) for item in segments] == [segment]
+    assert segment_key in store.read_keys
 
 
 def test_ac03_diacritic_folding_handles_decomposed_unicode():

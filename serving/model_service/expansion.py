@@ -94,7 +94,7 @@ def load_feature_slice(
     store: Any, uri: str, first: int, end: int, *, frame_sec: int = 5,
     available_frames: int | None = None, load_segments: bool = True,
 ) -> tuple[dict[int, dict[str, Any]], list[TranscriptSegment]]:
-    """Read overlapping frame shards and timestamp-bounded transcript objects only."""
+    """Read bounded feature bodies and infer transcript cadence from snapshot-local shards."""
     bucket, prefix = checked_s3_uri(uri)
     prefix = prefix.rstrip("/") + "/"
     keys = _object_keys(store, bucket, prefix)
@@ -102,12 +102,12 @@ def load_feature_slice(
     for key in keys:
         match = _FRAME_SHARD.fullmatch(key.removeprefix(prefix))
         if match:
-            shards.append((int(match[1]), int(match[2]), key))
+            lower, upper = int(match[1]), int(match[2])
+            if upper >= first and lower < end:
+                shards.append((lower, upper, key))
     shards.sort()
     rows = {}
-    for lower, upper, key in shards:
-        if upper < first or lower >= end:
-            continue
+    for _lower, _upper, key in shards:
         table = pq.read_table(io.BytesIO(read_object(store, bucket, key)),
                               filters=[("frame_index", ">=", first), ("frame_index", "<", end)])
         for row in table.to_pylist():
@@ -115,8 +115,11 @@ def load_feature_slice(
                 rows[row["frame_index"]] = row
     segments = []
     if load_segments:
-        frames_per_segment = max((upper - lower + 1 for lower, upper, _ in shards),
-                                 default=max(1, 10 // frame_sec))
+        canonical_cadence = max(1, 10 // frame_sec)
+        width_counts = Counter(upper - lower + 1 for lower, upper, _ in shards)
+        frames_per_segment = max(width_counts,
+                                 key=lambda width: (width_counts[width], width == canonical_cadence, -width),
+                                 default=canonical_cadence)
         shard_bounds = {lower: upper + 1 for lower, upper, _ in shards}
         time_lo = max(0.0, first * frame_sec - 7.5)
         time_hi = min((available_frames if available_frames is not None else end) * frame_sec,
