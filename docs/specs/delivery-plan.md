@@ -20,11 +20,11 @@
 - [x] Pass `tests/test_common_contracts.py` and `scripts/check_guardrails.py`.
 
 ## Phase 2: Auto-Monitored Live Collector & Live Replay (`serving/collector/`)
-- [ ] Implement `ChannelWatcher` with PostgreSQL `SELECT ... FOR UPDATE SKIP LOCKED` leasing, <= 5s hot-reload, and `TikTokLive` v7+ resilience (`add_listener`, `safe_teardown_client`, rate-limit backoff, `DEVICE_BLOCKED` partial fallback).
-- [ ] Implement `RollingSegmentRecorder` (`-c copy -f segment -segment_time 10`, `ffprobe` bounds, `timestamp_iso - recording.started_at` clock sync, reconnect -> new session, 12s overlapped `.flac`, 5s frame tar with `IMAGES_PER_FRAME=1`).
-- [ ] Aggregate anonymous 5s chat counts (no user PII) plus in-memory `active_shopping_snapshot` and emit `livestream.media.segments` (key `session_id:seg_bucket`).
-- [ ] Implement `LiveReplayRunner` (`1x`/`4x`/`max` speed).
-- [ ] Remove obsolete `serving/ingest/` and pass collector unit + FFmpeg integration tests.
+- [x] Implement `ChannelWatcher` with PostgreSQL `SELECT ... FOR UPDATE SKIP LOCKED` leasing, <= 5s hot-reload, and `TikTokLive` v7+ resilience (`add_listener`, `safe_teardown_client`, rate-limit backoff, `DEVICE_BLOCKED` partial fallback).
+- [x] Implement `RollingSegmentRecorder` (`-c copy -f segment -segment_time 10`, `ffprobe` bounds, `timestamp_iso - recording.started_at` clock sync, reconnect -> new session, 12s overlapped `.flac`, 5s frame tar with `IMAGES_PER_FRAME=1`).
+- [x] Aggregate anonymous 5s chat counts (no user PII) plus in-memory `active_shopping_snapshot` and emit `livestream.media.segments` (key `session_id:seg_bucket`).
+- [x] Implement `LiveReplayRunner` (`1x`/`4x`/`max` speed).
+- [x] Remove obsolete `serving/ingest/` and pass collector unit + FFmpeg integration tests.
 
 ## Phase 3: STT Hallucination Filter, `/v1/encode`, `/v1/model2/predict` & `/v1/expand`
 - [ ] Implement shared STT Hallucination Filter inside `serving/stt/` and keep `STTProvider` aligned with `training/`.
