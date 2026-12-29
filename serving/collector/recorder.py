@@ -77,7 +77,7 @@ def finish_session(db_engine: Any, session_id: str, *, error: Exception | None =
                 "WHEN :failed THEN 'PARTIAL' ELSE status END, "
                 "error_message = COALESCE(:failure, error_message), "
                 "ws_status = CASE WHEN ws_status = 'CONNECTED' THEN 'DISCONNECTED' ELSE ws_status END "
-                "WHERE id = :session_id AND status IN ('RECORDING', 'STREAMING')"
+                "WHERE id = :session_id AND status IN ('RECORDING', 'STREAMING', 'FINALIZING')"
             ),
             {"session_id": session_id, "failed": error is not None, "failure": type(error).__name__ if error else None},
         )

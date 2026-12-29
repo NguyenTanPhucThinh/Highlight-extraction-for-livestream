@@ -116,11 +116,29 @@ class CollectorWorker:
         """Request a graceful shutdown of the worker and its capture jobs."""
         self._stopping.set()
 
+    def _sync_requested_stops(self) -> None:
+        """Signal active captures whose session was moved to FINALIZING by an operator stop."""
+        if not self._jobs or self.db_engine is None:
+            return
+        try:
+            with self.db_engine.connect() as connection:
+                stopping_ids = {
+                    str(row[0])
+                    for row in connection.execute(text("SELECT id FROM sessions WHERE status = 'FINALIZING'"))
+                }
+        except Exception as exc:
+            logger.warning("Failed to poll session stop requests: %s", type(exc).__name__)
+            return
+        for job in self._jobs.values():
+            if job.session_id in stopping_ids:
+                job.control.stop.set()
+
     def run_forever(self) -> None:
         """Reload the watchlist and renew leases without blocking on capture."""
         try:
             while not self._stopping.is_set():
                 self.watcher.renew_active_leases(self._signal_lease_lost)
+                self._sync_requested_stops()
                 active = self.watcher.active_session_ids
                 for channel_id, job in list(self._jobs.items()):
                     if not job.future.done():

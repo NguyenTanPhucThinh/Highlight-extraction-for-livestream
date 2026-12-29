@@ -1,6 +1,20 @@
-import type { Health, JobDetail, JobSummary, Telemetry, UploadInstructions } from './types';
+import type {
+  ChannelCreatePayload,
+  ChannelSummary,
+  ChannelUpdatePayload,
+  Health,
+  ReplayLaunchResponse,
+  ReplayPayload,
+  SessionDetail,
+  SessionSummary,
+  Telemetry,
+} from './types';
 
-declare global { interface Window { __WORKSPACE_CONFIG__?: { apiBase?: string } } }
+declare global {
+  interface Window {
+    __WORKSPACE_CONFIG__?: { apiBase?: string };
+  }
+}
 
 export function apiUrl(path: string) {
   const base = window.__WORKSPACE_CONFIG__?.apiBase || import.meta.env.VITE_API_BASE_URL || '';
@@ -20,32 +34,26 @@ async function request<Result>(path: string, options?: RequestInit): Promise<Res
   return response.json();
 }
 
-function post(body: object): RequestInit {
-  return { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+function jsonRequest(method: 'POST' | 'PATCH', body: object): RequestInit {
+  return { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
 }
 
 export const api = {
-  jobs: (signal?: AbortSignal) => request<JobSummary[]>('/jobs', { signal }),
-  job: (jobId: string, signal?: AbortSignal) => request<JobDetail>(`/jobs/${encodeURIComponent(jobId)}`, { signal }),
-  deleteJob: (jobId: string) => request<{ deleted: boolean }>(`/jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' }),
-  initUpload: (file: File) => request<UploadInstructions>('/uploads/init', post({
-    source_filename: file.name, content_type: 'video/mp4', file_size_bytes: file.size,
-  })),
-  completeUpload: (jobId: string, filename: string) => request(`/uploads/${encodeURIComponent(jobId)}/complete`, post({ source_filename: filename })),
-  telemetry: (window: number, signal?: AbortSignal) => request<Telemetry>(`/telemetry/summary?window_minutes=${window}`, { signal }),
+  channels: (signal?: AbortSignal) => request<ChannelSummary[]>('/channels', { signal }),
+  createChannel: (payload: ChannelCreatePayload) => request<ChannelSummary>('/channels', jsonRequest('POST', payload)),
+  updateChannel: (channelId: string, payload: ChannelUpdatePayload) =>
+    request<ChannelSummary>(`/channels/${encodeURIComponent(channelId)}`, jsonRequest('PATCH', payload)),
+  deleteChannel: (channelId: string) =>
+    request<{ channel_id: string; deleted: boolean }>(`/channels/${encodeURIComponent(channelId)}`, { method: 'DELETE' }),
+  sessions: (signal?: AbortSignal) => request<SessionSummary[]>('/sessions', { signal }),
+  session: (sessionId: string, signal?: AbortSignal) =>
+    request<SessionDetail>(`/sessions/${encodeURIComponent(sessionId)}`, { signal }),
+  launchReplay: (payload: ReplayPayload) => request<ReplayLaunchResponse>('/sessions/replay', jsonRequest('POST', payload)),
+  stopSession: (sessionId: string) =>
+    request<{ session_id: string; status: string; stopped: boolean }>(`/sessions/${encodeURIComponent(sessionId)}/stop`, { method: 'POST' }),
+  deleteSession: (sessionId: string) =>
+    request<{ session_id: string; deleted: boolean; deleted_objects: number }>(`/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }),
+  telemetry: (window: number, signal?: AbortSignal) =>
+    request<Telemetry>(`/telemetry/summary?window_minutes=${window}`, { signal }),
   health: (signal?: AbortSignal) => request<Health>('/health', { signal }),
 };
-
-export function putUpload(instructions: UploadInstructions, file: File, onProgress: (value: number) => void) {
-  return new Promise<void>((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open(instructions.method, instructions.upload_url);
-    for (const [name, value] of Object.entries(instructions.required_headers)) xhr.setRequestHeader(name, value);
-    xhr.upload.onprogress = event => {
-      if (event.lengthComputable && event.total > 0) onProgress(Math.round(event.loaded / event.total * 100));
-    };
-    xhr.onload = () => xhr.status >= 200 && xhr.status < 300 ? resolve() : reject(new Error(`Upload failed (${xhr.status}).`));
-    xhr.onerror = xhr.onabort = xhr.ontimeout = () => reject(new Error('The storage upload was interrupted.'));
-    xhr.send(file);
-  });
-}

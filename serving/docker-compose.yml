@@ -31,7 +31,7 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-highlight_db}
       POSTGRES_USER: ${POSTGRES_USER:-highlight_user}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_local_postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-highlight_dev_password}
     ports:
       - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
     volumes:
@@ -50,7 +50,7 @@ services:
     mem_limit: 512m
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change_me_local_minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin_dev_password}
       MINIO_API_CORS_ALLOW_ORIGIN: ${CORS_ORIGINS:-http://localhost:5173}
     ports:
       - '127.0.0.1:${MINIO_HOST_PORT:-9000}:9000'
@@ -72,30 +72,12 @@ services:
         target="local/$$MINIO_BUCKET"
         mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
         mc mb --ignore-existing "$$target"
-        if exported=$$(mc --json ilm rule export "$$target" 2>&1); then
-          current=$$(jq -ce '.config | select(.Rules | type == "array")' <<< "$$exported")
-        elif jq -e '.error.cause.error.Code == "NoSuchLifecycleConfiguration"' <<< "$$exported" >/dev/null; then
-          current='{"Rules":[]}'
-        else
-          printf '%s\n' "$$exported" >&2
-          exit 1
-        fi
-        updated=$$(jq -c --slurpfile policy /config/unconfirmed-upload-lifecycle.json '
-          $$policy[0] as $$rule
-          | if [.Rules[] | select(.ID == $$rule.ID)] == [$$rule] then .
-            else .Rules |= (map(select(.ID != $$rule.ID)) + [$$rule]) end
-        ' <<< "$$current")
-        if [ "$$updated" != "$$current" ]; then
-          mc ilm rule import "$$target" <<< "$$updated"
-        fi
         mc stat "$$target"
     environment:
       MC_CONFIG_DIR: /tmp/mc
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change_me_local_minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin_dev_password}
       MINIO_BUCKET: ${MINIO_BUCKET:-highlight-lake}
-    volumes:
-      - ./common/unconfirmed-upload-lifecycle.json:/config/unconfirmed-upload-lifecycle.json:ro
     depends_on:
       minio:
         condition: service_healthy
@@ -147,19 +129,25 @@ services:
           /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists \
             --replication-factor 1 --topic "$$1" --partitions "$$2"
         }
-        create_topic "$$KAFKA_TOPIC_VIDEO_UPLOADED" 3
-        create_topic "$$KAFKA_TOPIC_AUDIO_CHUNKS" "$$KAFKA_CHUNK_PARTITIONS"
-        create_topic "$$KAFKA_TOPIC_HIGHLIGHTS_READY" 3
-        create_topic "$$KAFKA_TOPIC_CLIPS_READY" 3
-        create_topic "$$KAFKA_TOPIC_DLQ" 3
+        create_topic "$$KAFKA_TOPIC_MEDIA_SEGMENTS" "$$KAFKA_SEGMENT_PARTITIONS"
+        create_topic "$$KAFKA_TOPIC_FRAMES_READY" "$$KAFKA_FRAMES_PARTITIONS"
+        create_topic "$$KAFKA_TOPIC_HIGHLIGHTS_SEEDS" "$$KAFKA_HIGHLIGHT_PARTITIONS"
+        create_topic "$$KAFKA_TOPIC_HIGHLIGHTS_READY" "$$KAFKA_HIGHLIGHT_PARTITIONS"
+        create_topic "$$KAFKA_TOPIC_CLIPS_CUT" "$$KAFKA_HIGHLIGHT_PARTITIONS"
+        create_topic "$$KAFKA_TOPIC_CLIPS_READY" "$$KAFKA_HIGHLIGHT_PARTITIONS"
+        create_topic "$$KAFKA_TOPIC_DLQ" "$$KAFKA_HIGHLIGHT_PARTITIONS"
     environment:
       KAFKA_HEAP_OPTS: -Xms32m -Xmx96m
-      KAFKA_TOPIC_VIDEO_UPLOADED: ${KAFKA_TOPIC_VIDEO_UPLOADED:-livestream.video.uploaded}
-      KAFKA_TOPIC_AUDIO_CHUNKS: ${KAFKA_TOPIC_AUDIO_CHUNKS:-livestream.audio.chunks}
+      KAFKA_TOPIC_MEDIA_SEGMENTS: ${KAFKA_TOPIC_MEDIA_SEGMENTS:-livestream.media.segments}
+      KAFKA_TOPIC_FRAMES_READY: ${KAFKA_TOPIC_FRAMES_READY:-livestream.frames.ready}
+      KAFKA_TOPIC_HIGHLIGHTS_SEEDS: ${KAFKA_TOPIC_HIGHLIGHTS_SEEDS:-livestream.highlights.seeds}
       KAFKA_TOPIC_HIGHLIGHTS_READY: ${KAFKA_TOPIC_HIGHLIGHTS_READY:-livestream.highlights.ready}
+      KAFKA_TOPIC_CLIPS_CUT: ${KAFKA_TOPIC_CLIPS_CUT:-livestream.clips.cut}
       KAFKA_TOPIC_CLIPS_READY: ${KAFKA_TOPIC_CLIPS_READY:-livestream.clips.ready}
       KAFKA_TOPIC_DLQ: ${KAFKA_TOPIC_DLQ:-livestream.pipeline.dlq}
-      KAFKA_CHUNK_PARTITIONS: ${KAFKA_CHUNK_PARTITIONS:-6}
+      KAFKA_SEGMENT_PARTITIONS: ${KAFKA_SEGMENT_PARTITIONS:-6}
+      KAFKA_FRAMES_PARTITIONS: ${KAFKA_FRAMES_PARTITIONS:-6}
+      KAFKA_HIGHLIGHT_PARTITIONS: ${KAFKA_HIGHLIGHT_PARTITIONS:-3}
     depends_on:
       kafka:
         condition: service_healthy
@@ -205,7 +193,7 @@ services:
 
   model-service:
     <<: *app
-    mem_limit: 1536m
+    mem_limit: 1024m
     build:
       context: ..
       dockerfile: serving/model_service/Dockerfile
@@ -228,6 +216,10 @@ services:
       MINIO_PUBLIC_ENDPOINT: ${MINIO_PUBLIC_ENDPOINT:-http://localhost:9000}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
       MODEL_SERVICE_URL: ${MODEL_SERVICE_URL:-http://model-service:8001}
+      REPLAY_DATA_DIR: ${REPLAY_DATA_DIR:-/data/replay}
+      REPLAY_DEFAULT_SPEED: ${REPLAY_DEFAULT_SPEED:-4.0}
+    volumes:
+      - replay-data:${REPLAY_DATA_DIR:-/data/replay}
     build:
       context: ..
       dockerfile: serving/api/Dockerfile
@@ -243,31 +235,85 @@ services:
       timeout: 3s
       retries: 12
 
-  ingest:
+  collector:
     <<: *app
     mem_limit: 512m
     restart: on-failure
     environment:
-      INGEST_MAX_WORKERS: ${INGEST_MAX_WORKERS:-2}
-      INGEST_UPLOAD_RECOVERY_INTERVAL_SEC: ${INGEST_UPLOAD_RECOVERY_INTERVAL_SEC:-5}
-      INGEST_UPLOAD_RECOVERY_GRACE_SEC: ${INGEST_UPLOAD_RECOVERY_GRACE_SEC:-15}
+      COLLECTOR_MAX_CONCURRENT_CHANNELS: ${COLLECTOR_MAX_CONCURRENT_CHANNELS:-2}
+      COLLECTOR_POLL_INTERVAL_SEC: ${COLLECTOR_POLL_INTERVAL_SEC:-30}
+      COLLECTOR_LEASE_TTL_SEC: ${COLLECTOR_LEASE_TTL_SEC:-90}
+      COLLECTOR_RELOAD_INTERVAL_SEC: ${COLLECTOR_RELOAD_INTERVAL_SEC:-5}
+      REPLAY_DATA_DIR: ${REPLAY_DATA_DIR:-/data/replay}
+      SEG_DURATION_SEC: ${SEG_DURATION_SEC:-10}
+      FRAME_SEC: ${FRAME_SEC:-5}
+      IMAGES_PER_FRAME: ${IMAGES_PER_FRAME:-1}
+      AUDIO_OVERLAP_SEC: ${AUDIO_OVERLAP_SEC:-2.0}
+    volumes:
+      - replay-data:${REPLAY_DATA_DIR:-/data/replay}:ro
     build:
       context: ..
-      dockerfile: serving/ingest/Dockerfile
+      dockerfile: serving/collector/Dockerfile
+
+  feature-fanout:
+    <<: *app
+    mem_limit: 256m
+    restart: on-failure
+    command: [python3.11, -m, serving.spark.feature_fanout]
+    environment:
+      STT_PROVIDER: ${STT_PROVIDER:-mock}
+      STT_LANGUAGE: ${STT_LANGUAGE:-vi}
+      STT_TIMEOUT_SEC: ${STT_TIMEOUT_SEC:-60}
+      STT_MAX_RETRIES: ${STT_MAX_RETRIES:-3}
+      STT_HALLUCINATION_FILTER_ENABLED: ${STT_HALLUCINATION_FILTER_ENABLED:-True}
+      STT_HALLUCINATION_MAX_REPEAT: ${STT_HALLUCINATION_MAX_REPEAT:-3}
+      STT_HALLUCINATION_BLOCKLIST: ${STT_HALLUCINATION_BLOCKLIST:-dang ky kenh,la la school,cam on cac ban da xem}
+      MODEL_SERVICE_URL: ${MODEL_SERVICE_URL:-http://model-service:8001}
+      FANOUT_WORKERS: ${FANOUT_WORKERS:-2}
+    build:
+      context: ..
+      dockerfile: serving/spark/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      model-service:
+        condition: service_healthy
 
   cutter:
     <<: *app
-    mem_limit: 512m
+    mem_limit: 384m
     restart: on-failure
     environment:
       CUTTER_CACHE_DIR: ${CUTTER_CACHE_DIR:-/tmp/cutter}
       CUTTER_CACHE_TTL_SEC: ${CUTTER_CACHE_TTL_SEC:-3600}
       CUTTER_CACHE_MAX_BYTES: ${CUTTER_CACHE_MAX_BYTES:-4294967296}
-      CUTTER_PRESIGNED_EXPIRY_SEC: ${CUTTER_PRESIGNED_EXPIRY_SEC:-900}
+      CLIP_CUT_MODE: ${CLIP_CUT_MODE:-stream_copy}
+      CLIP_MAX_KEYFRAME_SNAP_SEC: ${CLIP_MAX_KEYFRAME_SNAP_SEC:-3.5}
       DEPLOYMENT_MODE: ${DEPLOYMENT_MODE:-served_ai}
     build:
       context: ..
       dockerfile: serving/cutter/Dockerfile
+
+  vlm-worker:
+    <<: *app
+    mem_limit: 256m
+    restart: on-failure
+    environment:
+      VLM_PROVIDER: ${VLM_PROVIDER:-mock}
+      VLM_API_KEY: ${VLM_API_KEY:-}
+      VLM_BASE_URL: ${VLM_BASE_URL:-}
+      VLM_MODEL: ${VLM_MODEL:-gemini-2.5-flash}
+      VLM_TIMEOUT_SEC: ${VLM_TIMEOUT_SEC:-30}
+      VLM_MAX_RETRIES: ${VLM_MAX_RETRIES:-3}
+      VLM_RATE_LIMIT_RPM: ${VLM_RATE_LIMIT_RPM:-30}
+      DEPLOYMENT_MODE: ${DEPLOYMENT_MODE:-served_ai}
+    build:
+      context: ..
+      dockerfile: serving/vlm_worker/Dockerfile
 
   spark-streaming:
     <<: *app
@@ -281,15 +327,19 @@ services:
       - /app/serving/spark/streaming_job.py
     environment:
       DEPLOYMENT_MODE: ${DEPLOYMENT_MODE:-served_ai}
-      STT_PROVIDER: ${STT_PROVIDER:-mock}
-      MODEL_INFERENCE_MODE: ${MODEL_INFERENCE_MODE:-mock}
       MODEL_SERVICE_URL: ${MODEL_SERVICE_URL:-http://model-service:8001}
       MODEL_MAX_RETRIES: ${MODEL_MAX_RETRIES:-3}
       MODEL_REQUEST_TIMEOUT_SEC: ${MODEL_REQUEST_TIMEOUT_SEC:-30}
+      HIGHLIGHT_SEED_THRESHOLD: ${HIGHLIGHT_SEED_THRESHOLD:-0.50}
+      HIGHLIGHT_RUN_GAP_FRAMES: ${HIGHLIGHT_RUN_GAP_FRAMES:-2}
+      HIGHLIGHT_RUN_MIN_FRAMES: ${HIGHLIGHT_RUN_MIN_FRAMES:-3}
+      HIGHLIGHT_RUN_MAX_FRAMES: ${HIGHLIGHT_RUN_MAX_FRAMES:-12}
+      CLIP_MIN_DURATION_SEC: ${CLIP_MIN_DURATION_SEC:-20.0}
+      CLIP_MAX_DURATION_SEC: ${CLIP_MAX_DURATION_SEC:-300.0}
+      SEGMENT_JOIN_TIMEOUT_SEC: ${SEGMENT_JOIN_TIMEOUT_SEC:-30}
       SPARK_CHECKPOINT_DIR: ${SPARK_CHECKPOINT_DIR:-/tmp/spark-checkpoints}
       SPARK_MAX_OFFSETS_PER_TRIGGER: ${SPARK_MAX_OFFSETS_PER_TRIGGER:-12}
       SPARK_STARTING_OFFSETS: ${SPARK_STARTING_OFFSETS:-earliest}
-      SPARK_STT_CONCURRENCY: ${SPARK_STT_CONCURRENCY:-4}
       SPARK_COMPLETED_STATE_TTL_SEC: ${SPARK_COMPLETED_STATE_TTL_SEC:-3600}
       SPARK_STALLED_STATE_TTL_SEC: ${SPARK_STALLED_STATE_TTL_SEC:-86400}
     volumes:
@@ -308,7 +358,7 @@ services:
 
   web:
     profiles: [web]
-    mem_limit: 256m
+    mem_limit: 128m
     build:
       context: ..
       dockerfile: serving/web/Dockerfile
@@ -329,3 +379,4 @@ volumes:
   minio-data:
   kafka-data:
   spark-checkpoints:
+  replay-data:

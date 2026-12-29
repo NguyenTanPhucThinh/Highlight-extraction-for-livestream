@@ -8,10 +8,11 @@ from typing import Annotated, Any
 from fastapi import Depends, FastAPI, Request
 from sqlalchemy import Engine
 
+from serving.api.replay_manager import ReplayLauncher, ReplayManager
 from serving.api.schemas import DependencyCheck
 from serving.common.config import Settings
 from serving.common.db import create_db_engine
-from serving.common.kafka import create_consumer, create_producer, default_spark_lag_provider
+from serving.common.kafka import create_consumer, create_producer, get_consumer_lag_total
 from serving.common.storage import create_s3_client
 
 KafkaConsumerFactory = Callable[..., Any]
@@ -21,15 +22,16 @@ HealthChecker = Callable[["ApiResources"], dict[str, DependencyCheck]]
 
 @dataclass(frozen=True)
 class ApiResources:
-    """Shared clients used by synchronous route handlers."""
+    """Shared clients used by synchronous and SSE route handlers."""
 
     settings: Settings
     db_engine: Engine
     s3_client: Any
     public_s3_client: Any
     kafka_producer: Any
+    replay_launcher: ReplayLauncher
     kafka_consumer_factory: KafkaConsumerFactory = create_consumer
-    kafka_lag_provider: KafkaLagProvider = default_spark_lag_provider
+    kafka_lag_provider: KafkaLagProvider = get_consumer_lag_total
     health_checker: HealthChecker | None = None
     sse_poll_interval_sec: float = 2.0
 
@@ -42,8 +44,9 @@ def resource_lifespan(
     public_s3_client: Any | None,
     kafka_producer: Any | None,
     kafka_consumer_factory: KafkaConsumerFactory = create_consumer,
-    kafka_lag_provider: KafkaLagProvider = default_spark_lag_provider,
+    kafka_lag_provider: KafkaLagProvider = get_consumer_lag_total,
     health_checker: HealthChecker | None = None,
+    replay_launcher: ReplayLauncher | None = None,
     sse_poll_interval_sec: float = 2.0,
 ) -> Callable[[FastAPI], AbstractAsyncContextManager[None]]:
     """Open missing clients on startup and release only owned clients."""
@@ -67,11 +70,28 @@ def resource_lifespan(
             if producer is None:
                 producer = create_producer(settings)
                 cleanup.callback(producer.flush, 15.0)
+            launcher = replay_launcher
+            if launcher is None:
+                launcher = ReplayManager(
+                    settings=settings,
+                    db_engine=engine,
+                    s3_client=store,
+                    kafka_producer=producer,
+                )
+                cleanup.callback(launcher.close)
             from serving.api.sse import KafkaRelay
 
             resources = ApiResources(
-                settings, engine, store, signer, producer, kafka_consumer_factory,
-                kafka_lag_provider, health_checker, sse_poll_interval_sec,
+                settings=settings,
+                db_engine=engine,
+                s3_client=store,
+                public_s3_client=signer,
+                kafka_producer=producer,
+                replay_launcher=launcher,
+                kafka_consumer_factory=kafka_consumer_factory,
+                kafka_lag_provider=kafka_lag_provider,
+                health_checker=health_checker,
+                sse_poll_interval_sec=sse_poll_interval_sec,
             )
             app.state.resources = resources
             async with KafkaRelay(resources) as relay:

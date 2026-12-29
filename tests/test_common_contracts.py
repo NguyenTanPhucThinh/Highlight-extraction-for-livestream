@@ -1825,30 +1825,57 @@ def test_compose_profiles_memory_healthchecks_and_wiring():
     services = yaml.safe_load((ROOT / "serving/docker-compose.yml").read_text(encoding="utf-8"))["services"]
     expected_limits = {
         "postgres": "512m", "minio": "512m", "kafka": "768m", "spark-master": "512m", "spark-worker": "2200m",
-        "model-service": "1536m", "api": "512m", "ingest": "512m", "cutter": "512m", "spark-streaming": "1024m",
-        "web": "256m",
+        "model-service": "1024m", "api": "512m", "collector": "512m", "feature-fanout": "256m",
+        "cutter": "384m", "vlm-worker": "256m", "spark-streaming": "1024m", "web": "128m",
     }
     assert {name: services[name]["mem_limit"] for name in expected_limits} == expected_limits
     core = {"postgres", "minio", "minio-init", "kafka", "kafka-init", "spark-master", "spark-worker"}
     assert {name for name, svc in services.items() if "profiles" not in svc} == core
     assert all(services[name]["healthcheck"]["test"] for name in core)
     assert sum(int(services[name]["mem_limit"].removesuffix("m")) for name in core) < 5 * 1024
+    steady_state = {name: svc for name, svc in services.items() if name not in {"minio-init", "kafka-init"}}
+    assert sum(int(svc["mem_limit"].removesuffix("m")) for svc in steady_state.values()) <= 8704
     assert sum(int(svc["mem_limit"].removesuffix("m")) for svc in services.values()) < 10 * 1024
     assert "./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro" in services["postgres"]["volumes"]
     assert services["kafka"]["environment"]["KAFKA_PROCESS_ROLES"] == "broker,controller"
     assert "--if-not-exists" in services["kafka-init"]["command"][0]
+    for topic_var in (
+        "KAFKA_TOPIC_MEDIA_SEGMENTS",
+        "KAFKA_TOPIC_FRAMES_READY",
+        "KAFKA_TOPIC_HIGHLIGHTS_SEEDS",
+        "KAFKA_TOPIC_HIGHLIGHTS_READY",
+        "KAFKA_TOPIC_CLIPS_CUT",
+        "KAFKA_TOPIC_CLIPS_READY",
+        "KAFKA_TOPIC_DLQ",
+    ):
+        assert topic_var in services["kafka-init"]["command"][0]
+        assert topic_var in services["kafka-init"]["environment"]
     assert "--ignore-existing" in services["minio-init"]["command"][0]
+    assert "volumes" not in services["minio-init"]
     assert "MINIO_API_CORS_ALLOW_ORIGIN" in services["minio"]["environment"]
+    assert "ingest" not in services
+    dir_map = {
+        "spark-streaming": "spark",
+        "feature-fanout": "spark",
+        "model-service": "model_service",
+        "vlm-worker": "vlm_worker",
+    }
     for name in services.keys() - core:
         svc = services[name]
-        directory = {"spark-streaming": "spark", "model-service": "model_service"}.get(name, name)
+        directory = dir_map.get(name, name)
         assert svc["profiles"] == (["web"] if name == "web" else ["app"])
         build = {"context": "..", "dockerfile": f"serving/{directory}/Dockerfile"}
         if name == "web":
             build["args"] = {"VITE_API_BASE_URL": svc["environment"]["VITE_API_BASE_URL"]}
             assert svc["healthcheck"]["test"][-1] == "http://127.0.0.1:5173/health"
         assert svc["build"] == build
-    assert services["ingest"]["depends_on"]["kafka-init"]["condition"] == "service_completed_successfully"
+    for worker_name in ("collector", "feature-fanout", "cutter", "vlm-worker"):
+        assert services[worker_name]["depends_on"]["kafka-init"]["condition"] == "service_completed_successfully"
+    assert "CLIP_CUT_MODE" in services["cutter"]["environment"]
+    assert "CLIP_MAX_KEYFRAME_SNAP_SEC" in services["cutter"]["environment"]
+    assert "STT_PROVIDER" in services["feature-fanout"]["environment"]
+    assert "MODEL_SERVICE_URL" in services["feature-fanout"]["environment"]
+    assert "VLM_PROVIDER" in services["vlm-worker"]["environment"]
     bindings = {
         "postgres": ["127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"],
         "minio": ["127.0.0.1:${MINIO_HOST_PORT:-9000}:9000", "127.0.0.1:${MINIO_CONSOLE_HOST_PORT:-9001}:9001"],
@@ -1867,11 +1894,15 @@ def test_compose_profiles_memory_healthchecks_and_wiring():
         "MINIO_PUBLIC_ENDPOINT": "${MINIO_PUBLIC_ENDPOINT:-http://localhost:9000}",
         "CORS_ORIGINS": "${CORS_ORIGINS:-http://localhost:5173}",
         "MODEL_SERVICE_URL": "${MODEL_SERVICE_URL:-http://model-service:8001}",
+        "REPLAY_DATA_DIR": "${REPLAY_DATA_DIR:-/data/replay}",
+        "REPLAY_DEFAULT_SPEED": "${REPLAY_DEFAULT_SPEED:-4.0}",
     }
-    assert services["spark-streaming"]["environment"]["STT_PROVIDER"] == "${STT_PROVIDER:-mock}"
-    assert services["spark-streaming"]["environment"]["MODEL_INFERENCE_MODE"] == "${MODEL_INFERENCE_MODE:-mock}"
     assert services["spark-streaming"]["environment"]["MODEL_SERVICE_URL"] == (
         "${MODEL_SERVICE_URL:-http://model-service:8001}"
     )
     assert "environment" not in services["model-service"]
     assert services["spark-worker"]["volumes"] == services["spark-streaming"]["volumes"]
+    m95 = yaml.safe_load((ROOT / "serving/docker-compose.m95.yml").read_text(encoding="utf-8"))["services"]
+    assert m95["model-service"]["environment"]["MODEL2_MODE"] == "onnx"
+    assert "MODEL_INFERENCE_MODE" not in m95["model-service"]["environment"]
+    assert "MODEL_INFERENCE_MODE" not in m95["spark-streaming"]["environment"]

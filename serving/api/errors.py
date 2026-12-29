@@ -54,10 +54,8 @@ def register_error_handlers(app: FastAPI) -> None:
         return exc.response()
 
     @app.exception_handler(RequestValidationError)
-    async def handle_validation_error(request: Request, _exc: RequestValidationError) -> JSONResponse:
-        if request.url.path.startswith("/api/v1/uploads/"):
-            return ApiError(400, "INVALID_VIDEO_FORMAT", "Provide valid MP4 upload metadata.").response()
-        return ApiError(422, "VALIDATION_ERROR", "Provide valid path and query parameters.").response()
+    async def handle_validation_error(_request: Request, _exc: RequestValidationError) -> JSONResponse:
+        return ApiError(422, "VALIDATION_ERROR", "Provide valid request parameters and payload.").response()
 
     @app.exception_handler(SQLAlchemyError)
     async def handle_database_error(_request: Request, exc: SQLAlchemyError) -> JSONResponse:

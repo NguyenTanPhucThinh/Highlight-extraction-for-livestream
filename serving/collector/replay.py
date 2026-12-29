@@ -13,6 +13,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -184,6 +185,8 @@ class LiveReplayRunner:
         session_id: str | None = None,
         channel_id: str | None = None,
         work_dir: Path | None = None,
+        stop_event: Event | None = None,
+        replay_source_ref: str | None = None,
     ) -> ReplayResult:
         """Run one deterministic replay and return its emitted segment summary."""
         video = Path(video_path)
@@ -223,6 +226,8 @@ class LiveReplayRunner:
                 parsed_speed,
                 resolved_session_id,
                 resolved_channel_id,
+                stop_event=stop_event,
+                replay_source_ref=replay_source_ref,
             )
 
     def _run_segments(
@@ -235,6 +240,9 @@ class LiveReplayRunner:
         parsed_speed: float | None,
         resolved_session_id: str,
         channel_id: str | None,
+        *,
+        stop_event: Event | None = None,
+        replay_source_ref: str | None = None,
     ) -> ReplayResult:
         segments_dir = replay_root / "segments"
         segments_dir.mkdir(parents=True, exist_ok=True)
@@ -278,13 +286,16 @@ class LiveReplayRunner:
                 connection.execute(
                     text(
                         "INSERT INTO sessions "
-                        "(id, channel_id, source_mode, replay_speed, started_at, status, ws_status) "
-                        "VALUES (:session_id, :channel_id, 'replay', :speed, :started_at, 'RECORDING', 'REPLAY') "
+                        "(id, channel_id, source_mode, replay_source_ref, replay_speed, "
+                        "started_at, status, ws_status) "
+                        "VALUES (:session_id, :channel_id, 'replay', :replay_source_ref, "
+                        ":speed, :started_at, 'RECORDING', 'REPLAY') "
                         "ON CONFLICT (id) DO NOTHING"
                     ),
                     {
                         "session_id": resolved_session_id,
                         "channel_id": channel_id,
+                        "replay_source_ref": replay_source_ref if replay_source_ref is not None else str(video),
                         "speed": parsed_speed,
                         "started_at": started_at,
                     },
@@ -308,7 +319,8 @@ class LiveReplayRunner:
         artifacts = []
         start = 0.0
         for index, ts_file in enumerate(ts_files):
-            is_final = index == len(ts_files) - 1
+            stop_requested = stop_event is not None and stop_event.is_set()
+            is_final = (index == len(ts_files) - 1) or stop_requested
             try:
                 probed = probe_media(ts_file, policy=self.policy)
             except MediaError as exc:
@@ -325,9 +337,15 @@ class LiveReplayRunner:
             )
             artifacts.append(artifact)
             start = end
-            if parsed_speed is not None and not is_final:
+            if is_final:
+                break
+            if parsed_speed is not None:
                 duration = artifact.actual_end_sec - artifact.actual_start_sec
-                self.sleep_fn(duration / parsed_speed)
+                delay = duration / parsed_speed
+                if stop_event is not None and self.sleep_fn is time.sleep:
+                    stop_event.wait(delay)
+                else:
+                    self.sleep_fn(delay)
 
         finish_session(self.db_engine, resolved_session_id)
 
