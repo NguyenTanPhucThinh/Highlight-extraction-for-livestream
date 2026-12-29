@@ -1,101 +1,143 @@
-"""HTTP entrypoints for one loaded highlight model per process."""
+"""V2 encode, model2 and expansion routes with independent fail-closed readiness."""
 
 import logging
-from asyncio import sleep
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from pathlib import Path
-from typing import Literal
+from typing import Any, TypeVar
 
 from fastapi import FastAPI, HTTPException
-from fastapi.concurrency import run_in_threadpool
-from pydantic import ValidationError
+from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from serving.common.config import Settings, get_settings
-
-from .predictors import OnnxHighlightPredictor, TorchHighlightPredictor, create_predictor
-from .schemas import (
-    HighlightPredictor,
+from serving.common.inference import (
+    ClipExpander,
+    ComponentHealth,
+    EncodeRequest,
+    EncodeResponse,
+    ExpandRequest,
+    ExpandResponse,
+    FrameEncoder,
+    Model2Predictor,
+    Model2PredictRequest,
+    Model2PredictResponse,
     ModelHealthResponse,
-    ModelInferenceError,
-    ModelLoadError,
-    PredictRequest,
-    PredictResponse,
-    TransientModelStorageError,
 )
+from serving.common.storage import create_s3_client
+
+from .encoders import checked_s3_uri, create_encoder
+from .expansion import LinearClipExpander, create_clip_expander, default_sample_expansion_head
+from .predictors import create_model2_predictor
 
 logger = logging.getLogger(__name__)
-RuntimeMode = Literal["mock", "pytorch", "onnx"]
-_S3_STARTUP_BACKOFF_SEC = (0.5, 1.0, 2.0, 4.0)
-
-
-async def _load_predictor(settings: Settings) -> HighlightPredictor:
-    for delay in _S3_STARTUP_BACKOFF_SEC:
-        try:
-            return await run_in_threadpool(create_predictor, settings)
-        except TransientModelStorageError:
-            logger.warning("Retrying model storage in %.1f seconds", delay)
-            await sleep(delay)
-    return await run_in_threadpool(create_predictor, settings)
+Component = TypeVar("Component")
 
 
 def create_app(
-    settings: Settings | None = None, predictor: HighlightPredictor | None = None, *,
-    runtime_mode: RuntimeMode | None = None, artifact_uri: str | None = None, startup_error: str | None = None,
+    settings: Settings | None = None, *, encoder: FrameEncoder | None = None,
+    model2_predictor: Model2Predictor | None = None, clip_expander: ClipExpander | None = None,
+    s3_client: Any | None = None, startup_error: str | None = None,
 ) -> FastAPI:
-    """Create the service and expose readiness only after its predictor loads."""
-    active: HighlightPredictor | None = None
-    health: ModelHealthResponse | None = None
+    """Expose all three components only after each has initialized successfully."""
+    active_encoder: FrameEncoder | None = None
+    active_model2: Model2Predictor | None = None
+    active_expander: ClipExpander | None = None
+    health = ModelHealthResponse(status="error", models={})
+
+    async def load_component(
+        name: str, injected: Component | None, factory: Callable[[], Component], mode: str,
+        version: str, version_of: Callable[[Component], str],
+    ) -> Component | None:
+        health.models[name] = ComponentHealth(status="error", mode=mode, model_version=version)
+        if startup_error is not None:
+            return None
+        try:
+            component = injected if injected is not None else await run_in_threadpool(factory)
+            health.models[name] = ComponentHealth(status="ok", model_version=version_of(component),
+                                                   mode=getattr(component, "mode", mode))
+            return component
+        except Exception as error:
+            logger.warning("%s is unavailable (%s)", name, type(error).__name__)
+            return None
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        nonlocal active, health
+        nonlocal active_encoder, active_model2, active_expander
         configuration = settings or get_settings()
-        if startup_error is None:
-            try:
-                loaded = predictor if predictor is not None else await _load_predictor(configuration)
-                mode = runtime_mode
-                if mode is None:
-                    if isinstance(loaded, TorchHighlightPredictor):
-                        mode = "pytorch"
-                    elif isinstance(loaded, OnnxHighlightPredictor):
-                        mode = "onnx"
-                    else:
-                        mode = "mock"
-                uri = artifact_uri if artifact_uri is not None else configuration.model_artifact_uri
-                if isinstance(loaded, (TorchHighlightPredictor, OnnxHighlightPredictor)) and artifact_uri is None:
-                    if loaded.artifact_uri.startswith("s3://"):
-                        uri = loaded.artifact_uri
-                    elif not uri.startswith("s3://"):
-                        uri = f"s3://{configuration.minio_bucket}/models/local/{Path(uri).name}"
-                health = ModelHealthResponse(mode=mode, model_version=loaded.model_version, artifact_uri=uri)
-                active = loaded
-            except ModelLoadError as error:
-                logger.warning("Model is unavailable: %s", error)
-            except ValidationError:
-                logger.warning("Model is unavailable: invalid health configuration")
+        store = s3_client if s3_client is not None else create_s3_client(configuration)
+        active_encoder = await load_component(
+            "encoder", encoder, lambda: create_encoder(configuration, s3_client=store),
+            configuration.encoder_mode, configuration.encoder_model_version, lambda component: component.model_version,
+        )
+        active_model2 = await load_component(
+            "model2", model2_predictor, lambda: create_model2_predictor(configuration, s3_client=store),
+            configuration.model2_mode, configuration.model2_model_version, lambda component: component.model_version,
+        )
+        active_expander = await load_component(
+            "expansion", clip_expander, lambda: create_clip_expander(configuration, s3_client=store),
+            "learned", "unavailable", lambda component: component.head_version,
+        )
+        health.status = "ok" if all(item.status == "ok" for item in health.models.values()) else "error"
         try:
             yield
         finally:
-            active = None
-            health = None
+            active_encoder = active_model2 = active_expander = None
+            health.status = "error"
+            if s3_client is None:
+                store.close()
 
-    service = FastAPI(title="Highlight Model Service", lifespan=lifespan)
+    service = FastAPI(title="Highlight AI Model Service", lifespan=lifespan)
+
+    def ready() -> tuple[FrameEncoder, Model2Predictor, ClipExpander]:
+        if health.status != "ok" or active_encoder is None or active_model2 is None or active_expander is None:
+            raise HTTPException(status_code=503, detail="Model service is not ready")
+        return active_encoder, active_model2, active_expander
+
+    def validate_uris(*uris: str) -> None:
+        try:
+            for uri in uris:
+                checked_s3_uri(uri)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid object storage path") from None
 
     @service.get("/health", response_model=ModelHealthResponse)
-    def get_health() -> ModelHealthResponse:
-        if health is None:
-            raise HTTPException(status_code=503, detail="Model is not ready")
+    def get_health() -> ModelHealthResponse | JSONResponse:
+        if health.status != "ok":
+            return JSONResponse(status_code=503, content=health.model_dump(mode="json"))
         return health
 
-    @service.post("/v1/predict", response_model=PredictResponse)
-    def predict(request: PredictRequest) -> PredictResponse:
-        if active is None:
-            raise HTTPException(status_code=503, detail="Model is not ready")
+    @service.post("/v1/encode", response_model=EncodeResponse)
+    def encode(request: EncodeRequest) -> EncodeResponse:
+        component, _, _ = ready()
+        validate_uris(request.frames_tar_uri, request.audio_flac_uri)
         try:
-            return active.predict_window(request)
-        except ModelInferenceError:
-            raise HTTPException(status_code=503, detail="Model could not score this window") from None
+            return component.encode(request)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid frame input") from None
+        except Exception as error:
+            logger.warning("Encode failed (%s)", type(error).__name__)
+            raise HTTPException(status_code=503, detail="Encoder could not process this segment") from None
+
+    @service.post("/v1/model2/predict", response_model=Model2PredictResponse)
+    def predict(request: Model2PredictRequest) -> Model2PredictResponse:
+        _, component, _ = ready()
+        validate_uris(request.features_uri)
+        try:
+            return component.predict(request)
+        except Exception as error:
+            logger.warning("Model2 failed (%s)", type(error).__name__)
+            raise HTTPException(status_code=503, detail="Model2 could not score these frames") from None
+
+    @service.post("/v1/expand", response_model=ExpandResponse)
+    def expand(request: ExpandRequest) -> ExpandResponse:
+        _, _, component = ready()
+        validate_uris(request.features_uri)
+        try:
+            return component.expand(request)
+        except Exception as error:
+            logger.warning("Expansion failed (%s)", type(error).__name__)
+            fallback = LinearClipExpander(default_sample_expansion_head().model_copy(update={"mode": "fixed"}), None)
+            return fallback.expand(request)
 
     return service
 

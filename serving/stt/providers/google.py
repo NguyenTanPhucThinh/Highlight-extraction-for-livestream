@@ -75,7 +75,8 @@ class GoogleSTTProvider:
         payload = post_json(
             self._client, "https://speech.googleapis.com/v1/speech:recognize", self.name, timeout=self._timeout_sec,
             headers={"Authorization": f"Bearer {self._token_provider()}"},
-            json={"config": {"languageCode": "vi-VN", "enableWordTimeOffsets": True,
+            json={"config": {"languageCode": "vi-VN" if request.language == "vi" else request.language,
+                             "enableWordTimeOffsets": True,
                              "enableAutomaticPunctuation": True, "enableWordConfidence": True},
                   "audio": {"content": b64encode(request.audio_bytes).decode("ascii")}},
         )
@@ -92,5 +93,6 @@ class GoogleSTTProvider:
             segments = group_words_into_segments(words, duration=duration)
         except (KeyError, TypeError, ValueError, AttributeError):
             raise STTError("google returned invalid timestamps", provider=self.name) from None
-        return STTResponse(provider=self.name, language="vi-VN", latency_ms=int((perf_counter() - started) * 1000),
+        return STTResponse(provider=self.name, language="vi-VN" if request.language == "vi" else request.language,
+                           latency_ms=int((perf_counter() - started) * 1000),
                            segments=segments)
