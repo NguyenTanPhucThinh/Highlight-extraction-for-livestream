@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import io
-from collections.abc import Sequence
+import json
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 from botocore.exceptions import ClientError
-from sqlalchemy import Engine, text
+from sqlalchemy import Connection, Engine, create_engine, text
 
 from serving.common.config import Settings
 from serving.common.db import (
@@ -24,6 +26,8 @@ from serving.common.db import (
     upsert_timeline_frame_5s,
 )
 from serving.common.events import (
+    HighlightItem,
+    HighlightsReadyEvent,
     MediaSegmentEvent,
     PipelineDlqEvent,
     dlq_key,
@@ -40,7 +44,7 @@ from serving.common.storage import (
 )
 from serving.model_service.encoders import read_object
 
-from .interval_decoder import StatefulStepOutput
+from .interval_decoder import ResolvedSeedDecision, StatefulStepOutput
 
 if TYPE_CHECKING:
     from .feature_fanout import FanoutBatchResult
@@ -64,6 +68,122 @@ UPDATE sessions SET highlights_finalized = TRUE,
     updated_at = NOW()
 WHERE id = :session_id
 """)
+_LOAD_RESOLVED_SEED = text("""
+SELECT
+    s.id AS seed_id,
+    s.status AS seed_status,
+    s.run_start_frame AS run_start_frame,
+    s.seed_sec AS seed_sec,
+    h.id AS highlight_id,
+    h.batch_seq AS batch_seq,
+    h.source_seed_id AS source_seed_id,
+    h.start_sec AS start_sec,
+    h.end_sec AS end_sec,
+    h.confidence AS confidence,
+    h.expansion_mode AS expansion_mode,
+    h.head_version AS head_version,
+    h.metadata AS metadata
+FROM highlight_seeds s
+LEFT JOIN highlights h
+    ON h.session_id = s.session_id AND h.source_seed_id = s.id
+WHERE s.session_id = :session_id AND s.id = :seed_id
+ORDER BY h.created_at ASC NULLS LAST, h.id ASC NULLS LAST
+LIMIT 1
+""")
+_LOAD_SESSION_RESOLVED_SEEDS = text("""
+SELECT
+    s.id AS seed_id,
+    s.status AS seed_status,
+    s.run_start_frame AS run_start_frame,
+    s.seed_sec AS seed_sec,
+    h.id AS highlight_id,
+    h.batch_seq AS batch_seq,
+    h.source_seed_id AS source_seed_id,
+    h.start_sec AS start_sec,
+    h.end_sec AS end_sec,
+    h.confidence AS confidence,
+    h.expansion_mode AS expansion_mode,
+    h.head_version AS head_version,
+    h.metadata AS metadata
+FROM highlight_seeds s
+LEFT JOIN highlights h
+    ON h.session_id = s.session_id AND h.source_seed_id = s.id
+WHERE s.session_id = :session_id
+ORDER BY h.created_at ASC NULLS LAST, h.id ASC NULLS LAST
+""")
+
+
+def _highlight_from_row(row: Mapping[str, Any]) -> HighlightItem:
+    raw_meta = row.get("metadata")
+    if isinstance(raw_meta, str):
+        meta = json.loads(raw_meta) if raw_meta else {}
+    elif isinstance(raw_meta, Mapping):
+        meta = dict(raw_meta)
+    else:
+        meta = {}
+    payload: dict[str, Any] = {
+        **meta,
+        "highlight_id": str(meta.get("highlight_id") or row["highlight_id"]),
+        "source_seed_id": str(meta.get("source_seed_id") or row.get("source_seed_id") or row["seed_id"]),
+        "start_sec": float(row["start_sec"]),
+        "end_sec": float(row["end_sec"]),
+        "confidence": float(row["confidence"]),
+        "expansion_mode": str(row["expansion_mode"]),
+        "head_version": str(row["head_version"]),
+    }
+    if "run_start_sec" not in payload and row.get("run_start_frame") is not None:
+        payload["run_start_sec"] = float(row["run_start_frame"]) * 5.0
+    if "seed_sec" not in payload and row.get("seed_sec") is not None:
+        payload["seed_sec"] = float(row["seed_sec"])
+    return HighlightItem.model_validate(payload)
+
+
+def _decision_from_row(row: Mapping[str, Any]) -> ResolvedSeedDecision | None:
+    if row.get("highlight_id") is not None:
+        batch_seq = row.get("batch_seq")
+        return ResolvedSeedDecision(
+            status="EXPANDED",
+            highlight=_highlight_from_row(row),
+            batch_seq=int(batch_seq) if batch_seq is not None else None,
+        )
+    status = row.get("seed_status")
+    if status in {"SKIPPED_COVERED", "DROPPED_SHORT"}:
+        return ResolvedSeedDecision(status=str(status))
+    return None
+
+
+def _load_session_resolved_seeds(conn: Connection, session_id: str) -> dict[str, ResolvedSeedDecision]:
+    rows = conn.execute(_LOAD_SESSION_RESOLVED_SEEDS, {"session_id": session_id}).mappings().all()
+    if not isinstance(rows, Sequence):
+        return {}
+    decisions: dict[str, ResolvedSeedDecision] = {}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        seed_id = str(row["seed_id"])
+        if seed_id in decisions:
+            continue
+        decision = _decision_from_row(row)
+        if decision is not None:
+            decisions[seed_id] = decision
+    return decisions
+
+
+@lru_cache(maxsize=4)
+def worker_db_engine(postgres_dsn: str) -> Engine:
+    """Keep one pooled SQLAlchemy engine per worker process for seed lookups."""
+    return create_engine(postgres_dsn, pool_pre_ping=True)
+
+
+def load_resolved_seed_decision_from_engine(
+    engine: Engine, session_id: str, seed_id: str,
+) -> ResolvedSeedDecision | None:
+    """Read durable first-writer seed resolution from PostgreSQL for crash recovery."""
+    with engine.connect() as conn:
+        row = conn.execute(_LOAD_RESOLVED_SEED, {"session_id": session_id, "seed_id": seed_id}).mappings().one_or_none()
+    if not isinstance(row, Mapping):
+        return None
+    return _decision_from_row(row)
 
 
 class SparkSinkWriter:
@@ -116,25 +236,58 @@ class SparkSinkWriter:
             if error.response.get("Error", {}).get("Code") not in {"412", "PreconditionFailed"}:
                 raise
 
+    def load_resolved_seed_decision(self, session_id: str, seed_id: str) -> ResolvedSeedDecision | None:
+        """Load the durable terminal decision for a seed from PostgreSQL if already committed."""
+        return load_resolved_seed_decision_from_engine(self.engine, session_id, seed_id)
+
     def write_step_output(self, output: StatefulStepOutput) -> None:
         """Write seeds before highlight foreign keys, then publish in pipeline order."""
         metrics = [self._metric_payload(metric, output.session_id) for metric in output.metrics]
+        events_to_publish: list[HighlightsReadyEvent] = []
         with self.engine.begin() as conn:
             conn.execute(_LOCK_SESSION, {"session_id": output.session_id})
             for frame in output.timeline_frames:
                 upsert_timeline_frame_5s(conn, asdict(frame))
+            existing_decisions = (
+                _load_session_resolved_seeds(conn, output.session_id)
+                if (output.seed_updates or output.highlights_ready_events)
+                else {}
+            )
             for update in output.seed_updates:
+                if update.seed_id in existing_decisions:
+                    continue
                 row = asdict(update)
                 row["id"] = row.pop("seed_id")
                 upsert_highlight_seed(conn, row)
             for event in output.highlights_ready_events:
+                if not event.highlights:
+                    events_to_publish.append(event)
+                    continue
+                published_items: list[HighlightItem] = []
+                event_batch_seq = event.batch_seq
                 for item in event.highlights:
+                    decision = existing_decisions.get(item.source_seed_id)
+                    if decision is not None:
+                        if decision.status == "EXPANDED" and decision.highlight is not None:
+                            published_items.append(decision.highlight)
+                            if decision.batch_seq is not None and len(event.highlights) == 1:
+                                event_batch_seq = decision.batch_seq
+                        continue
                     upsert_highlight(conn, {
                         "id": item.highlight_id, "session_id": output.session_id, "batch_seq": event.batch_seq,
                         "source_seed_id": item.source_seed_id, "start_sec": item.start_sec, "end_sec": item.end_sec,
                         "confidence": item.confidence, "expansion_mode": item.expansion_mode,
                         "head_version": item.head_version, "metadata": item.model_dump(mode="json"),
                     })
+                    existing_decisions[item.source_seed_id] = ResolvedSeedDecision(
+                        status="EXPANDED", highlight=item, batch_seq=event.batch_seq,
+                    )
+                    published_items.append(item)
+                if published_items or event.is_final_batch:
+                    events_to_publish.append(event.model_copy(update={
+                        "batch_seq": event_batch_seq,
+                        "highlights": published_items,
+                    }))
             for index in sorted({frame.segment_index for frame in output.timeline_frames}):
                 conn.execute(text("""
                     UPDATE media_segments SET status = 'SCORED', updated_at = NOW()
@@ -152,7 +305,7 @@ class SparkSinkWriter:
         for seed in output.seed_events:
             publish_event(self.producer, self.settings.kafka_topic_highlights_seeds,
                           highlight_seed_key(output.session_id), seed, flush=True)
-        for event in output.highlights_ready_events:
+        for event in events_to_publish:
             publish_event(self.producer, self.settings.kafka_topic_highlights_ready,
                           highlights_ready_key(output.session_id), event, flush=True)
         for event in output.dlq_events:

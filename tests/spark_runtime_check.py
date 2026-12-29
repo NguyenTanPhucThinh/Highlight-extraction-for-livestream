@@ -10,6 +10,7 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 import httpx
+import pyarrow as pa
 import pyarrow.parquet as parquet
 from botocore.exceptions import ClientError
 from confluent_kafka import Consumer
@@ -33,6 +34,9 @@ from serving.common.kafka import create_producer, ensure_topics, publish_event
 from serving.common.storage import (
     build_s3_uri,
     create_s3_client,
+    features_frames_parquet_key,
+    features_prefix,
+    features_segments_jsonl_key,
     frame_entry_name,
     session_audio_flac_key,
     session_events_jsonl_key,
@@ -91,6 +95,91 @@ with TemporaryDirectory() as directory:
             raise AssertionError('processing-time join and completed/stalled TTLs did not all fire')
     finally:
         query.stop()
+spark.stop()
+"""
+
+CRASH_PROBE = """
+import sys
+from pathlib import Path
+from time import monotonic, sleep
+from sqlalchemy import text
+from serving.common.config import Settings
+from serving.spark.sinks import SparkSinkWriter, process_stateful_microbatch
+from serving.spark.streaming_job import (
+    SparkRuntimeConfig, _decode_output, build_spark_session, build_streaming_dataframe,
+)
+
+mode = sys.argv[1]
+session_id = sys.argv[2]
+root = Path('/tmp/crash-probe')
+incoming = root / 'incoming'
+checkpoint = root / 'checkpoint'
+incoming.mkdir(parents=True, exist_ok=True)
+
+settings = Settings()
+runtime = SparkRuntimeConfig.from_env(settings)
+spark = build_spark_session(settings, runtime, master_override='local[1]')
+writer = SparkSinkWriter(settings, deployment_mode=runtime.deployment_mode)
+injected = False
+
+def write_batch(frame, batch_id):
+    global injected
+    started = monotonic()
+    outputs = [_decode_output(row.record) for row in frame.toLocalIterator()]
+    process_stateful_microbatch(
+        outputs, sink=writer, batch_id=batch_id, duration_ms=max(0, int((monotonic() - started) * 1000)),
+    )
+    if mode == 'phase1' and any(output.highlights_ready_events for output in outputs):
+        injected = True
+        raise RuntimeError('injected crash after sink commit/publish before batch checkpoint')
+
+stream = build_streaming_dataframe(spark, settings, runtime, source_df=spark.readStream.text(str(incoming)))
+query = (stream.writeStream.foreachBatch(write_batch)
+         .option('checkpointLocation', str(checkpoint)).trigger(processingTime='1 second').start())
+try:
+    if mode == 'phase1':
+        deadline = monotonic() + 90
+        while monotonic() < deadline:
+            with writer.engine.connect() as conn:
+                status = conn.execute(
+                    text('SELECT status FROM highlight_seeds WHERE session_id = :id'), {'id': session_id},
+                ).scalar_one_or_none()
+            if status == 'PENDING':
+                break
+            sleep(0.5)
+        else:
+            raise AssertionError('phase1 batch0 seed did not commit')
+        (incoming / 'batch1.jsonl').write_text((root / 'batch1_staged.jsonl').read_text())
+        deadline = monotonic() + 90
+        while monotonic() < deadline:
+            if query.exception() is not None:
+                break
+            sleep(0.5)
+        else:
+            raise AssertionError('phase1 did not observe injected crash')
+        assert injected and 'injected crash' in str(query.exception()), str(query.exception())
+        print('CRASH_PHASE1_OK')
+    else:
+        deadline = monotonic() + 90
+        while monotonic() < deadline:
+            with writer.engine.connect() as conn:
+                finalized = conn.execute(
+                    text('SELECT highlights_finalized FROM sessions WHERE id = :id'), {'id': session_id},
+                ).scalar_one_or_none()
+            progress = query.lastProgress or {}
+            if finalized and progress.get('batchId', -1) >= 1:
+                break
+            if query.exception() is not None:
+                raise RuntimeError(str(query.exception()))
+            sleep(0.5)
+        else:
+            raise AssertionError('phase2 replay did not finalize and commit checkpoint')
+        print('CRASH_PHASE2_OK')
+finally:
+    query.stop()
+    writer.producer.flush(15)
+    writer.engine.dispose()
+    writer.s3_client.close()
 spark.stop()
 """
 
@@ -418,6 +507,132 @@ def test_v2_fanout_rocksdb_checkpoint_sinks_and_processing_time_timeouts(tmp_pat
                             json.dumps([item.model_dump(mode="json") for item in [*final_pair, stalled]]),
                             capture_output=True, text=True)
     assert "TIMEOUT_PROBE_OK" in timeout_result.stdout, timeout_result.stderr
+
+    # F1 crash-window failure-injection probe: crash after fixed-fallback commit/publish,
+    # flip model expansion head from fixed -> learned, replay from Batch 0 checkpoint,
+    # and assert 1 DB highlight row, matching state totals, and zero second clip identity.
+    crash_session = seed_session()
+    crash_dir = tmp_path / "crash-probe"
+    crash_incoming = crash_dir / "incoming"
+    crash_checkpoint = crash_dir / "checkpoint"
+    crash_incoming.mkdir(parents=True)
+    crash_checkpoint.mkdir(parents=True)
+    for path in (crash_dir, crash_incoming, crash_checkpoint):
+        path.chmod(0o777)
+    batch0_lines: list[str] = []
+    batch1_lines: list[str] = []
+    for seg_idx in range(20):
+        seg_event = event(crash_session, seg_idx, final=seg_idx == 19)
+        f_indices = [seg_idx * 2, seg_idx * 2 + 1]
+        vecs = [[0.1 + 0.01 * (frame_idx % 5)] * 768 for frame_idx in f_indices]
+        table = pa.table({
+            "frame_index": pa.array(f_indices, type=pa.int64()),
+            "has_image": pa.array([True, True], type=pa.bool_()),
+            "image_vector": pa.array(vecs, type=pa.list_(pa.float32())),
+            "audio_vector": pa.array([vec[:16] for vec in vecs], type=pa.list_(pa.float32())),
+        })
+        parquet_buf = io.BytesIO()
+        parquet.write_table(table, parquet_buf)
+        pq_key = features_frames_parquet_key(crash_session, f_indices[0], f_indices[1])
+        store.put_object(Bucket=settings.minio_bucket, Key=pq_key, Body=parquet_buf.getvalue())
+
+        phrase = "chot don giam gia flash sale" if seg_idx < 2 else "xin chao moi nguoi"
+        segs = [
+            TranscriptSegment(start_sec=seg_idx * 10 + 0.5, end_sec=seg_idx * 10 + 4.5, text=phrase),
+            TranscriptSegment(start_sec=seg_idx * 10 + 5.5, end_sec=seg_idx * 10 + 9.5, text=phrase),
+        ]
+        stt_key = features_segments_jsonl_key(crash_session, seg_idx)
+        store.put_object(Bucket=settings.minio_bucket, Key=stt_key,
+                         Body=("\n".join(s.model_dump_json() for s in segs) + "\n").encode("utf-8"))
+        seg_meta = build_segment_metadata(seg_event)
+        pair = [
+            FramesReadyEvent(
+                session_id=crash_session, segment_index=seg_idx, is_final_segment=seg_idx == 19,
+                modality="stt", status="OK", frame_indices=f_indices, has_text=True,
+                features_uri=build_s3_uri(settings.minio_bucket, features_prefix(crash_session)),
+                artifact_uri=build_s3_uri(settings.minio_bucket, stt_key), latency_ms=1,
+                segment_metadata=seg_meta,
+            ),
+            FramesReadyEvent(
+                session_id=crash_session, segment_index=seg_idx, is_final_segment=seg_idx == 19,
+                modality="encode", status="OK", frame_indices=f_indices, has_image_flags=[True, True],
+                features_uri=build_s3_uri(settings.minio_bucket, features_prefix(crash_session)),
+                artifact_uri=build_s3_uri(settings.minio_bucket, pq_key), latency_ms=1,
+                segment_metadata=seg_meta,
+            ),
+        ]
+        target = batch0_lines if seg_idx < 10 else batch1_lines
+        target.extend(item.model_dump_json() for item in pair)
+    (crash_incoming / "batch0.jsonl").write_text("\n".join(batch0_lines) + "\n")
+    (crash_dir / "batch1_staged.jsonl").write_text("\n".join(batch1_lines) + "\n")
+
+    phase1 = docker(
+        "run", "--rm", "--no-deps", "-T", "-e", "HIGHLIGHT_SEED_THRESHOLD=0.5",
+        "-v", f"{crash_dir}:/tmp/crash-probe", "spark",
+        "python3.11", "-c", CRASH_PROBE, "phase1", crash_session,
+        capture_output=True, text=True, check=False,
+    )
+    assert phase1.returncode == 0 and "CRASH_PHASE1_OK" in phase1.stdout, (
+        f"phase1 rc={phase1.returncode}\nSTDOUT:\n{phase1.stdout}\nSTDERR:\n{phase1.stderr}"
+    )
+
+    # Flip model service expansion availability from fixed -> learned before replay.
+    with fixed_head.open("r+") as head_file:
+        head_file.seek(0)
+        head_file.write(default_sample_expansion_head().model_copy(update={"mode": "learned"}).model_dump_json())
+        head_file.truncate()
+    docker("restart", "model")
+    wait_until(
+        lambda: healthy(f"http://127.0.0.1:{port('model', 8001)}/health")
+        and httpx.get(f"http://127.0.0.1:{port('model', 8001)}/health", timeout=2).json()["models"]["expansion"][
+            "mode"
+        ] == "learned",
+        "model service restart with learned expansion head",
+    )
+
+    phase2 = docker(
+        "run", "--rm", "--no-deps", "-T", "-e", "HIGHLIGHT_SEED_THRESHOLD=0.5",
+        "-v", f"{crash_dir}:/tmp/crash-probe", "spark",
+        "python3.11", "-c", CRASH_PROBE, "phase2", crash_session,
+        capture_output=True, text=True, check=False,
+    )
+    assert phase2.returncode == 0 and "CRASH_PHASE2_OK" in phase2.stdout, (
+        f"phase2 rc={phase2.returncode}\nSTDOUT:\n{phase2.stdout}\nSTDERR:\n{phase2.stderr}"
+    )
+
+    assert query("SELECT COUNT(*) FROM highlights WHERE session_id = :id", id=crash_session)[0][0] == 1
+    db_highlight = query(
+        "SELECT id, start_sec, end_sec, expansion_mode FROM highlights WHERE session_id = :id", id=crash_session,
+    )[0]
+    assert (db_highlight.start_sec, db_highlight.end_sec, db_highlight.expansion_mode) == (0.0, 135.0, "fixed")
+    assert query("SELECT status FROM highlight_seeds WHERE session_id = :id", id=crash_session) == [("EXPANDED",)]
+    assert query(
+        "SELECT status, expected_clips, highlights_finalized FROM sessions WHERE id = :id", id=crash_session,
+    )[0] == ("FINALIZING", 1, True)
+
+    def consume_crash_events():
+        consume_final()
+        crash_ready = [
+            item for item in seen
+            if isinstance(item, HighlightsReadyEvent) and item.session_id == crash_session
+        ]
+        return any(item.is_final_batch for item in crash_ready) and sum(
+            len(item.highlights) for item in crash_ready
+        ) >= 2
+
+    wait_until(consume_crash_events, "first-writer crash-replay Kafka highlights_ready publications")
+    crash_ready_events = [
+        item for item in seen
+        if isinstance(item, HighlightsReadyEvent) and item.session_id == crash_session
+    ]
+    emitted_ids = {str(h.highlight_id) for item in crash_ready_events for h in item.highlights}
+    assert emitted_ids == {str(db_highlight.id)}
+    crash_final = [item for item in crash_ready_events if item.is_final_batch]
+    assert len(crash_final) >= 1 and all(
+        item.total_highlights_emitted == 1 and item.highlights == [] for item in crash_final
+    )
+
     print(f"Verified {project}: 6 ordered frames, 1 seed, 1 highlight, 1 isolated encoder DLQ, "
           f"{len(database_metrics)} database metrics, {len(session_metrics)} archived metrics; "
-          "restart replay, zero-highlight sentinel, join timeout, completed/stalled TTLs, and RocksDB recovery")
+          "restart replay, zero-highlight sentinel, join timeout, completed/stalled TTLs, RocksDB recovery, "
+          "and F1 crash-window first-writer stability")

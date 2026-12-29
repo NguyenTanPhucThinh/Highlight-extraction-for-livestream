@@ -28,7 +28,12 @@ from .interval_decoder import (
     TimelineFrameRecord,
 )
 from .model_client import worker_model_service_client
-from .sinks import SparkSinkWriter, process_stateful_microbatch
+from .sinks import (
+    SparkSinkWriter,
+    load_resolved_seed_decision_from_engine,
+    process_stateful_microbatch,
+    worker_db_engine,
+)
 
 ROCKSDB_STATE_STORE_PROVIDER = "org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider"
 
@@ -165,6 +170,9 @@ def build_streaming_dataframe(
                 events, model_client=model_client,
                 feature_loader=lambda speech, encoded: _load_segment_features(speech, encoded, store=store),
                 now_ms=now_ms,
+                resolved_seed_lookup=lambda seed_id: load_resolved_seed_decision_from_engine(
+                    worker_db_engine(settings.postgres_dsn), key[0], seed_id,
+                ),
             )
         finally:
             store.close()

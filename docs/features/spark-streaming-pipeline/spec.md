@@ -22,7 +22,7 @@ Execute Tier 0B stateless feature fan-out (`session_id:seg_bucket`) and stateful
   - Call `POST /v1/expand` with `running_img_mean`, explicit `total_frames` (`end`), and `running_df_counts` pruned to the local `[max(0, first - 9), end)` vocabulary (fallback `[-60s, +120s]` on error).
   - Apply chronological `finish(min_sec=20, max_sec=300)` (skip covered seeds, clamp `start = max(start, last_emitted_end_sec)`, exclude `DROPPED_SHORT`/`SKIPPED_COVERED` from `total_highlights_emitted`, never merge adjacent bursts by time, never retract emitted clips).
   - Persist `timeline_frames_5s`, `highlights` (`run_start_sec`, `seed_sec`, `expansion_mode`, `head_version` in `metadata`), 10-stage `pipeline_metrics`, MinIO `analytics/metrics/`, and emit `livestream.highlights.ready` (with covering `.ts` `segment_uris`, `active_shopping_snapshot_at_start`, + final sentinel).
-- [ ] Bounded ring-buffer eviction (`min(open_run_start, earliest_pending_seed, current_frame) - 35`).
+- [ ] Bounded ring-buffer eviction (`min(open_run_start, earliest_pending_seed, current_frame) - 35`) and bounded `df_count` vocabulary cap (`max_df_vocab_size = 8192`, preserving active `frame_grams` and recurring `df >= 4` terms while evicting stale `df < 4` noise `(count, last_seen_frame, gram)` ascending).
 
 ### Out-of-Scope
 - FFmpeg video cutting (`serving/cutter/`).
@@ -33,7 +33,7 @@ Execute Tier 0B stateless feature fan-out (`session_id:seg_bucket`) and stateful
 
 ## 2. Invariants & Acceptance Criteria
 
-- **Micro-Batch & Checkpoint Invariance:** Splitting batches differently, receiving out-of-order segments, or restarting from checkpoint produces identical `seed_frame`s and deterministic UUIDv5 `highlight_id`s.
+- **Micro-Batch & Checkpoint Invariance:** Splitting batches differently, receiving out-of-order segments, or restarting from checkpoint produces identical `seed_frame`s and deterministic UUIDv5 `highlight_id`s, with PostgreSQL first-writer `ResolvedSeedDecision` stability across crash-window retries.
 - **No Retraction:** Once a highlight emits to `livestream.highlights.ready`, it is never modified or retracted.
 - **Empty Final Sentinel:** Sessions with zero highlights still emit `is_final_batch = true` so `serving/cutter/` marks `READY`.
-- **Constant Memory:** Hot ring buffer stays ~0.5-1.5 MB/session across 4-hour broadcasts.
+- **Constant Memory:** Hot ring buffer and bounded `df_count` (`max_df_vocab_size = 8192`, keeping total serialized RocksDB session state strictly under 2 MB) stay `O(1)` across 4-hour broadcasts even under unbounded ASR vocabulary growth.

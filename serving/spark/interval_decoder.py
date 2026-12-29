@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 import math
 from collections.abc import Callable, Sequence
@@ -52,6 +53,7 @@ class PipelineConfig:
     segment_join_timeout_sec: float = 30.0
     ring_buffer_margin_frames: int = 35
     embedding_dim: int = 768
+    max_df_vocab_size: int = 8192
 
     @classmethod
     def from_settings(cls, settings: Settings) -> PipelineConfig:
@@ -82,6 +84,15 @@ class OnlineZScoreStats:
         self.mean += delta / self.count
         self.m2 += delta * (value - self.mean)
         return score
+
+
+@dataclass(frozen=True)
+class ResolvedSeedDecision:
+    """Durable terminal seed decision restored from PostgreSQL on crash retry."""
+
+    status: str
+    highlight: HighlightItem | None = None
+    batch_seq: int | None = None
 
 
 @dataclass(frozen=True)
@@ -249,6 +260,7 @@ class SessionStreamState:
         self.img_sum = [0.0] * self.config.embedding_dim
         self.img_count = 0
         self.df_count: dict[str, int] = {}
+        self.df_last_seen: dict[str, int] = {}
         self.df_frames = 0
         self.frame_grams: dict[int, list[str]] = {}
         self.online_zscore = {name: OnlineZScoreStats() for name in CHAT_ZSCORE_FIELDS}
@@ -309,6 +321,29 @@ class SessionStreamState:
             if pending["image_snapshot"] is None and self.total_frames == horizon:
                 pending["image_snapshot"] = [value / self.img_count for value in self.img_sum] if self.img_count else []
 
+    def _prune_df_vocab(self) -> None:
+        limit = max(0, self.config.max_df_vocab_size)
+        if len(self.df_count) <= limit:
+            return
+        active_grams = {gram for grams in self.frame_grams.values() for gram in grams}
+        excess = len(self.df_count) - limit
+        inactive = [
+            (count, self.df_last_seen.get(gram, -1), gram)
+            for gram, count in self.df_count.items()
+            if gram not in active_grams
+        ]
+        for _, _, gram in heapq.nsmallest(min(excess, len(inactive)), inactive):
+            del self.df_count[gram]
+            self.df_last_seen.pop(gram, None)
+        if len(self.df_count) > limit:
+            remaining = [
+                (count, self.df_last_seen.get(gram, -1), gram)
+                for gram, count in self.df_count.items()
+            ]
+            for _, _, gram in heapq.nsmallest(len(self.df_count) - limit, remaining):
+                del self.df_count[gram]
+                self.df_last_seen.pop(gram, None)
+
     def _advance_df(self, *, final: bool = False) -> None:
         safe_count = self.total_frames if final else max(
             0, min(self.total_frames, math.floor((self.finalized_until_sec - 12.5) / self.config.frame_sec) + 1),
@@ -318,6 +353,8 @@ class SessionStreamState:
             self.frame_grams[self.df_frames] = sorted(grams)
             for token in grams:
                 self.df_count[token] = self.df_count.get(token, 0) + 1
+                self.df_last_seen[token] = self.df_frames
+            self._prune_df_vocab()
             self.df_frames += 1
             for pending in self.pending_seeds:
                 horizon = pending["event"]["seed_frame"] + self.config.ahead_frames + 1
@@ -327,15 +364,30 @@ class SessionStreamState:
     def _local_df(self, seed_frame: int, end: int) -> dict[str, int]:
         first = max(0, seed_frame - self.config.back_frames - 9)
         vocabulary = {token for index in range(first, end) for token in self.frame_grams.get(index, [])}
-        return {token: self.df_count[token] for token in sorted(vocabulary)}
+        return {token: self.df_count.get(token, 0) for token in sorted(vocabulary)}
 
-    def _resolve_seeds(self, model_client: ModelServiceClient, output: StatefulStepOutput, *, final: bool) -> None:
+    def _resolve_seeds(
+        self, model_client: ModelServiceClient, output: StatefulStepOutput, *, final: bool,
+        resolved_seed_lookup: Callable[[str], ResolvedSeedDecision | None] | None = None,
+    ) -> None:
         while self.pending_seeds:
             pending = self.pending_seeds[0]
             seed = HighlightSeedEvent.model_validate(pending["event"])
             if not final and self.finalized_until_sec < seed.seed_sec + self.config.lookahead_sec:
                 break
             self.pending_seeds.pop(0)
+            existing = resolved_seed_lookup(seed.seed_id) if resolved_seed_lookup is not None else None
+            if existing is not None:
+                if existing.status == "EXPANDED" and existing.highlight is not None:
+                    item = existing.highlight
+                    self.last_emitted_end_sec = max(self.last_emitted_end_sec, item.end_sec)
+                    self.total_highlights_emitted += 1
+                    self._seed_status(seed, "EXPANDED", output)
+                    self._emit_highlights([item], output, final=False, batch_seq=existing.batch_seq)
+                    continue
+                if existing.status in {"SKIPPED_COVERED", "DROPPED_SHORT"}:
+                    self._seed_status(seed, existing.status, output)
+                    continue
             if seed.seed_sec < self.last_emitted_end_sec:
                 self._seed_status(seed, "SKIPPED_COVERED", output)
                 continue
@@ -390,13 +442,16 @@ class SessionStreamState:
             self._seed_status(seed, "EXPANDED", output)
             self._emit_highlights([item], output, final=False)
 
-    def _emit_highlights(self, items: list[HighlightItem], output: StatefulStepOutput, *, final: bool) -> None:
+    def _emit_highlights(
+        self, items: list[HighlightItem], output: StatefulStepOutput, *, final: bool, batch_seq: int | None = None,
+    ) -> None:
+        emit_seq = self.batch_seq if batch_seq is None else batch_seq
         output.highlights_ready_events.append(HighlightsReadyEvent(
-            session_id=self.session_id, batch_seq=self.batch_seq, is_final_batch=final,
+            session_id=self.session_id, batch_seq=emit_seq, is_final_batch=final,
             finalized_until_sec=self.finalized_until_sec, total_highlights_emitted=self.total_highlights_emitted,
             highlights=items,
         ))
-        self.batch_seq += 1
+        self.batch_seq = max(self.batch_seq, emit_seq) + 1
 
     def _evict(self) -> None:
         active = [max(0, self.total_frames - 1)]
@@ -415,6 +470,7 @@ class SessionStreamState:
         self, events: Sequence[FramesReadyEvent], *, model_client: ModelServiceClient,
         feature_loader: Callable[[FramesReadyEvent | None, FramesReadyEvent | None], SegmentFeaturePayload],
         now_ms: int,
+        resolved_seed_lookup: Callable[[str], ResolvedSeedDecision | None] | None = None,
     ) -> StatefulStepOutput:
         """Join contiguous segments, score once, and advance all causal state sequentially."""
         output = StatefulStepOutput(self.session_id)
@@ -495,7 +551,7 @@ class SessionStreamState:
                 self._add_seed(run, predicted.model_version, output)
             self._snapshot_images()
             self._advance_df()
-            self._resolve_seeds(model_client, output, final=False)
+            self._resolve_seeds(model_client, output, final=False, resolved_seed_lookup=resolved_seed_lookup)
             output.timeline_frames.append(TimelineFrameRecord(
                 session_id=self.session_id, frame_index=index, segment_index=event.segment_index,
                 start_sec=index * self.config.frame_sec, end_sec=self.finalized_until_sec,
@@ -511,7 +567,7 @@ class SessionStreamState:
             if run is not None:
                 self._add_seed(run, predicted.model_version, output)
             self._advance_df(final=True)
-            self._resolve_seeds(model_client, output, final=True)
+            self._resolve_seeds(model_client, output, final=True, resolved_seed_lookup=resolved_seed_lookup)
             self.is_finalized = True
             self._emit_highlights([], output, final=True)
         self._evict()
@@ -551,5 +607,7 @@ class SessionStreamState:
         values["online_zscore"] = {name: OnlineZScoreStats(**stats) for name, stats in values["online_zscore"].items()}
         values["transcript_segments"] = [TranscriptSegment.model_validate(segment)
                                          for segment in values["transcript_segments"]]
+        if "df_last_seen" not in values:
+            values["df_last_seen"] = {gram: int(values.get("df_frames", 0)) for gram in values.get("df_count", {})}
         instance.__dict__.update(values)
         return instance
