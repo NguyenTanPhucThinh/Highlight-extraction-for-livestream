@@ -624,11 +624,12 @@ class RollingSegmentRecorder:
             )
         connection.execute(
                 text(
-                    "UPDATE sessions SET status = :status, "
+                    "UPDATE sessions SET "
+                    "status = CASE WHEN status = 'FINALIZING' THEN 'FINALIZING' ELSE :status END, "
                     "total_segments = GREATEST(total_segments, :total_segments), "
                     "duration_sec = GREATEST(COALESCE(duration_sec, 0.0), :duration_sec), "
                     "updated_at = NOW() WHERE id = :session_id "
-                    "AND status IN ('RECORDING', 'STREAMING')"
+                    "AND status IN ('RECORDING', 'STREAMING', 'FINALIZING')"
                 ),
                 {
                     "status": SessionStatus.STREAMING.value,

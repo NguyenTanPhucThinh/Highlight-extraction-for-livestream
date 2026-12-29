@@ -1,1 +1,1 @@
-"""FastAPI control plane for livestream uploads."""
+"""FastAPI control plane for live collection, replay, clips, and telemetry."""

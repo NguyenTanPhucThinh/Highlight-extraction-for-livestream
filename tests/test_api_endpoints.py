@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -57,6 +58,10 @@ class ObjectStore:
         if Key not in self.objects:
             raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
         return {"ContentLength": len(self.objects[Key])}
+
+    def put_object(self, *, Bucket, Key, Body, ContentType=None, **_kwargs):
+        self.objects[Key] = Body.encode("utf-8") if isinstance(Body, str) else bytes(Body)
+        return {"ETag": '"mock"'}
 
     def get_object(self, *, Bucket, Key, Range=None):
         self.ranges.append(Range)
@@ -704,6 +709,126 @@ def test_replay_manager_stop_event_stops_real_runner(tmp_path, monkeypatch):
         assert stopped_cleanly.wait(timeout=3)
     finally:
         manager.close()
+        engine.dispose()
+
+
+def test_finalizing_session_preserves_status_and_records_segment_zero_telemetry(tmp_path):
+    from serving.collector.recorder import RollingSegmentRecorder, finish_session
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'finalizing.sqlite'}")
+
+    @event.listens_for(engine, "connect")
+    def configure(dbapi_conn, _record):
+        dbapi_conn.execute("PRAGMA foreign_keys=ON")
+        dbapi_conn.create_function("NOW", 0, lambda: datetime.now(UTC).isoformat())
+        dbapi_conn.create_function("GREATEST", 2, max)
+
+    schema = (Path(__file__).parents[1] / "serving/db/schema.sql").read_text(encoding="utf-8")
+    schema = (
+        schema.replace('CREATE EXTENSION IF NOT EXISTS "pgcrypto";', "")
+        .replace(" DEFAULT gen_random_uuid()", "")
+        .replace("DEFAULT NOW()", "DEFAULT CURRENT_TIMESTAMP")
+        .replace("'{}'::jsonb", "'{}'")
+        .replace("BIGSERIAL PRIMARY KEY", "INTEGER PRIMARY KEY")
+    )
+    with engine.begin() as connection:
+        for statement in schema.split(";"):
+            if statement.strip():
+                connection.execute(text(statement))
+
+    ts_path = tmp_path / "seg_00000.ts"
+    subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=12",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000",
+            "-t", "2", "-c:v", "libx264", "-c:a", "aac", "-f", "mpegts", str(ts_path),
+        ],
+        check=True,
+        timeout=30,
+    )
+
+    class StubProducer:
+        def __init__(self):
+            self.messages = []
+
+        def produce(self, topic, *, key=None, value=None, on_delivery=None, **_kwargs):
+            self.messages.append((topic, key, value))
+            if on_delivery is not None:
+                on_delivery(None, None)
+
+        def poll(self, _timeout=0):
+            return 0
+
+        def flush(self, _timeout=15.0):
+            return 0
+
+    settings = Settings(_env_file=None, replay_data_dir=str(tmp_path))
+    store = ObjectStore()
+    launcher = FakeReplayLauncher()
+    app = create_app(
+        settings,
+        db_engine=engine,
+        s3_client=store,
+        public_s3_client=object(),
+        kafka_producer=object(),
+        replay_launcher=launcher,
+    )
+    session_id = str(uuid4())
+    with engine.begin() as connection:
+        connection.execute(
+            text("""
+                INSERT INTO sessions (id, source_mode, replay_source_ref, replay_speed,
+                                      status, ws_status, total_segments, duration_sec, started_at, updated_at)
+                VALUES (:id, 'replay', 'fixture/video.mp4', 4.0,
+                        'RECORDING', 'REPLAY', 0, NULL, :at, :at)
+            """),
+            {"id": session_id, "at": datetime.now(UTC).isoformat()},
+        )
+    try:
+        with TestClient(app) as client:
+            stopped = client.post(f"/api/v1/sessions/{session_id}/stop")
+            assert stopped.status_code == 200
+            assert stopped.json()["status"] == "FINALIZING"
+
+            recorder = RollingSegmentRecorder(
+                session_id=session_id,
+                source_mode="replay",
+                settings=settings,
+                recording_started_at=datetime.now(UTC).isoformat(),
+                s3_client=store,
+                kafka_producer=StubProducer(),
+                db_engine=engine,
+                ws_status="REPLAY",
+                has_chat_enabled=False,
+                work_dir=tmp_path / "work",
+            )
+            artifact = recorder.process_closed_segment(0, ts_path, [], is_final_segment=True)
+            finish_session(engine, session_id)
+
+            with engine.connect() as connection:
+                sess_row = connection.execute(
+                    text("SELECT status, total_segments, duration_sec, ended_at FROM sessions WHERE id = :sid"),
+                    {"sid": session_id},
+                ).mappings().one()
+                seg_row = connection.execute(
+                    text("SELECT segment_index, is_final_segment, status FROM media_segments WHERE session_id = :sid"),
+                    {"sid": session_id},
+                ).mappings().one()
+
+            assert sess_row["status"] == "FINALIZING"
+            assert sess_row["total_segments"] == 1
+            assert sess_row["duration_sec"] == pytest.approx(artifact.actual_end_sec, abs=1e-3)
+            assert sess_row["ended_at"] is not None
+            assert seg_row["segment_index"] == 0
+            assert bool(seg_row["is_final_segment"]) is True
+            assert seg_row["status"] == "COLLECTED"
+
+            detail = client.get(f"/api/v1/sessions/{session_id}")
+            assert detail.status_code == 200
+            assert detail.json()["status"] == "FINALIZING"
+            assert detail.json()["total_segments"] == 1
+    finally:
         engine.dispose()
 
 
