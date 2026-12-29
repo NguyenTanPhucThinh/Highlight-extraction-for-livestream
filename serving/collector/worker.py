@@ -29,7 +29,7 @@ from serving.common.db import create_db_engine
 from serving.common.kafka import create_producer, ensure_topics
 from serving.common.storage import create_s3_client, ensure_bucket_and_cors
 
-from .media_proxy import live_media_proxy, resolve_live_addresses, validate_live_url
+from .media_proxy import ProxyTransportState, live_media_proxy, resolve_live_addresses, validate_live_url
 from .recorder import (
     MediaError,
     MediaTimeoutError,
@@ -38,6 +38,7 @@ from .recorder import (
     build_rolling_segment_cmd,
     finish_session,
     probe_media,
+    record_collection_failure,
 )
 from .sync import TimedEvent, normalize_event, segment_event_horizon
 from .tiktok import StreamCandidate, TikTokLiveAdapter, extract_stream_candidates
@@ -212,7 +213,8 @@ class CollectorWorker:
             )
         except (OSError, ValueError):
             return 0
-        async with live_media_proxy(allow_loopback=self._allow_loopback_media) as proxy:
+        transport = ProxyTransportState()
+        async with live_media_proxy(allow_loopback=self._allow_loopback_media, state=transport) as proxy:
             command = build_rolling_segment_cmd(
                 candidate.url,
                 root / "seg_%05d.ts",
@@ -233,7 +235,7 @@ class CollectorWorker:
                 process = await asyncio.create_subprocess_exec(
                     *command, stdout=asyncio.subprocess.PIPE, stderr=subprocess.DEVNULL, env=environment,
                 )
-            return await self._drain_capture(process, fence, adapter, room_id, root, control)
+            return await self._drain_capture(process, fence, adapter, room_id, root, control, transport)
 
     async def _drain_capture(
         self,
@@ -243,6 +245,7 @@ class CollectorWorker:
         room_id: str | None,
         root: Path,
         control: _CaptureControl,
+        transport: ProxyTransportState,
     ) -> int:
         def segment_path(index: int) -> Path:
             return root / f"seg_{index:05d}.ts"
@@ -291,6 +294,14 @@ class CollectorWorker:
         try:
             while True:
                 control.check_lease()
+                if transport.error is not None:
+                    error = MediaError(transport.error)
+                    await asyncio.to_thread(
+                        record_collection_failure,
+                        settings=self.settings, db_engine=self.db_engine, kafka_producer=self.kafka_producer,
+                        session_id=fence.session_id, segment_index=index, error=error, fence=fence,
+                    )
+                    raise error
                 if websocket.done() and not ws_handled:
                     ws_handled = True
                     if websocket.result() == "DEGRADED":
@@ -329,7 +340,7 @@ class CollectorWorker:
                 exited = returncode is not None
                 if exited and not progress.done():
                     await progress
-                    if started_at is None and first_frame.done():
+                    if transport.error is not None or (started_at is None and first_frame.done()):
                         continue
                 if exited and returncode != 0 and not (intentional_stop and returncode in {-signal.SIGTERM, 255}):
                     if recorder is None:
@@ -354,7 +365,7 @@ class CollectorWorker:
                     if not exited and not degraded and datetime.now(UTC) < event_deadline and loop.time() < deadline:
                         await asyncio.sleep(_SEGMENT_POLL_SEC)
                         continue
-                    if not exited and process.returncode is not None:
+                    if transport.error is not None or (not exited and process.returncode is not None):
                         continue
                     control.check_lease()
                     artifact = await asyncio.to_thread(

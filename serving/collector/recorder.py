@@ -83,6 +83,41 @@ def finish_session(db_engine: Any, session_id: str, *, error: Exception | None =
         )
 
 
+def record_collection_failure(
+    *, settings: Settings, db_engine: Any, kafka_producer: Any, session_id: str,
+    segment_index: int, error: Exception, fence: SessionFence | None = None,
+) -> None:
+    """Persist failed collection and attempt a fenced, privacy-safe DLQ delivery."""
+    if isinstance(error, LeaseLost):
+        return
+    error_code = "MEDIA_ERROR"
+    if isinstance(error, MediaTimeoutError):
+        error_code = "MEDIA_TIMEOUT"
+    elif isinstance(error, SegmentDeliveryError):
+        error_code = "DELIVERY_FAILED"
+    try:
+        finish_session(db_engine, session_id, error=error)
+    except Exception:
+        logger.warning("Failed to persist collection failure")
+    if kafka_producer is None:
+        return
+    try:
+        event = PipelineDlqEvent(
+            session_id=session_id,
+            stage="collect_segment",
+            segment_index=segment_index,
+            error_code=error_code,
+            error_message=str(error) if isinstance(error, MediaError) else type(error).__name__,
+        )
+        transaction = fence.transaction() if fence is not None else (
+            db_engine.begin() if db_engine is not None else nullcontext()
+        )
+        with transaction:
+            publish_event(kafka_producer, settings.kafka_topic_dlq, dlq_key(session_id), event, flush=True)
+    except Exception:
+        logger.warning("Failed to publish collect_segment DLQ event")
+
+
 @dataclass(frozen=True)
 class MediaSubprocessPolicy:
     """Deadlines, retry count, and retry delay for media subprocesses."""
@@ -614,32 +649,10 @@ class RollingSegmentRecorder:
 
     def record_failure(self, segment_index: int, exc: Exception) -> None:
         """Mark failed collection explicitly and attempt one privacy-safe DLQ delivery."""
-        if isinstance(exc, LeaseLost):
-            return
-        error_code = "MEDIA_ERROR"
-        if isinstance(exc, MediaTimeoutError):
-            error_code = "MEDIA_TIMEOUT"
-        elif isinstance(exc, SegmentDeliveryError):
-            error_code = "DELIVERY_FAILED"
-        try:
-            finish_session(self.db_engine, self.session_id, error=exc)
-        except Exception:
-            logger.warning("Failed to persist collection failure")
-        if self.kafka_producer is None:
-            return
-        try:
-            event = PipelineDlqEvent(
-                session_id=self.session_id,
-                stage="collect_segment",
-                segment_index=segment_index,
-                error_code=error_code,
-                error_message=str(exc) if isinstance(exc, MediaError) else type(exc).__name__,
-            )
-            with self._transaction():
-                publish_event(self.kafka_producer, self.settings.kafka_topic_dlq, dlq_key(self.session_id), event,
-                              flush=True)
-        except Exception:
-            logger.warning("Failed to publish collect_segment DLQ event")
+        record_collection_failure(
+            settings=self.settings, db_engine=self.db_engine, kafka_producer=self.kafka_producer,
+            session_id=self.session_id, segment_index=segment_index, error=exc, fence=self._fence,
+        )
 
     def process_closed_segment(
         self,

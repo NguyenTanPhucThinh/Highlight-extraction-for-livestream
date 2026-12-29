@@ -8,11 +8,12 @@ import os
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -231,8 +232,56 @@ def test_live_proxy_rejects_private_dns_for_get_and_connect(monkeypatch):
     asyncio.run(probe())
 
 
+@pytest.mark.parametrize(("response", "method", "failed"), [
+    (b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndata", "GET", False),
+    (b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\ndata", "GET", True),
+    (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+     b"4;test=yes\r\ndata\r\n0\r\nX-End: yes\r\n\r\n", "GET", False),
+    (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ndata\r\n", "GET", True),
+    (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\ndata", "GET", True),
+    (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ndata", "GET", True),
+    (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-End: yes\r\n", "GET", True),
+    (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\ninvalid\r\n", "GET", True),
+    (b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\ndata", "GET", True),
+    (b"HTTP/1.1 200 OK\r\nContent-Length: 4", "GET", True),
+    (b"HTTP/1.0 200 OK\r\n\r\ndata", "GET", False),
+    (b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n", "HEAD", False),
+    (b"HTTP/1.1 204 No Content\r\n\r\n", "GET", False),
+    (b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndata", "GET", False),
+])
+def test_live_proxy_validates_response_completion(response, method, failed):
+    async def probe():
+        async def origin(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(response)
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        state = media_proxy.ProxyTransportState()
+        async with await asyncio.start_server(origin, "127.0.0.1", 0) as server:
+            upstream_port = server.sockets[0].getsockname()[1]
+            async with media_proxy.live_media_proxy(allow_loopback=True, state=state) as proxy:
+                reader, writer = await asyncio.open_connection("127.0.0.1", int(proxy.rsplit(":", 1)[1]))
+                writer.write(f"{method} http://127.0.0.1:{upstream_port}/ HTTP/1.1\r\n\r\n".encode())
+                await writer.drain()
+                received = b""
+                with suppress(ConnectionError):
+                    received = await asyncio.wait_for(reader.read(), 3)
+                writer.close()
+                with suppress(ConnectionError):
+                    await writer.wait_closed()
+                assert (state.error is not None) == failed
+                if not failed:
+                    assert received == response
+
+    asyncio.run(probe())
+
+
 @contextmanager
-def _serve_stream(path: Path, *, startup_delay: float = 0, stall: Event | None = None):
+def _serve_stream(
+    path: Path, *, startup_delay: float = 0, stall: Event | None = None, fault: str | None = None,
+):
     data = path.read_bytes()
     first_write = Event()
 
@@ -244,16 +293,24 @@ def _serve_stream(path: Path, *, startup_delay: float = 0, stall: Event | None =
             time.sleep(startup_delay)
             self.send_response(200)
             self.send_header("Content-Type", "video/mp2t")
-            self.send_header("Content-Length", str(len(data)))
+            if fault == "chunked":
+                self.send_header("Transfer-Encoding", "chunked")
+            else:
+                self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             try:
-                if stall is None:
-                    self.wfile.write(data)
-                    first_write.set()
+                payload = data if stall is None and fault is None else data[: len(data) * 4 // 5]
+                if fault == "empty":
+                    payload = b""
+                if fault == "chunked":
+                    self.wfile.write(f"{len(payload):x}\r\n".encode() + payload + b"\r\n")
                 else:
-                    self.wfile.write(data[: len(data) * 4 // 5])
-                    first_write.set()
+                    self.wfile.write(payload)
+                first_write.set()
+                if stall is not None:
                     stall.wait(30)
+                if fault == "reset":
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
@@ -294,7 +351,7 @@ def _add_channel(db: Engine) -> str:
 def _session(db: Engine, session_id: str | None = None):
     with db.begin() as connection:
         return connection.execute(text(
-            "SELECT id, started_at, ended_at, status, ws_status, total_segments FROM sessions "
+            "SELECT id, started_at, ended_at, status, ws_status, total_segments, error_message FROM sessions "
             "WHERE id = COALESCE(:session_id, id) ORDER BY started_at DESC LIMIT 1",
         ), {"session_id": session_id}).mappings().first()
 
@@ -381,7 +438,39 @@ def test_live_worker_preserves_media_when_websocket_degrades(postgres, tmp_path,
     session = _session(postgres)
     assert session["ws_status"] == "DEGRADED"
     assert session["total_segments"] == 3
-    assert session["total_segments"] == 3
+
+@pytest.mark.parametrize("fault", ["length", "chunked", "reset", "empty"])
+def test_live_worker_persists_upstream_transport_failure(postgres, tmp_path, monkeypatch, fault):
+    path = _make_media(tmp_path / "capture.ts", 10.8, duration=27)
+    _add_channel(postgres)
+    storage, producer = FakeS3Client(), FakeKafkaProducer()
+    release = None if fault == "empty" else Event()
+
+    async def listen(on_event):
+        await asyncio.Future()
+
+    monkeypatch.setattr(worker, "_CHAT_GRACE_SEC", -20)
+    with _serve_stream(path, stall=release, fault=fault) as (url, _):
+        _install_adapter(monkeypatch, url, listen)
+        with _running_collector(postgres, storage, producer):
+            if release is not None:
+                first = _await_value(lambda: next(iter(_capture_events(producer)), None))
+                assert not first.is_final_segment
+                release.set()
+            _await_value(lambda: (session := _session(postgres)) and session["ended_at"])
+
+    session = _session(postgres)
+    events = _capture_events(producer)
+    assert session["status"] == ("PARTIAL" if events else "FAILED")
+    assert session["error_message"]
+    assert session["total_segments"] == len(events)
+    assert not any(event.is_final_segment for event in events)
+    dlq = [json.loads(message["value"]) for message in producer.messages
+           if message["topic"] == Settings().kafka_topic_dlq]
+    assert len(dlq) == 1
+    assert dlq[0]["session_id"] == str(session["id"])
+    assert dlq[0]["stage"] == "collect_segment"
+    assert dlq[0]["error_code"] == "MEDIA_ERROR"
 
 
 @pytest.mark.parametrize("termination", ["crash", "graceful", "lease_loss"])

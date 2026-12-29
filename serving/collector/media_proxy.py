@@ -6,9 +6,29 @@ import asyncio
 import ipaddress
 import socket
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 from urllib.parse import SplitResult, urlsplit
 
 _NETWORK_TIMEOUT = 30
+
+
+class UpstreamTransportError(OSError):
+    """The upstream response did not complete successfully."""
+
+
+@dataclass
+class ProxyTransportState:
+    """Retain upstream failures independently of FFmpeg's subprocess result."""
+
+    error: str | None = None
+
+    def record_error(self, error: BaseException) -> None:
+        """Preserve the first upstream error, excluding downstream disconnects."""
+        if isinstance(error, BaseExceptionGroup):
+            for nested in error.exceptions:
+                self.record_error(nested)
+        elif isinstance(error, UpstreamTransportError) and self.error is None:
+            self.error = str(error)
 
 
 def _public_address(value: str, *, allow_loopback: bool) -> bool:
@@ -78,15 +98,114 @@ async def _open_checked(url: SplitResult, *, allow_loopback: bool):
     raise OSError("Live media destination could not be reached.")
 
 
-async def _relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-    while data := await asyncio.wait_for(reader.read(65_536), _NETWORK_TIMEOUT):
+async def _read_upstream(reader: asyncio.StreamReader, size: int = 65_536) -> bytes:
+    try:
+        return await asyncio.wait_for(reader.read(size), _NETWORK_TIMEOUT)
+    except OSError as exc:
+        raise UpstreamTransportError(f"Upstream read failed ({type(exc).__name__}).") from exc
+
+
+async def _read_upstream_until(reader: asyncio.StreamReader, separator: bytes) -> bytes:
+    try:
+        return await asyncio.wait_for(reader.readuntil(separator), _NETWORK_TIMEOUT)
+    except (OSError, EOFError, asyncio.LimitOverrunError) as exc:
+        raise UpstreamTransportError(f"Incomplete upstream HTTP framing ({type(exc).__name__}).") from exc
+
+
+async def _copy_exact(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, remaining: int) -> None:
+    while remaining:
+        data = await _read_upstream(reader, min(65_536, remaining))
+        if not data:
+            raise UpstreamTransportError(f"Premature upstream EOF with {remaining} body bytes missing.")
+        writer.write(data)
+        await asyncio.wait_for(writer.drain(), _NETWORK_TIMEOUT)
+        remaining -= len(data)
+
+
+async def _relay_chunked(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    while True:
+        line = await _read_upstream_until(reader, b"\r\n")
+        token = line[:-2].partition(b";")[0]
+        if not token or any(character not in b"0123456789abcdefABCDEF" for character in token):
+            raise UpstreamTransportError("Invalid upstream HTTP chunk size.")
+        size = int(token, 16)
+        writer.write(line)
+        if size == 0:
+            trailer_bytes = 0
+            while True:
+                trailer = await _read_upstream_until(reader, b"\r\n")
+                trailer_bytes += len(trailer)
+                if trailer_bytes > 65_536 or (trailer != b"\r\n" and b":" not in trailer):
+                    raise UpstreamTransportError("Invalid upstream HTTP trailers.")
+                writer.write(trailer)
+                await asyncio.wait_for(writer.drain(), _NETWORK_TIMEOUT)
+                if trailer == b"\r\n":
+                    return
+        await _copy_exact(reader, writer, size)
+        ending = await _read_upstream_until(reader, b"\r\n")
+        if ending != b"\r\n":
+            raise UpstreamTransportError("Invalid upstream HTTP chunk terminator.")
+        writer.write(ending)
+
+
+async def _relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, upstream: bool = False) -> None:
+    while data := await (_read_upstream(reader) if upstream else
+                         asyncio.wait_for(reader.read(65_536), _NETWORK_TIMEOUT)):
         writer.write(data)
         await asyncio.wait_for(writer.drain(), _NETWORK_TIMEOUT)
     if writer.can_write_eof():
         writer.write_eof()
 
 
-async def _forward(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, allow_loopback: bool) -> None:
+async def _relay_response(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, method: str) -> None:
+    for _ in range(8):
+        response = await _read_upstream_until(reader, b"\r\n\r\n")
+        try:
+            status_line, *headers = response[:-4].split(b"\r\n")
+            version, status, *_ = status_line.split(b" ")
+            if version not in {b"HTTP/1.0", b"HTTP/1.1"} or not status.isdigit():
+                raise ValueError("Invalid response status")
+            status_code = int(status)
+            if not 100 <= status_code <= 599:
+                raise ValueError("Invalid response status")
+            lengths: set[int] = set()
+            encodings: list[bytes] = []
+            for header in headers:
+                name, separator, value = header.partition(b":")
+                if not separator or not name or any(character <= 32 or character >= 127 for character in name):
+                    raise ValueError("Invalid response header")
+                if name.lower() == b"content-length":
+                    if not value.strip().isdigit():
+                        raise ValueError("Invalid content length")
+                    lengths.add(int(value))
+                elif name.lower() == b"transfer-encoding":
+                    encodings.extend(token.strip().lower() for token in value.split(b","))
+            if len(lengths) > 1 or (encodings and (encodings != [b"chunked"] or lengths)):
+                raise ValueError("Ambiguous response framing")
+        except ValueError as exc:
+            raise UpstreamTransportError("Invalid upstream HTTP response.") from exc
+        writer.write(response)
+        await asyncio.wait_for(writer.drain(), _NETWORK_TIMEOUT)
+        if 100 <= status_code < 200:
+            if status_code == 101:
+                raise UpstreamTransportError("Upstream HTTP protocol upgrades are unsupported.")
+            continue
+        if method == "HEAD" or status_code in {204, 304}:
+            return
+        if encodings:
+            await _relay_chunked(reader, writer)
+        elif lengths:
+            await _copy_exact(reader, writer, lengths.pop())
+        else:
+            await _relay(reader, writer, upstream=True)
+        return
+    raise UpstreamTransportError("Too many upstream interim HTTP responses.")
+
+
+async def _forward(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, allow_loopback: bool,
+    state: ProxyTransportState,
+) -> None:
     upstream = None
     response_started = False
     try:
@@ -100,16 +219,19 @@ async def _forward(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *
             raise ValueError("Invalid tunnel destination.")
         if method != "CONNECT" and url.scheme != "http":
             raise ValueError("HTTPS traffic must use a tunnel.")
-        upstream_reader, upstream = await asyncio.wait_for(
-            _open_checked(url, allow_loopback=allow_loopback), _NETWORK_TIMEOUT,
-        )
+        try:
+            upstream_reader, upstream = await asyncio.wait_for(
+                _open_checked(url, allow_loopback=allow_loopback), _NETWORK_TIMEOUT,
+            )
+        except (OSError, ValueError) as exc:
+            raise UpstreamTransportError(f"Upstream connection failed ({type(exc).__name__}).") from exc
         if method == "CONNECT":
             writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             await writer.drain()
             response_started = True
             async with asyncio.TaskGroup() as relay:
                 relay.create_task(_relay(reader, upstream))
-                relay.create_task(_relay(upstream_reader, writer))
+                relay.create_task(_relay(upstream_reader, writer, upstream=True))
         else:
             path = url.path or "/"
             if url.query:
@@ -117,13 +239,19 @@ async def _forward(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *
             forwarded = [f"{method} {path} HTTP/1.0".encode("ascii"), f"Host: {url.netloc}".encode("ascii")]
             allowed = {b"range", b"user-agent", b"accept", b"referer", b"icy-metadata"}
             forwarded.extend(header for header in headers if header.partition(b":")[0].lower() in allowed)
-            upstream.write(b"\r\n".join([*forwarded, b"Connection: close", b"", b""]))
-            await upstream.drain()
+            try:
+                upstream.write(b"\r\n".join([*forwarded, b"Connection: close", b"", b""]))
+                await upstream.drain()
+            except OSError as exc:
+                raise UpstreamTransportError(f"Upstream request failed ({type(exc).__name__}).") from exc
             response_started = True
-            await _relay(upstream_reader, writer)
-    except (OSError, ValueError, EOFError, asyncio.LimitOverrunError, ExceptionGroup):
+            await _relay_response(upstream_reader, writer, method)
+    except (OSError, ValueError, EOFError, asyncio.LimitOverrunError, ExceptionGroup) as exc:
+        state.record_error(exc)
         if not response_started:
             writer.write(b"HTTP/1.0 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+        elif state.error is not None:
+            writer.transport.abort()
     finally:
         if upstream is not None:
             upstream.close()
@@ -135,12 +263,13 @@ async def _forward(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *
 
 
 @asynccontextmanager
-async def live_media_proxy(*, allow_loopback: bool = False):
+async def live_media_proxy(*, allow_loopback: bool = False, state: ProxyTransportState | None = None):
     """Proxy each FFmpeg HTTP request, validating and pinning DNS for every connection."""
     connections: set[asyncio.Task[None]] = set()
+    state = state if state is not None else ProxyTransportState()
 
     def connect(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        task = asyncio.create_task(_forward(reader, writer, allow_loopback=allow_loopback))
+        task = asyncio.create_task(_forward(reader, writer, allow_loopback=allow_loopback, state=state))
         connections.add(task)
         task.add_done_callback(connections.discard)
 
