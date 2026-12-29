@@ -929,7 +929,6 @@ def test_obsolete_v1_routes_return_404_problem_details_and_db_error(stack):
     engine, _, _, _, _, app = stack
     with TestClient(app()) as client:
         for method, path in [
-            ("POST", "/api/v1/uploads/init"),
             ("GET", "/api/v1/jobs"),
             ("GET", f"/api/v1/jobs/{uuid4()}"),
         ]:

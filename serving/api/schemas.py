@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
+from pathlib import PurePosixPath
 from typing import Any, Literal
 from urllib.parse import urlparse
 from uuid import UUID
@@ -477,3 +478,297 @@ class TelemetrySummaryResponse(BaseModel):
     stage_latency_ms: dict[str, StageLatencyStats]
     deployment_mode_breakdown: dict[str, DeploymentModeStats]
     generated_at: datetime
+
+
+UploadFileRole = Literal["video", "events", "transcript", "metadata"]
+UploadStatus = Literal["INITIATED", "UPLOADING", "VALIDATING", "COMPLETED", "ABORTED", "FAILED", "EXPIRED"]
+ExportScope = Literal["selected", "session", "channel"]
+ExportStatus = Literal["PENDING", "BUILDING", "READY", "FAILED", "EXPIRED"]
+LibrarySortOrder = Literal["newest", "confidence", "duration", "rank"]
+
+
+def _validate_filename_extension(value: str | None, allowed_suffixes: tuple[str, ...]) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("filename must not be empty or contain control characters")
+    suffix = PurePosixPath(cleaned.replace("\\", "/")).suffix.lower()
+    if suffix not in allowed_suffixes:
+        allowed = ", ".join(allowed_suffixes)
+        raise ValueError(f"filename must end with {allowed}")
+    return cleaned
+
+
+class UploadFilesSpec(BaseModel):
+    """Declared filenames for a resumable chunked browser upload."""
+
+    video_filename: str = Field(min_length=1, max_length=255)
+    events_filename: str | None = Field(default=None, max_length=255)
+    transcript_filename: str | None = Field(default=None, max_length=255)
+    metadata_filename: str | None = Field(default=None, max_length=255)
+
+    @field_validator("video_filename")
+    @classmethod
+    def _validate_video_filename(cls, value: str) -> str:
+        validated = _validate_filename_extension(value, (".mp4",))
+        if validated is None:
+            raise ValueError("video_filename is required")
+        return validated
+
+    @field_validator("events_filename")
+    @classmethod
+    def _validate_events_filename(cls, value: str | None) -> str | None:
+        return _validate_filename_extension(value, (".jsonl",))
+
+    @field_validator("transcript_filename")
+    @classmethod
+    def _validate_transcript_filename(cls, value: str | None) -> str | None:
+        return _validate_filename_extension(value, (".json", ".jsonl"))
+
+    @field_validator("metadata_filename")
+    @classmethod
+    def _validate_metadata_filename(cls, value: str | None) -> str | None:
+        return _validate_filename_extension(value, (".json",))
+
+
+class UploadInitRequest(BaseModel):
+    """Initialize a resumable chunked upload session."""
+
+    channel_id: UUID | None = None
+    total_bytes: int = Field(gt=0)
+    chunk_size_bytes: int = Field(gt=0)
+    files: UploadFilesSpec
+
+
+class UploadInitResponse(BaseModel):
+    """Created resumable upload session metadata."""
+
+    upload_id: UUID
+    channel_id: UUID | None = None
+    status: UploadStatus
+    chunk_size_bytes: int
+    total_parts: int
+    total_bytes: int
+    bytes_received: int
+    minio_prefix: str
+    expires_at: datetime
+
+
+class UploadPartResponse(BaseModel):
+    """Acknowledgement for one uploaded binary chunk."""
+
+    upload_id: UUID
+    file_role: UploadFileRole
+    part_number: int
+    part_bytes: int
+    etag: str
+    bytes_received: int
+    total_bytes: int
+    status: UploadStatus
+
+
+class UploadStatusResponse(BaseModel):
+    """Resumable upload session state and received chunk inventory."""
+
+    upload_id: UUID
+    channel_id: UUID | None = None
+    status: UploadStatus
+    bytes_received: int
+    total_bytes: int
+    received_parts: list[int]
+    sidecars_received: list[UploadFileRole]
+    session_id: UUID | None = None
+    error_message: str | None = None
+    expires_at: datetime
+    created_at: datetime
+    updated_at: datetime
+
+
+class UploadCompleteResponse(BaseModel):
+    """Accepted completion payload linking the assembled upload to a replay session."""
+
+    upload_id: UUID
+    status: UploadStatus
+    session_id: UUID
+
+
+class UploadAbortResponse(BaseModel):
+    """Confirmation that an aborted upload and its staged objects were removed."""
+
+    upload_id: UUID
+    status: UploadStatus
+    deleted_objects: int
+
+
+class ExportFilter(BaseModel):
+    """Optional multi-facet filter applied when selecting clips for zip export."""
+
+    review_status: list[ClipReviewStatus] | None = None
+    vlm_status: list[ClipVlmStatus] | None = None
+    highlight_type: str | None = None
+    min_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    date_from: datetime | None = None
+    date_to: datetime | None = None
+
+    @field_validator("highlight_type")
+    @classmethod
+    def _clean_highlight_type(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class ExportCreateRequest(BaseModel):
+    """Create an async multi-clip zip export job."""
+
+    scope: ExportScope
+    session_id: UUID | None = None
+    channel_id: UUID | None = None
+    clip_ids: list[UUID] = Field(default_factory=list)
+    filter: ExportFilter | None = None
+    include_thumbnails: bool = False
+    include_rejected: bool = False
+
+    @model_validator(mode="after")
+    def _validate_scope_target(self) -> ExportCreateRequest:
+        if self.scope == "selected" and not self.clip_ids:
+            raise ValueError("clip_ids must not be empty when scope is 'selected'")
+        if self.scope == "session" and self.session_id is None:
+            raise ValueError("session_id is required when scope is 'session'")
+        if self.scope == "channel" and self.channel_id is None:
+            raise ValueError("channel_id is required when scope is 'channel'")
+        return self
+
+
+class ExportJobSummary(BaseModel):
+    """Status and download metadata for an async zip export job."""
+
+    job_id: UUID
+    scope: ExportScope
+    status: ExportStatus
+    total_clips: int
+    processed_clips: int
+    file_size_bytes: int | None = None
+    include_thumbnails: bool
+    include_rejected: bool
+    download_url: str | None = None
+    error_message: str | None = None
+    expires_at: datetime | None = None
+    created_at: datetime
+
+
+class ExportDeleteResponse(BaseModel):
+    """Confirmation that an export job and its MinIO archive were removed."""
+
+    job_id: UUID
+    deleted: bool = True
+
+
+class LibraryChannelSummary(BaseModel):
+    """Level 1 Shorts Library folder summary for a channel or virtual unassigned bucket."""
+
+    channel_id: UUID | Literal["unassigned"]
+    unique_id: str
+    display_name: str | None = None
+    priority: ChannelPriority = "normal"
+    group_name: str | None = None
+    live_status: ChannelLiveStatus = "OFFLINE"
+    session_count: int
+    clip_count: int
+    approved_count: int
+    latest_session_id: UUID | None = None
+    latest_session_at: datetime | None = None
+
+
+class LibrarySessionSummary(BaseModel):
+    """Level 2 Shorts Library session summary inside a channel folder."""
+
+    session_id: UUID
+    channel_id: UUID | None = None
+    source_mode: SessionSourceMode
+    room_title: str | None = None
+    status: SessionStatus
+    started_at: datetime
+    duration_sec: float | None = None
+    clip_count: int
+    approved_count: int
+    cover_thumbnail_url: str | None = None
+    top_product_name: str | None = None
+
+
+class LibraryClipItem(BaseModel):
+    """Level 3 Shorts Library clip entry with review and VLM explanation fields."""
+
+    clip_id: UUID
+    highlight_id: UUID
+    session_id: UUID
+    channel_id: UUID | None = None
+    unique_id: str | None = None
+    rank: int
+    start_sec: float
+    end_sec: float
+    duration_sec: float | None = None
+    confidence: float
+    expansion_mode: ExpansionMode
+    cut_status: ClipCutStatus
+    vlm_status: ClipVlmStatus
+    review_status: ClipReviewStatus
+    review_note: str | None = None
+    reviewed_at: datetime | None = None
+    stream_url: str | None = None
+    download_url: str | None = None
+    product: ClipProductInfo | None = None
+    explanation: HighlightExplanation | None = None
+    created_at: datetime
+
+
+class LibraryClipsPage(BaseModel):
+    """Paginated Level 3 Shorts Library clip search response."""
+
+    items: list[LibraryClipItem]
+    total: int
+    limit: int
+    offset: int
+
+
+class StageProgressCounts(BaseModel):
+    """Completed, total, and failed item counters for one pipeline stage."""
+
+    completed: int
+    total: int
+    failed: int
+
+
+class SessionEngagementSummary(BaseModel):
+    """Aggregated engagement metrics across 5s timeline frames (null when no frames exist)."""
+
+    viewer_peak: int | None = None
+    likes_total: int | None = None
+    comments_total: int | None = None
+    gifts_total: int | None = None
+    shopping_events_total: int | None = None
+
+
+class RetryableItem(BaseModel):
+    """Actionable failed item exposed in session progress for targeted retry."""
+
+    target_type: Literal["clip_vlm", "clip_cut", "dlq_item", "segment_stage"]
+    target_id: str
+    stage: str
+    error: str | None = None
+
+
+class SessionProgressResponse(BaseModel):
+    """Per-stage progress, lag, throughput, ETA, and engagement summary for a session."""
+
+    session_id: UUID
+    status: SessionStatus
+    stages: dict[str, StageProgressCounts]
+    live_edge_lag_sec: float | None = None
+    throughput_live_min_per_wall_min: float
+    eta_sec: float | None = None
+    engagement_summary: SessionEngagementSummary
+    latest_error: str | None = None
+    retryable_items: list[RetryableItem]

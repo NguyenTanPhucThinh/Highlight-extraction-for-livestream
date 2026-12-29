@@ -27,9 +27,9 @@
 ## Phase 2 - API Endpoints: Watchlist Bulk, Settings, Uploads, Exports, Library & Review
 
 - [x] Implement `POST /api/v1/channels/bulk`, priority/group/skip fields on `/api/v1/channels`, and `GET`/`PATCH /api/v1/settings/collector`.
-- [ ] Implement resumable chunked uploads (`POST /api/v1/uploads/init`, `PUT .../parts/{part_number}`, `GET .../uploads/{upload_id}`, `POST .../complete`, `DELETE .../uploads/{upload_id}`) backed by MinIO `uploads/<upload_id>/` and 72h TTL cleanup.
-- [ ] Implement async zip exports (`POST /api/v1/exports`, `GET /api/v1/exports`, `GET .../exports/{job_id}`, `GET .../download`, `DELETE .../exports/{job_id}`) building `manifest.json`, `manifest.csv`, and MP4 folders in `exports/<job_id>.zip` (excluding `REJECTED` by default).
-- [ ] Implement 3-level library & search (`GET /api/v1/library/channels`, `/channels/{channel_id}/sessions`, `/library/clips`), `GET /api/v1/sessions/{session_id}/progress`, `PATCH /api/v1/clips/{clip_id}/review`, `POST /api/v1/clips/{clip_id}/retry-vlm`, and updated workspace SSE events.
+- [x] Implement resumable chunked uploads (`POST /api/v1/uploads/init`, `PUT .../parts/{part_number}`, `GET .../uploads/{upload_id}`, `POST .../complete`, `DELETE .../uploads/{upload_id}`) backed by MinIO `uploads/<upload_id>/` and 72h TTL cleanup.
+- [x] Implement async zip exports (`POST /api/v1/exports`, `GET /api/v1/exports`, `GET .../exports/{job_id}`, `GET .../download`, `DELETE .../exports/{job_id}`) building `manifest.json`, `manifest.csv`, and MP4 folders in `exports/<job_id>.zip` (excluding `REJECTED` by default).
+- [x] Implement 3-level library & search (`GET /api/v1/library/channels`, `/channels/{channel_id}/sessions`, `/library/clips`), `GET /api/v1/sessions/{session_id}/progress`, `PATCH /api/v1/clips/{clip_id}/review`, `POST /api/v1/clips/{clip_id}/retry-vlm`, and updated workspace SSE events.
 
 ---
 

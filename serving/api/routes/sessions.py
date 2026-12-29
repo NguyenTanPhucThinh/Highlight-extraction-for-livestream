@@ -24,9 +24,13 @@ from serving.api.schemas import (
     HighlightWithClip,
     ReplayLaunchResponse,
     ReplayRequest,
+    RetryableItem,
     SessionDetail,
+    SessionEngagementSummary,
+    SessionProgressResponse,
     SessionStatus,
     SessionSummary,
+    StageProgressCounts,
     StopSessionResponse,
     TimelineFrame5sItem,
 )
@@ -85,7 +89,8 @@ _HIGHLIGHTS = text("""
 """)
 
 
-def _parse_explanation_json(raw: Any) -> HighlightExplanation | None:
+def parse_explanation_json(raw: Any) -> HighlightExplanation | None:
+    """Safely parse ``clips.explanation_json`` from JSONB dict or SQLite JSON text."""
     if raw is None:
         return None
     try:
@@ -96,6 +101,11 @@ def _parse_explanation_json(raw: Any) -> HighlightExplanation | None:
     except (ValidationError, ValueError, TypeError):
         return None
     return None
+
+
+def _parse_utc(value: Any) -> datetime:
+    parsed = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
 
 
 def _session_not_found() -> ApiError:
@@ -259,7 +269,7 @@ def session_detail(session_id: UUID, resources: Resources) -> SessionDetail:
                         "stream_url": stream_url,
                         "download_url": download_url,
                         "product": product,
-                        "explanation": _parse_explanation_json(row["explanation_json"]),
+                        "explanation": parse_explanation_json(row["explanation_json"]),
                         "confidence_breakdown": confidence_breakdown,
                     },
                 )
@@ -270,6 +280,189 @@ def session_detail(session_id: UUID, resources: Resources) -> SessionDetail:
         "seeds": seeds,
         "highlights": highlights,
     })
+
+
+@router.get("/{session_id}/progress")
+def session_progress(session_id: UUID, resources: Resources) -> SessionProgressResponse:
+    """Return per-stage progress counters, lag, throughput, ETA, engagement, and retry items."""
+    params = {"session_id": str(session_id)}
+    with resources.db_engine.connect() as connection:
+        sess = connection.execute(
+            text("""
+                SELECT id, status, total_segments, processed_segments, processed_minutes,
+                       error_message, started_at, ended_at, completed_at
+                FROM sessions
+                WHERE id = :session_id
+            """),
+            params,
+        ).mappings().one_or_none()
+        if sess is None:
+            raise _session_not_found()
+
+        segments = connection.execute(
+            text("""
+                SELECT segment_index, status, error_message, updated_at
+                FROM media_segments
+                WHERE session_id = :session_id
+                ORDER BY segment_index ASC
+            """),
+            params,
+        ).mappings().all()
+
+        seeds = connection.execute(
+            text("SELECT id, status FROM highlight_seeds WHERE session_id = :session_id"),
+            params,
+        ).mappings().all()
+
+        highlight_count = int(
+            connection.execute(
+                text("SELECT COUNT(*) FROM highlights WHERE session_id = :session_id"),
+                params,
+            ).scalar_one()
+        )
+
+        clips = connection.execute(
+            text("""
+                SELECT id, cut_status, cut_error, vlm_status, vlm_error, updated_at
+                FROM clips
+                WHERE session_id = :session_id
+                ORDER BY created_at ASC, id ASC
+            """),
+            params,
+        ).mappings().all()
+
+        eng_row = connection.execute(
+            text("""
+                SELECT COUNT(*) AS frame_count,
+                       MAX(viewer_count) AS viewer_peak,
+                       SUM(likes_count) AS likes_total,
+                       SUM(comments_count) AS comments_total,
+                       SUM(gift_diamonds) AS gifts_total,
+                       SUM(shopping_events_count) AS shopping_events_total
+                FROM timeline_frames_5s
+                WHERE session_id = :session_id
+            """),
+            params,
+        ).mappings().one()
+
+    seg_total = max(int(sess["total_segments"] or 0), len(segments))
+    seg_collected = len(segments)
+    seg_features = sum(1 for row in segments if row["status"] in {"FEATURES_READY", "SCORED"})
+    seg_scored = sum(1 for row in segments if row["status"] == "SCORED")
+    seg_failed = sum(1 for row in segments if row["status"] == "FAILED")
+
+    seed_total = len(seeds)
+    seed_done = sum(
+        1 for row in seeds if row["status"] in {"EXPANDED", "SKIPPED_COVERED", "DROPPED_SHORT"}
+    )
+
+    cut_total = max(highlight_count, len(clips))
+    cut_done = sum(1 for row in clips if row["cut_status"] == "READY")
+    cut_failed = sum(1 for row in clips if row["cut_status"] == "FAILED")
+
+    ready_clips = [row for row in clips if row["cut_status"] == "READY"]
+    vlm_total = len(ready_clips)
+    vlm_done = sum(1 for row in ready_clips if row["vlm_status"] == "READY")
+    vlm_failed = sum(1 for row in ready_clips if row["vlm_status"] == "FAILED")
+
+    stages = {
+        "collect": StageProgressCounts(completed=seg_collected, total=seg_total, failed=0),
+        "stt": StageProgressCounts(completed=seg_features, total=seg_total, failed=seg_failed),
+        "encode": StageProgressCounts(completed=seg_features, total=seg_total, failed=seg_failed),
+        "model2": StageProgressCounts(completed=seg_scored, total=seg_total, failed=0),
+        "expand": StageProgressCounts(completed=seed_done, total=seed_total, failed=0),
+        "cut": StageProgressCounts(completed=cut_done, total=cut_total, failed=cut_failed),
+        "vlm": StageProgressCounts(completed=vlm_done, total=vlm_total, failed=vlm_failed),
+    }
+
+    now = datetime.now(UTC)
+    started_at = _parse_utc(sess["started_at"])
+    status = str(sess["status"])
+    terminal = status in {"READY", "PARTIAL", "FAILED"}
+    end_ref = (
+        _parse_utc(sess["completed_at"] or sess["ended_at"] or now)
+        if terminal
+        else now
+    )
+    wall_elapsed_sec = max((end_ref - started_at).total_seconds(), 0.001)
+    processed_minutes = float(sess["processed_minutes"] or 0.0)
+    throughput = round(processed_minutes / (wall_elapsed_sec / 60.0), 3)
+
+    if terminal:
+        live_edge_lag_sec: float | None = None
+        eta_sec: float | None = None
+    else:
+        seg_sec = float(resources.settings.seg_duration_sec)
+        processed_live_sec = int(sess["processed_segments"] or 0) * seg_sec
+        live_edge_lag_sec = round(max(0.0, wall_elapsed_sec - processed_live_sec), 2)
+        remaining_segs = max(0, seg_total - int(sess["processed_segments"] or 0))
+        if remaining_segs > 0:
+            remaining_live_min = (remaining_segs * seg_sec) / 60.0
+            eta_sec = round((remaining_live_min / max(throughput, 0.1)) * 60.0, 1)
+        else:
+            eta_sec = 0.0
+
+    if int(eng_row["frame_count"] or 0) == 0:
+        engagement_summary = SessionEngagementSummary()
+    else:
+        engagement_summary = SessionEngagementSummary(
+            viewer_peak=int(eng_row["viewer_peak"] or 0),
+            likes_total=int(eng_row["likes_total"] or 0),
+            comments_total=int(eng_row["comments_total"] or 0),
+            gifts_total=int(eng_row["gifts_total"] or 0),
+            shopping_events_total=int(eng_row["shopping_events_total"] or 0),
+        )
+
+    retryable_items: list[RetryableItem] = []
+    error_candidates: list[tuple[datetime, str]] = []
+    if sess["error_message"]:
+        error_candidates.append((end_ref, str(sess["error_message"])))
+
+    for row in clips:
+        cid_str = str(row["id"])
+        updated = _parse_utc(row["updated_at"])
+        if row["cut_status"] == "FAILED":
+            err = row["cut_error"] or "Clip cutting failed"
+            retryable_items.append(
+                RetryableItem(target_type="clip_cut", target_id=cid_str, stage="clip_cut", error=err)
+            )
+            error_candidates.append((updated, str(err)))
+        elif row["vlm_status"] == "FAILED":
+            err = row["vlm_error"] or "VLM enrichment failed"
+            retryable_items.append(
+                RetryableItem(target_type="clip_vlm", target_id=cid_str, stage="vlm_enrich", error=err)
+            )
+            error_candidates.append((updated, str(err)))
+
+    for row in segments:
+        if row["status"] == "FAILED":
+            err = row["error_message"] or "Segment processing failed"
+            retryable_items.append(
+                RetryableItem(
+                    target_type="segment_stage",
+                    target_id=f"{session_id}:{int(row['segment_index'])}",
+                    stage="stt_api",
+                    error=err,
+                )
+            )
+            error_candidates.append((_parse_utc(row["updated_at"]), str(err)))
+
+    latest_error: str | None = None
+    if error_candidates:
+        error_candidates.sort(key=lambda item: item[0], reverse=True)
+        latest_error = error_candidates[0][1]
+
+    return SessionProgressResponse(
+        session_id=session_id,
+        status=sess["status"],
+        stages=stages,
+        live_edge_lag_sec=live_edge_lag_sec,
+        throughput_live_min_per_wall_min=throughput,
+        eta_sec=eta_sec,
+        engagement_summary=engagement_summary,
+        latest_error=latest_error,
+        retryable_items=retryable_items,
+    )
 
 
 @router.post("/{session_id}/stop")
