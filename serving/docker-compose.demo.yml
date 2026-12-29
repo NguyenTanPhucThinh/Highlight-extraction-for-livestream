@@ -1,0 +1,35 @@
+services:
+  model-service:
+    mem_limit: 3072m
+    build:
+      context: ..
+      dockerfile: serving/model_service/Dockerfile
+      args:
+        MODEL_RUNTIME: onnx
+    volumes:
+      - ../outputs/demo_models:/models:ro
+    healthcheck:
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 60s
+
+  api:
+    volumes:
+      - ../data/replay:${REPLAY_DATA_DIR:-/data/replay}
+
+  collector:
+    volumes:
+      - ../data/replay:${REPLAY_DATA_DIR:-/data/replay}:ro
+
+  feature-fanout:
+    environment:
+      MODEL_REQUEST_TIMEOUT_SEC: ${MODEL_REQUEST_TIMEOUT_SEC:-120}
+
+  spark-streaming:
+    environment:
+      MODEL_REQUEST_TIMEOUT_SEC: ${MODEL_REQUEST_TIMEOUT_SEC:-120}
+
+  vlm-worker:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

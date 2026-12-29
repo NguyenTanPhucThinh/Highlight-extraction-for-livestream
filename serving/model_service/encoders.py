@@ -359,6 +359,9 @@ class _PhobertTextEncoder(MockTextEncoder):
     def _load_tokenizer(self, artifact: Path) -> Any:
         from transformers import AutoTokenizer
 
+        tokenizer_dir = artifact.parent / "tokenizer"
+        if tokenizer_dir.is_dir():
+            return AutoTokenizer.from_pretrained(str(tokenizer_dir), local_files_only=True)
         local_dir = artifact.parent
         if any((local_dir / name).is_file() for name in ("tokenizer.json", "vocab.txt", "bpe.codes")):
             return AutoTokenizer.from_pretrained(str(local_dir), local_files_only=True)

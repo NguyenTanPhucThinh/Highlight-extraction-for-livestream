@@ -67,7 +67,7 @@ Every segment returned by `STTProvider` must pass a deterministic filter before 
 
 | `STT_PROVIDER` Value | Target Service | Language Setting | Notes |
 | :--- | :--- | :--- | :--- |
-| `deepgram` (Primary) | Deepgram Nova-2 (`DEEPGRAM_API_KEY`) | `language=vi`, `punctuate=true`, `utterances=true` | Preferred commercial adapter for Vietnamese accuracy & concurrency |
+| `deepgram` (Primary) | Deepgram Nova-3 (`DEEPGRAM_API_KEY`, `DEEPGRAM_MODEL`, default `nova-3`) | `language=vi`, `punctuate=true`, `utterances=true` | Preferred commercial adapter for Vietnamese accuracy & concurrency |
 | `google` | Google Cloud Speech-to-Text (`GOOGLE_APPLICATION_CREDENTIALS`) | `language_code=vi-VN` | Alternate adapter for GCP credits |
 | `azure` | Azure AI Speech (`AZURE_SPEECH_KEY`, `AZURE_SPEECH_REGION`) | `language_code=vi-VN` | Alternate adapter for Azure credits |
 | `mock` | Local `MockSTTProvider` | `vi` | Deterministic Vietnamese sales segments for CI, Live Replay, and laptop demos |

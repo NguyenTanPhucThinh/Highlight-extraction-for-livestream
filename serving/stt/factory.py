@@ -85,6 +85,7 @@ def create_stt_provider(
         provider_kwargs.setdefault("timeout_sec", settings.stt_timeout_sec)
         match settings.stt_provider:
             case "deepgram":
+                provider_kwargs.setdefault("model", settings.deepgram_model)
                 provider = DeepgramSTTProvider(settings.deepgram_api_key, **provider_kwargs)
             case "google":
                 provider = GoogleSTTProvider(settings.google_application_credentials, **provider_kwargs)

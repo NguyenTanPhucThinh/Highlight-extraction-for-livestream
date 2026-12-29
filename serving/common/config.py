@@ -90,6 +90,7 @@ class Settings(BaseSettings):
     stt_hallucination_max_repeat: int = Field(default=3, ge=1)
     stt_hallucination_blocklist: str = "dang ky kenh,la la school,cam on cac ban da xem"
     deepgram_api_key: str = Field(default="", repr=False)
+    deepgram_model: str = "nova-3"
     google_application_credentials: str = Field(default="", repr=False)
     azure_speech_key: str = Field(default="", repr=False)
     azure_speech_region: str = ""

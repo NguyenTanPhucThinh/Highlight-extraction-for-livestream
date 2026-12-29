@@ -111,6 +111,7 @@ EXPECTED_ENV_VALUES = {
     "STT_HALLUCINATION_MAX_REPEAT": "3",
     "STT_HALLUCINATION_BLOCKLIST": "dang ky kenh,la la school,cam on cac ban da xem",
     "DEEPGRAM_API_KEY": "",
+    "DEEPGRAM_MODEL": "nova-3",
     "GOOGLE_APPLICATION_CREDENTIALS": "",
     "AZURE_SPEECH_KEY": "",
     "AZURE_SPEECH_REGION": "",

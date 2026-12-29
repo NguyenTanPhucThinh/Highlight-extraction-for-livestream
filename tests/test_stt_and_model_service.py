@@ -178,6 +178,7 @@ def test_ac05_commercial_adapters_honor_request_language_and_audio(stt_request, 
     def handler(request):
         seen.append(request)
         if provider_name == "deepgram":
+            assert request.url.params["model"] == "nova-3"
             assert request.url.params["language"] == expected
             assert request.headers["content-type"] == stt_request.mime_type
             assert request.content == stt_request.audio_bytes
