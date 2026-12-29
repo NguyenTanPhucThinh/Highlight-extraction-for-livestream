@@ -31,10 +31,12 @@ To eliminate S3 read amplification and RAM spikes while preserving **bit-for-bit
    - When a seed resolves at `end = seed + 37`: `global_img_mean = img_sum / max(1, img_count)` equals `image[:end].mean(0)`.
    - `/v1/expand` fetches **only the local ~70-frame slice `[first - 9, end)`** (~105 KB instead of ~4.5 MB).
 
-2. **Exact Running Session TF-IDF in `O(1)` (~500x Less RAM):**
-   - Maintain `df_count: dict[str, int]` (frame document frequency for unigrams and bigrams) and `total_frames: int` (< 1 MB/session).
+2. **Bounded Running Session TF-IDF in `O(1)` (~500x Less RAM):**
+   - Maintain `df_count: dict[str, int]` (frame document frequency for unigrams and bigrams), `df_last_seen: dict[str, int]`, and `total_frames: int` (< 1 MB/session).
+   - Cap `len(df_count) <= max_df_vocab_size` (`8192` by default) by deterministically evicting lowest-frequency, oldest-last-seen entries `(count, last_seen_frame, gram)` ascending while preserving active `frame_grams` hot-window vocabulary first.
+   - This bounds RocksDB serialized checkpoint state strictly under 2 MB even on multi-hour broadcasts with unbounded unique ASR tokens, preserving all recurring `df >= 4` terms ahead of stale `df < 4` noise.
    - Because `word_same` and `word_cut` for `[first, last)` only read frames inside `[first - 9, end)` (~70 frames), filter `kept = {g : 4 <= df_count[g] <= 0.25 * end}` and construct the TF-IDF matrix **strictly for those ~70 frames and their active vocabulary** (~300-600 columns = **< 200 KB**), weighted by `log(end / df_count[g])`.
-   - Exact equivalence to `HUONG_DAN.md`, cutting memory ~500x and CPU latency from ~70 ms to ~5-10 ms independent of livestream length (10 min or 10 hours).
+   - Exact equivalence to `HUONG_DAN.md` on all `df >= 4` vocabulary, cutting memory ~500x and CPU latency from ~70 ms to ~5-10 ms independent of livestream length (10 min or 10 hours).
 
 3. **Bounded Hot Ring-Buffer Eviction:**
    - Because `cut[first]` reads `9` frames before `first = seed - 24`, the oldest frame any pending seed requires is **`seed - 33`**.
@@ -71,5 +73,5 @@ Per [ADR-011](../decisions/011-spark-state-and-minio-feature-store-over-redis.md
 - **Slow or Failing VLM:** Isolated entirely behind `livestream.clips.cut`; raw clips remain playable/downloadable immediately while VLM retries or dead-letters (`vlm_status='FAILED'`).
 - **Join-Barrier Deadlock Protection:** Tier 0B emits a `"status": "DEGRADED"` tombstone on `livestream.frames.ready` whenever routing a failed segment to DLQ, and Spark enforces a safety-net `SEGMENT_JOIN_TIMEOUT_SEC=30` so one missing modality never freezes `finalized_until_sec`.
 - **Cutter Terminal State Safety:** On permanent cut failure, `serving/cutter/` idempotently upserts `clips` (`cut_status='FAILED'`, `vlm_status='FAILED'`) keyed on `UNIQUE(highlight_id)` so `sessions.status` transitions cleanly to `'PARTIAL'` instead of stalling in `'FINALIZING'`.
-- **Out-of-Order Segments & Crashes:** Spark buffers by `frame_index` until contiguous coverage or join timeout advances; RocksDB checkpoints and deterministic UUIDv5 keys guarantee duplicate-free recovery.
+- **Out-of-Order Segments & Crashes:** Spark buffers by `frame_index` until contiguous coverage or join timeout advances; RocksDB checkpoints, deterministic UUIDv5 keys, and PostgreSQL first-writer `ResolvedSeedDecision` recovery prevent duplicate rows or second clip identities across crash retries.
 - **State TTLs:** Completed session tombstones expire after `SPARK_COMPLETED_STATE_TTL_SEC=3600`; stalled incomplete sessions expire after `SPARK_STALLED_STATE_TTL_SEC=86400`.

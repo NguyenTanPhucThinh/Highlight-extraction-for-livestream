@@ -54,8 +54,9 @@ def test_concurrent_telemetry_requests_share_one_probe(monkeypatch, lag):
     monkeypatch.setattr(kafka, "monotonic", lambda: clock[0])
     with ThreadPoolExecutor(max_workers=12) as pool:
         assert list(pool.map(lambda _: request(), range(12))) == [lag] * 12
-    groups = (("livestream-ingest", settings.kafka_topic_video_uploaded),
-              ("clip-cutter", settings.kafka_topic_highlights_ready))
+    groups = (("feature-fanout", settings.kafka_topic_media_segments),
+              ("clip-cutter", settings.kafka_topic_highlights_ready),
+              ("vlm-worker", settings.kafka_topic_clips_cut))
     assert calls == [(settings.kafka_bootstrap_servers, groups, 1.0)]
     clock[0] += 2
     assert kafka.get_consumer_lag_total(settings) == lag
@@ -109,6 +110,7 @@ def test_lag_probe_declines_partial_group_subset(monkeypatch):
 def test_deployed_groups_follow_configured_topics():
     settings = Settings(_env_file=None)
     assert kafka.deployed_consumer_groups(settings) == (
-        ("livestream-ingest", settings.kafka_topic_video_uploaded),
+        ("feature-fanout", settings.kafka_topic_media_segments),
         ("clip-cutter", settings.kafka_topic_highlights_ready),
+        ("vlm-worker", settings.kafka_topic_clips_cut),
     )

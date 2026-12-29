@@ -103,8 +103,9 @@ def get_consumer_lag_total(settings: Settings, timeout_sec: float = 1.0) -> int 
 
 
 def deployed_consumer_groups(settings: Settings) -> tuple[tuple[str, str], ...]:
-    """Return the Phase 1 consumer group subset tracked for lag until Phases 2-4 define their committed groups."""
+    """Return deployed consumers that commit broker offsets (Spark uses checkpoints)."""
     return (
+        ("feature-fanout", settings.kafka_topic_media_segments),
         ("clip-cutter", settings.kafka_topic_highlights_ready),
         ("vlm-worker", settings.kafka_topic_clips_cut),
     )

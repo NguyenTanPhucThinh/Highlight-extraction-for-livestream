@@ -15,8 +15,9 @@ While scaling Pipeline 2 (`O(1)` running image mean, running session TF-IDF `df_
 Use the existing three core primitives for mutable streaming state, durable features, and collector coordination:
 
 1. **Spark Structured Streaming RocksDB State Store (for `O(1)` running stats & lookahead buffers):**
-   - Stores `img_sum[768]`, `img_count`, `df_count`, `open_run`, `pending_seeds`, `last_emitted_end_sec`, and the bounded hot frame ring buffer directly inside Spark checkpointed state.
-   - Guarantees **exactly-once consistency** with Kafka offsets on crash recovery and replay, preventing split-brain double-counting (`img_sum += v_k`, `df_count += 1`).
+   - Stores `img_sum[768]`, `img_count`, `df_count`, `df_last_seen`, `open_run`, `pending_seeds`, `last_emitted_end_sec`, and the bounded hot frame ring buffer directly inside Spark checkpointed state.
+   - Caps `df_count` strictly at `max_df_vocab_size = 8192` by evicting lowest-frequency, oldest-last-seen entries `(count, last_seen_frame, gram)` outside the active hot window, preserving `df >= 4` terms while keeping serialized per-session RocksDB state unconditionally under 2 MB.
+   - Guarantees **exactly-once consistency** with Kafka offsets on crash recovery and replay, preventing split-brain double-counting (`img_sum += v_k`, `df_count += 1`), while PostgreSQL first-writer `ResolvedSeedDecision` lookup stabilizes expansion outcomes across crash retries before batch checkpoint commit.
 
 2. **MinIO Parquet Feature Store (for 5-second embeddings & STT transcripts):**
    - Persists immutable embeddings and transcripts durably with lifecycle retention so pending seeds never lose data due to memory eviction.

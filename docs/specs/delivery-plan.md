@@ -32,11 +32,11 @@
 - [x] Pass `tests/test_stt_and_model_service.py` including `HUONG_DAN.md` simulated test cases and `O(1)` vs. full-history numerical equivalence test.
 
 ## Phase 4: Spark Stateless Fan-Out & Stateful Pipeline 1 + 2 (`serving/spark/`)
-- [ ] Consume `livestream.media.segments` (`session_id:seg_bucket`) for stateless STT + `/v1/encode` -> `livestream.frames.ready` (`session_id`, carrying `segment_metadata` on both modalities and `"DEGRADED"` tombstones on DLQ).
-- [ ] Implement RocksDB-backed `applyInPandasWithState` keyed by `session_id` storing online z-score stats, `img_sum[768]`, `img_count`, `df_count`, `open_run`, `pending_seeds`, `last_emitted_end_sec`, and bounded ring buffer (`earliest_active - 35`).
-- [ ] Wire `model2` + stateful `group_runs(gap=2, shortest=3, longest=12)` picking last frame -> `livestream.highlights.seeds`.
-- [ ] Wire `+195s` lookahead gate (exact `frame == seed + 37` snapshot, `SEGMENT_JOIN_TIMEOUT_SEC=30` safety net) -> `/v1/expand` (with `total_frames` + pruned local-vocab `running_df_counts`) -> chronological `finish(20..300s)` (excluding `DROPPED_SHORT`/`SKIPPED_COVERED` from `total_highlights_emitted`) -> `livestream.highlights.ready` (with covering `.ts` `segment_uris`, `active_shopping_snapshot_at_start`, and final sentinel).
-- [ ] Pass `tests/test_spark_stream_logic.py` (including out-of-order segments, checkpoint replay, and `group_runs` streaming vs. batch equivalence).
+- [x] Consume `livestream.media.segments` (`session_id:seg_bucket`) for stateless STT + `/v1/encode` -> `livestream.frames.ready` (`session_id`, carrying `segment_metadata` on both modalities and `"DEGRADED"` tombstones on DLQ).
+- [x] Implement RocksDB-backed `applyInPandasWithState` keyed by `session_id` storing online z-score stats, `img_sum[768]`, `img_count`, `df_count`, `open_run`, `pending_seeds`, `last_emitted_end_sec`, and bounded ring buffer (`earliest_active - 35`).
+- [x] Wire `model2` + stateful `group_runs(gap=2, shortest=3, longest=12)` picking last frame -> `livestream.highlights.seeds`.
+- [x] Wire `+195s` lookahead gate (exact `frame == seed + 37` snapshot, `SEGMENT_JOIN_TIMEOUT_SEC=30` safety net) -> `/v1/expand` (with `total_frames` + pruned local-vocab `running_df_counts`) -> chronological `finish(20..300s)` (excluding `DROPPED_SHORT`/`SKIPPED_COVERED` from `total_highlights_emitted`) -> `livestream.highlights.ready` (with covering `.ts` `segment_uris`, `active_shopping_snapshot_at_start`, and final sentinel).
+- [x] Pass `tests/test_spark_stream_logic.py` (including out-of-order segments, checkpoint replay, and `group_runs` streaming vs. batch equivalence).
 
 ## Phase 5: Zero-Edit Cutter & Async Pipeline 3 VLM Worker (`serving/cutter/`, `serving/vlm_worker/`)
 - [ ] Refactor `serving/cutter/` for multi-segment FFmpeg `concat` `-c copy` (filter-free re-encode fallback when drift > `CLIP_MAX_KEYFRAME_SNAP_SEC=3.5`) -> `clips` (`cut_status='READY'`, `vlm_status='PENDING'`; idempotent `cut_status='FAILED'` upsert on permanent failure) -> `livestream.clips.cut` (key `clip_id`, carrying `active_shopping_snapshot_at_start`).
