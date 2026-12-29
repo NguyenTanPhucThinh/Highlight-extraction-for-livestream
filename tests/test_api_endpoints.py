@@ -1141,3 +1141,232 @@ def test_sse_mvcc_visibility_queries_and_snapshot_unavailable_resync(stack, monk
                 await stream.aclose()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("failing", ["postgres", "kafka", "model_service", "encoder", "model2"])
+def test_health_single_fault_degradation_across_remaining_dependencies(stack, monkeypatch, failing):
+    engine, _, _, _, _, app = stack
+
+    class _Admin:
+        def __init__(self, _cfg):
+            pass
+
+        def list_topics(self, timeout=1):
+            if failing == "kafka":
+                raise KafkaException("private broker down")
+            return {"timeout": timeout}
+
+    monkeypatch.setattr("serving.api.routes.health.AdminClient", _Admin)
+
+    if failing == "postgres":
+        @event.listens_for(engine, "before_cursor_execute")
+        def _fail_pg(*_args):
+            raise OperationalError("private sql", {}, RuntimeError("private"))
+
+    def fake_get(_url, timeout=1.0):
+        if failing == "model_service":
+            raise httpx.ConnectError("private model host down")
+        models = {
+            name: {
+                "status": "error" if name == failing else "ok",
+                "model_version": f"{name}-v1",
+                "mode": "mock",
+            }
+            for name in ("encoder", "model2", "expansion")
+        }
+        return httpx.Response(503 if failing in ("encoder", "model2") else 200, json={"status": "ok", "models": models})
+
+    monkeypatch.setattr("serving.api.routes.health.httpx.get", fake_get)
+
+    with TestClient(app(health_checker=None)) as client:
+        res = client.get("/api/v1/health")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["status"] == "degraded"
+        assert "private" not in res.text
+        assert body["dependencies"][failing]["status"] == "error"
+        for dep in ("postgres", "minio", "kafka"):
+            if dep != failing:
+                assert body["dependencies"][dep]["status"] == "ok"
+        if failing != "model_service":
+            for comp in ("encoder", "model2", "expansion"):
+                if comp != failing:
+                    assert body["dependencies"][comp]["status"] == "ok"
+        else:
+            for comp in ("encoder", "model2", "expansion"):
+                assert body["dependencies"][comp]["status"] == "error"
+
+
+def test_channel_boundaries_session_vlm_failed_and_delete_variants(stack):
+    engine, settings, store, _, _, app = stack
+    with TestClient(app()) as client:
+        # Single-fault boundary on POST: poll_interval_sec=4 -> 422, poll_interval_sec=5 -> 201
+        assert_problem(
+            client.post("/api/v1/channels", json={"unique_id": "@min_poll", "poll_interval_sec": 4}),
+            422,
+            "VALIDATION_ERROR",
+        )
+        created = client.post("/api/v1/channels", json={"unique_id": "@min_poll", "poll_interval_sec": 5})
+        assert created.status_code == 201
+        cid = created.json()["channel_id"]
+
+        ready_sid = insert_session(engine, channel_id=cid, status="READY", ws_status="CONNECTED")
+        failed_sid = insert_session(engine, status="FAILED", ws_status="REPLAY")
+        hl_id = insert_highlight(engine, ready_sid, 10.0, 40.0, 0.9)
+        vlm_failed_clip = insert_clip(
+            engine, settings, store, ready_sid, hl_id,
+            cut_status="READY", vlm_status="FAILED", with_product_image=False,
+        )
+
+        # Deleting watched channel preserves session with channel_id=None
+        assert client.delete(f"/api/v1/channels/{cid}").status_code == 200
+        detail = client.get(f"/api/v1/sessions/{ready_sid}")
+        assert detail.status_code == 200
+        assert detail.json()["channel_id"] is None
+        clip = detail.json()["highlights"][0]["clip"]
+        assert clip["cut_status"] == "READY"
+        assert clip["vlm_status"] == "FAILED"
+        assert clip["stream_url"] == f"/api/v1/clips/{vlm_failed_clip}/stream"
+        assert clip["download_url"] == f"/api/v1/clips/{vlm_failed_clip}/download"
+        assert clip["product"] is None
+
+        # Clip endpoints on missing/invalid/VLM-failed clips
+        assert_problem(client.get(f"/api/v1/clips/{vlm_failed_clip}/product-image"), 404, "PRODUCT_IMAGE_NOT_FOUND")
+        assert_problem(client.get(f"/api/v1/clips/{uuid4()}/stream"), 404, "CLIP_NOT_FOUND")
+        assert_problem(client.get(f"/api/v1/clips/{uuid4()}/download"), 404, "CLIP_NOT_FOUND")
+        assert_problem(client.get("/api/v1/clips/not-a-uuid/stream"), 422, "VALIDATION_ERROR")
+
+        # Terminal READY and FAILED sessions delete cleanly
+        assert client.delete(f"/api/v1/sessions/{ready_sid}").status_code == 200
+        assert client.delete(f"/api/v1/sessions/{failed_sid}").status_code == 200
+
+
+def test_replay_symlink_escape_missing_events_and_runner_stop_event(stack, tmp_path):
+    _, _, _, launcher, replay_dir, app = stack
+    outside = tmp_path / "outside.mp4"
+    outside.write_bytes(b"secret")
+    escape_link = replay_dir / "escape.mp4"
+    escape_link.symlink_to(outside)
+
+    valid_dir = replay_dir / "valid_clip"
+    valid_dir.mkdir()
+    (valid_dir / "video.mp4").write_bytes(b"fake-mp4")
+
+    with TestClient(app()) as client:
+        assert_problem(
+            client.post("/api/v1/sessions/replay", json={"source_path": "escape.mp4"}),
+            400,
+            "INVALID_REPLAY_PATH",
+        )
+        assert_problem(
+            client.post(
+                "/api/v1/sessions/replay",
+                json={"source_path": "valid_clip/video.mp4", "events_path": "valid_clip/missing.jsonl"},
+            ),
+            404,
+            "REPLAY_SOURCE_NOT_FOUND",
+        )
+        assert_problem(
+            client.post("/api/v1/sessions/replay", json={"source_path": "valid_clip/video.mp4", "speed": "0x"}),
+            422,
+            "VALIDATION_ERROR",
+        )
+        # Newly launched RECORDING session can be stopped immediately
+        launched = client.post("/api/v1/sessions/replay", json={"source_path": "valid_clip/video.mp4"})
+        assert launched.status_code == 202
+        sid = launched.json()["session_id"]
+        stopped = client.post(f"/api/v1/sessions/{sid}/stop")
+        assert stopped.status_code == 200
+        assert stopped.json()["status"] == "FINALIZING"
+        assert launcher.stopped == [sid]
+
+
+def test_live_replay_runner_honors_stop_event_and_records_source_ref(tmp_path):
+    import subprocess
+
+    from test_collector_and_replay import FakeKafkaProducer, FakeS3Client
+
+    from serving.collector.replay import LiveReplayRunner
+
+    video = tmp_path / "clip_22s.mp4"
+    proc = subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=25:duration=22",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=22",
+            "-c:v", "libx264", "-preset", "ultrafast", "-g", "25", "-sc_threshold", "0",
+            "-c:a", "aac", str(video),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    stop_event = threading.Event()
+    s3 = FakeS3Client()
+    producer = FakeKafkaProducer()
+
+    def stop_after_first_sleep(_sec):
+        stop_event.set()
+
+    runner = LiveReplayRunner(
+        settings=Settings(_env_file=None),
+        s3_client=s3,
+        kafka_producer=producer,
+        sleep_fn=stop_after_first_sleep,
+    )
+    result = runner.run(
+        video,
+        speed="1x",
+        stop_event=stop_event,
+        replay_source_ref="custom/clip_22s.mp4",
+        work_dir=tmp_path / "work",
+    )
+    assert result.total_segments == 2
+    assert [e.is_final_segment for e in result.events_emitted] == [False, True]
+
+
+def test_telemetry_unavailable_lag_and_sse_vlm_failed_partial_completion(stack):
+    engine, settings, _, _, _, app = stack
+    session_id = insert_session(engine)
+    hl_id = make_highlight_id(session_id, 40.0, 120.0)
+    clip_id = str(uuid4())
+    consumer = KafkaConsumer()
+
+    def offline(*_args, **_kwargs):
+        raise KafkaException("broker offline")
+
+    with TestClient(app(kafka_lag_provider=offline)) as client:
+        summary = client.get("/api/v1/telemetry/summary?window_minutes=60").json()
+        assert summary["kafka_consumer_lag"] is None
+        assert summary["kafka_lag_source"] == "unavailable"
+
+    async def run_kafka():
+        async with open_sse(app(kafka_consumer_factory=lambda *a, **k: consumer)) as frame:
+            consumer.messages.put(KafkaMessage(
+                ClipsReadyEvent(
+                    session_id=session_id, clip_id=clip_id, highlight_id=hl_id,
+                    batch_seq=0, is_final_batch=False, status="STREAMING", vlm_status="FAILED",
+                    clip_count=1,
+                ),
+                settings.kafka_topic_clips_ready,
+            ))
+            enriched = await frame("session.clip_enriched")
+            assert enriched["clip_id"] == clip_id
+            assert enriched["vlm_status"] == "FAILED"
+            assert enriched["image_url"] is None
+
+    async def run_pg_partial():
+        async with open_sse(app(kafka_consumer_factory=offline)) as frame:
+            with engine.begin() as connection:
+                connection.execute(
+                    text("UPDATE sessions SET status = 'PARTIAL' WHERE id = :sid"),
+                    {"sid": session_id},
+                )
+            completed = await frame("session.completed")
+            assert completed["session_id"] == session_id
+            assert completed["status"] == "PARTIAL"
+
+    asyncio.run(run_kafka())
+    asyncio.run(run_pg_partial())
