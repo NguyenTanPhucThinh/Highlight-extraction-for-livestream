@@ -13,11 +13,11 @@
 - [x] Verify `scripts/test_check_guardrails.py` and `scripts/check_guardrails.py` pass with 0 violations and zero stale draft tokens.
 
 ## Phase 1: Guardrails, Environment, Shared Contracts & Database Schema
-- [ ] Update `scripts/check_guardrails.py` and `scripts/test_check_guardrails.py` for v2 topics (`livestream.media.segments`, `livestream.frames.ready`, `livestream.highlights.seeds`, `livestream.clips.cut`) and banned frame/vector fields (`frame_bytes`, `base64_frame`, `image_vector_bytes`).
-- [ ] Update `.env.example` (collector, replay, `IMAGES_PER_FRAME=1`, STT filter, `HIGHLIGHT_SEED_THRESHOLD`, `HIGHLIGHT_RUN_*`, `SEGMENT_JOIN_TIMEOUT_SEC=30`, `CLIP_MAX_KEYFRAME_SNAP_SEC=3.5`, `VLM_PROVIDER`).
-- [ ] Refactor `serving/common/` (`config.py`, `events.py`, `storage.py`, `inference.py`, `stt.py`, `db.py`, `kafka.py`) matching Layer 2 v2.0 contracts.
-- [ ] Replace `serving/db/schema.sql` with the 8-table canonical DDL (`channels` with lease columns, `sessions`, `media_segments`, `timeline_frames_5s`, `highlight_seeds`, `highlights`, `clips` with `cut_status`/`cut_error` + VLM fields, `pipeline_metrics` with 10 stages).
-- [ ] Pass `tests/test_common_contracts.py` and `scripts/check_guardrails.py`.
+- [x] Update `scripts/check_guardrails.py` and `scripts/test_check_guardrails.py` for v2 topics (`livestream.media.segments`, `livestream.frames.ready`, `livestream.highlights.seeds`, `livestream.clips.cut`) and banned frame/vector fields (`frame_bytes`, `base64_frame`, `image_vector_bytes`).
+- [x] Update `.env.example` (collector, replay, `IMAGES_PER_FRAME=1`, STT filter, `HIGHLIGHT_SEED_THRESHOLD`, `HIGHLIGHT_RUN_*`, `SEGMENT_JOIN_TIMEOUT_SEC=30`, `CLIP_MAX_KEYFRAME_SNAP_SEC=3.5`, `VLM_PROVIDER`).
+- [x] Refactor `serving/common/` (`config.py`, `events.py`, `storage.py`, `inference.py`, `stt.py`, `db.py`, `kafka.py`) matching Layer 2 v2.0 contracts.
+- [x] Replace `serving/db/schema.sql` with the 8-table canonical DDL (`channels` with lease columns, `sessions`, `media_segments`, `timeline_frames_5s`, `highlight_seeds`, `highlights`, `clips` with `cut_status`/`cut_error` + VLM fields, `pipeline_metrics` with 10 stages).
+- [x] Pass `tests/test_common_contracts.py` and `scripts/check_guardrails.py`.
 
 ## Phase 2: Auto-Monitored Live Collector & Live Replay (`serving/collector/`)
 - [ ] Implement `ChannelWatcher` with PostgreSQL `SELECT ... FOR UPDATE SKIP LOCKED` leasing, <= 5s hot-reload, and `TikTokLive` v7+ resilience (`add_listener`, `safe_teardown_client`, rate-limit backoff, `DEVICE_BLOCKED` partial fallback).
