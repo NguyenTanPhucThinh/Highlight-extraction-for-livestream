@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import sys
 from pathlib import Path
@@ -38,21 +39,26 @@ def _build_net(torch: Any) -> Any:
             self.enc = nn.ModuleList([lin(768), lin(768), mlp(8), lin(768), mlp(8)])
             self.fuse = nn.Linear(5 * HIDDEN_DIM + 5, HIDDEN_DIM)
             self.pos = nn.Parameter(torch.zeros(CTX_FRAMES, HIDDEN_DIM))
-            self.tr = nn.TransformerEncoder(
-                nn.TransformerEncoderLayer(HIDDEN_DIM, 4, 512, 0.1, batch_first=True, norm_first=True),
-                2,
+            encoder_layer = nn.TransformerEncoderLayer(
+                HIDDEN_DIM, 4, 512, 0.1, batch_first=True, norm_first=True,
             )
+            encoder_kwargs: dict[str, Any] = {}
+            if "enable_nested_tensor" in inspect.signature(nn.TransformerEncoder).parameters:
+                encoder_kwargs["enable_nested_tensor"] = False
+            self.tr = nn.TransformerEncoder(encoder_layer, 2, **encoder_kwargs)
             self.head = nn.Linear(HIDDEN_DIM, 1)
+            causal_mask = torch.triu(torch.ones(CTX_FRAMES, CTX_FRAMES, dtype=torch.bool), 1)
+            if hasattr(self, "register_buffer"):
+                self.register_buffer("_causal_mask", causal_mask, persistent=False)
+            else:
+                self._causal_mask = causal_mask
 
         def forward(self, xs: list[Any], flags: Any) -> Any:
             encoded = [encoder(tensor) for encoder, tensor in zip(self.enc, xs, strict=True)]
             flags_f = flags.float()
             fused = self.fuse(torch.cat(encoded + [flags_f], -1)) + self.pos[: flags_f.shape[1]]
             seq_len = fused.shape[1]
-            mask = torch.triu(
-                torch.ones(seq_len, seq_len, device=getattr(fused, "device", "cpu"), dtype=torch.bool),
-                1,
-            )
+            mask = self._causal_mask[:seq_len, :seq_len]
             return self.head(self.tr(fused, mask=mask)).squeeze(-1)
 
     class ExportNet(nn.Module):
@@ -120,7 +126,7 @@ def export_checkpoint(
     checkpoint: Path,
     out_dir: Path,
     *,
-    model_version: str = "model2-5branch-v1",
+    model_version: str = "model2-v1-proto",
     threshold: float = 0.5,
     opset: int = 17,
     skip_verify: bool = False,
@@ -149,17 +155,18 @@ def export_checkpoint(
     output_names = ["scores"]
     dynamic_axes = {name: {0: "batch", 1: "seq_len"} for name in [*input_names, *output_names]}
 
+    export_kwargs: dict[str, Any] = {
+        "input_names": input_names,
+        "output_names": output_names,
+        "dynamic_axes": dynamic_axes,
+        "opset_version": opset,
+        "do_constant_folding": True,
+    }
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        export_kwargs["dynamo"] = False
+
     with torch.no_grad():
-        torch.onnx.export(
-            export_net,
-            dummy_args,
-            str(onnx_path),
-            input_names=input_names,
-            output_names=output_names,
-            dynamic_axes=dynamic_axes,
-            opset_version=opset,
-            do_constant_folding=True,
-        )
+        torch.onnx.export(export_net, dummy_args, str(onnx_path), **export_kwargs)
 
     if not skip_verify:
         _verify_parity(torch, export_net, onnx_path)
@@ -169,6 +176,8 @@ def export_checkpoint(
         "model_version": model_version,
         "model_format": "onnx",
         "artifact_filename": "model2.onnx",
+        "window_segments": CTX_FRAMES,
+        "window_stride": 1,
         "tokenizer_or_encoder": "external_feature_store",
         "requires_word_segmentation": True,
         "ctx_frames": CTX_FRAMES,
@@ -185,7 +194,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Export 5-branch causal CTX=12 Model2 PyTorch checkpoint to ONNX.")
     parser.add_argument("--checkpoint", type=Path, required=True, help="Path to PyTorch state_dict .pt checkpoint")
     parser.add_argument("--out-dir", type=Path, required=True, help="Directory to write model2.onnx and config.json")
-    parser.add_argument("--model-version", default="model2-5branch-v1", help="Model version recorded in config.json")
+    parser.add_argument("--model-version", default="model2-v1-proto", help="Model version recorded in config.json")
     parser.add_argument("--threshold", type=float, default=0.5, help="Default positive seed threshold in [0.0, 1.0]")
     parser.add_argument("--opset", type=int, default=17, help="ONNX opset version (default: 17)")
     parser.add_argument("--skip-verify", action="store_true", help="Skip ONNX Runtime parity verification")
