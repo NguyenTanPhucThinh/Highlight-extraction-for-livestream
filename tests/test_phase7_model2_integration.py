@@ -406,7 +406,7 @@ def _ffmpeg_overlap_silence_sine_flac(path: Path) -> None:
         "-f", "lavfi", "-i", "sine=frequency=350:sample_rate=16000:duration=2.0",
         "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=5.0",
         "-f", "lavfi", "-i", "sine=frequency=200:sample_rate=16000:duration=5.0",
-        "-filter_complex", "[0:a][1:a][2:a]concat=n=3:v=0:a=1[a]",
+        "-filter_complex", "[2:a]volume=4.0[sine200];[0:a][1:a][sine200]concat=n=3:v=0:a=1[a]",
         "-map", "[a]", "-ac", "1", "-ar", "16000",
         str(path),
     ]
@@ -656,6 +656,23 @@ def test_ac2_inference_constants_and_dto_backward_compatibility() -> None:
         bad[field] = bad_val
         with pytest.raises(ValidationError):
             EncodeTextReq.model_validate(bad)
+
+    # Single-fault validation on new EncodeRequest and Model2FrameInput vector fields
+    base_enc = {
+        "session_id": SESSION_ID,
+        "segment_index": 0,
+        "frames_tar_uri": f"s3://{BUCKET}/sessions/{SESSION_ID}/frames/seg_00000_frames.tar",
+        "audio_flac_uri": f"s3://{BUCKET}/sessions/{SESSION_ID}/audio/seg_00000.flac",
+        "frames": [{"frame_index": 0, "frame_entry": "frame_000000.jpg"}],
+    }
+    for field, bad_val in [("actual_start_sec", -0.1), ("audio_overlap_sec", -0.1)]:
+        with pytest.raises(ValidationError):
+            EncodeRequest.model_validate({**base_enc, field: bad_val})
+
+    base_m2_frame = detector_frame(0)
+    for field, bad_val in [("audio_features_z", [0.1] * 7), ("events_features_z", [0.1] * 9)]:
+        with pytest.raises(ValidationError):
+            inference.Model2FrameInput.model_validate({**base_m2_frame, field: bad_val})
 
 
 # ===========================================================================
@@ -1053,7 +1070,19 @@ def test_ac6_onnx_5branch_sliding_window_batching_and_threshold(
         json.dumps(_five_branch_manifest(artifact_bytes, threshold=None)), encoding="utf-8",
     )
     fallback_predictor = public_module("serving.model_service").create_model2_predictor(settings, s3_client=store)
-    assert all(p.is_positive is True for p in fallback_predictor.predict(req).predictions)
+    fallback_resp = fallback_predictor.predict(req)
+    assert all(p.is_positive is True for p in fallback_resp.predictions)
+
+    # Entrypoint parity: HTTP POST /v1/model2/predict & EmbeddedModelServiceClient.predict_model2
+    with service_client(settings, store) as client:
+        http_resp = client.post("/v1/model2/predict", json=req.model_dump())
+    assert http_resp.status_code == 200, http_resp.text
+    http_parsed = Model2PredictResponse.model_validate(http_resp.json())
+    assert [p.model_dump() for p in http_parsed.predictions] == [p.model_dump() for p in fallback_resp.predictions]
+
+    emb_client = spark_api("model_client", "EmbeddedModelServiceClient")(settings=settings, s3_client=store)
+    emb_resp = emb_client.predict_model2(req)
+    assert [p.model_dump() for p in emb_resp.predictions] == [p.model_dump() for p in fallback_resp.predictions]
 
 
 @pytest.mark.parametrize(
