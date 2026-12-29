@@ -8,8 +8,10 @@ from typing import Annotated, Any
 from fastapi import Depends, FastAPI, Request
 from sqlalchemy import Engine
 
+from serving.api.export_manager import ExportManager
 from serving.api.replay_manager import ReplayLauncher, ReplayManager
 from serving.api.schemas import DependencyCheck
+from serving.api.upload_manager import UploadManager
 from serving.common.config import Settings
 from serving.common.db import create_db_engine
 from serving.common.kafka import create_consumer, create_producer, get_consumer_lag_total
@@ -30,6 +32,8 @@ class ApiResources:
     public_s3_client: Any
     kafka_producer: Any
     replay_launcher: ReplayLauncher
+    upload_manager: UploadManager
+    export_manager: ExportManager
     kafka_consumer_factory: KafkaConsumerFactory = create_consumer
     kafka_lag_provider: KafkaLagProvider = get_consumer_lag_total
     health_checker: HealthChecker | None = None
@@ -47,6 +51,8 @@ def resource_lifespan(
     kafka_lag_provider: KafkaLagProvider = get_consumer_lag_total,
     health_checker: HealthChecker | None = None,
     replay_launcher: ReplayLauncher | None = None,
+    upload_manager: Any | None = None,
+    export_manager: Any | None = None,
     sse_poll_interval_sec: float = 2.0,
 ) -> Callable[[FastAPI], AbstractAsyncContextManager[None]]:
     """Open missing clients on startup and release only owned clients."""
@@ -79,6 +85,15 @@ def resource_lifespan(
                     kafka_producer=producer,
                 )
                 cleanup.callback(launcher.close)
+            up_mgr = upload_manager
+            if up_mgr is None:
+                up_mgr = UploadManager(settings=settings, db_engine=engine, s3_client=store)
+                cleanup.callback(up_mgr.close)
+            exp_mgr = export_manager
+            if exp_mgr is None:
+                exp_mgr = ExportManager(settings=settings, db_engine=engine, s3_client=store)
+            if callable(getattr(exp_mgr, "close", None)):
+                cleanup.callback(exp_mgr.close)
             from serving.api.sse import KafkaRelay
 
             resources = ApiResources(
@@ -88,6 +103,8 @@ def resource_lifespan(
                 public_s3_client=signer,
                 kafka_producer=producer,
                 replay_launcher=launcher,
+                upload_manager=up_mgr,
+                export_manager=exp_mgr,
                 kafka_consumer_factory=kafka_consumer_factory,
                 kafka_lag_provider=kafka_lag_provider,
                 health_checker=health_checker,
