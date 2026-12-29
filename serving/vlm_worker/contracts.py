@@ -9,11 +9,25 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from serving.common.stt import VLMExtractRequest, VLMExtractResponse, VLMProvider
+from serving.common.stt import (
+    HighlightEvidenceItem,
+    HighlightExplanation,
+    VLMExtractRequest,
+    VLMExtractResponse,
+    VLMProvider,
+)
 from serving.stt.contracts import _retry_after
 
-__all__ = ["VLMError", "VLMConfigurationError", "VLMRetryableError", "VLMExtractRequest", "VLMExtractResponse",
-           "VLMProvider"]
+__all__ = [
+    "HighlightEvidenceItem",
+    "HighlightExplanation",
+    "VLMError",
+    "VLMConfigurationError",
+    "VLMRetryableError",
+    "VLMExtractRequest",
+    "VLMExtractResponse",
+    "VLMProvider",
+]
 
 
 class VLMError(RuntimeError):

@@ -16,3 +16,4 @@ Historical Phase 1 data-collection decisions remain preserved in [`../DECISIONS.
 | [ADR-009](009-auto-monitored-tiktok-live-and-replay-ingestion.md) | Auto-Monitored TikTok Live Capture and Live Replay Ingestion | Accepted |
 | [ADR-010](010-multi-scale-nucleus-expansion-and-product-extraction.md) | Four-Tier / Three-Pipeline Big Data Highlight Architecture (Single-Pass Features, O(1) Expansion, Async VLM) | Accepted |
 | [ADR-011](011-spark-state-and-minio-feature-store-over-redis.md) | Spark RocksDB State Store and MinIO Feature Store for Stateful Streaming | Accepted |
+| [ADR-012](012-product-workspace-observability-and-exports.md) | Product Workspace Navigation, Single-Call VLM Explanations, Chunked Uploads, Async Zip Exports, and Pipeline Observability | Accepted |

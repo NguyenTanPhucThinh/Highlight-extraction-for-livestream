@@ -9,6 +9,11 @@ CREATE TABLE IF NOT EXISTS channels (
     unique_id           TEXT NOT NULL UNIQUE,
     display_name        TEXT,
     enabled             BOOLEAN NOT NULL DEFAULT TRUE,
+    priority            TEXT NOT NULL DEFAULT 'normal' CHECK (
+        priority IN ('high', 'normal', 'low')
+    ),
+    group_name          TEXT,
+    skip_reason         TEXT,
     live_status         TEXT NOT NULL DEFAULT 'OFFLINE' CHECK (
         live_status IN ('OFFLINE', 'LIVE', 'RECORDING', 'ERROR')
     ),
@@ -20,6 +25,12 @@ CREATE TABLE IF NOT EXISTS channels (
     last_live_at        TIMESTAMPTZ,
     last_error          TEXT,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS system_settings (
+    key                 TEXT PRIMARY KEY,
+    value_json          JSONB NOT NULL,
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -159,6 +170,12 @@ CREATE TABLE IF NOT EXISTS clips (
     vlm_model           TEXT,
     vlm_latency_ms      INTEGER,
     vlm_error           TEXT,
+    explanation_json    JSONB,
+    review_status       TEXT NOT NULL DEFAULT 'UNREVIEWED' CHECK (
+        review_status IN ('UNREVIEWED', 'APPROVED', 'REJECTED')
+    ),
+    review_note         TEXT,
+    reviewed_at         TIMESTAMPTZ,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CHECK (
@@ -201,11 +218,85 @@ CREATE TABLE IF NOT EXISTS pipeline_metrics (
     recorded_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS pipeline_trace_events (
+    id                  BIGSERIAL PRIMARY KEY,
+    session_id          UUID NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    entity_type         TEXT NOT NULL CHECK (
+        entity_type IN ('segment', 'seed', 'clip', 'session')
+    ),
+    entity_id           TEXT NOT NULL,
+    stage               TEXT NOT NULL,
+    service_name        TEXT NOT NULL,
+    worker_id           TEXT,
+    status              TEXT NOT NULL CHECK (
+        status IN ('QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED', 'RETRYING', 'SKIPPED')
+    ),
+    queued_at           TIMESTAMPTZ,
+    started_at          TIMESTAMPTZ,
+    finished_at         TIMESTAMPTZ,
+    wait_ms             INTEGER,
+    processing_ms       INTEGER,
+    retry_count         INTEGER NOT NULL DEFAULT 0,
+    metadata_json       JSONB NOT NULL DEFAULT '{}'::jsonb,
+    error_message       TEXT,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS upload_sessions (
+    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    channel_id          UUID REFERENCES channels(id) ON DELETE SET NULL,
+    status              TEXT NOT NULL CHECK (
+        status IN ('INITIATED', 'UPLOADING', 'VALIDATING', 'COMPLETED', 'ABORTED', 'FAILED', 'EXPIRED')
+    ),
+    files_json          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    bytes_received      BIGINT NOT NULL DEFAULT 0,
+    total_bytes         BIGINT NOT NULL DEFAULT 0,
+    minio_prefix        TEXT NOT NULL,
+    session_id          UUID REFERENCES sessions(id) ON DELETE SET NULL,
+    error_message       TEXT,
+    expires_at          TIMESTAMPTZ NOT NULL,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS export_jobs (
+    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    scope               TEXT NOT NULL CHECK (scope IN ('selected', 'session', 'channel')),
+    filter_json         JSONB NOT NULL DEFAULT '{}'::jsonb,
+    status              TEXT NOT NULL CHECK (
+        status IN ('PENDING', 'BUILDING', 'READY', 'FAILED', 'EXPIRED')
+    ),
+    total_clips         INTEGER NOT NULL DEFAULT 0,
+    processed_clips     INTEGER NOT NULL DEFAULT 0,
+    file_size_bytes     BIGINT,
+    zip_minio_uri       TEXT,
+    include_thumbnails  BOOLEAN NOT NULL DEFAULT FALSE,
+    include_rejected    BOOLEAN NOT NULL DEFAULT FALSE,
+    error_message       TEXT,
+    expires_at          TIMESTAMPTZ,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE channels ADD COLUMN IF NOT EXISTS priority TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('high', 'normal', 'low'));
+ALTER TABLE channels ADD COLUMN IF NOT EXISTS group_name TEXT;
+ALTER TABLE channels ADD COLUMN IF NOT EXISTS skip_reason TEXT;
+ALTER TABLE clips ADD COLUMN IF NOT EXISTS explanation_json JSONB;
+ALTER TABLE clips ADD COLUMN IF NOT EXISTS review_status TEXT NOT NULL DEFAULT 'UNREVIEWED' CHECK (review_status IN ('UNREVIEWED', 'APPROVED', 'REJECTED'));
+ALTER TABLE clips ADD COLUMN IF NOT EXISTS review_note TEXT;
+ALTER TABLE clips ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
+
 CREATE INDEX IF NOT EXISTS idx_channels_enabled_lease ON channels (enabled, live_status, lease_expires_at);
+CREATE INDEX IF NOT EXISTS idx_channels_priority_enabled ON channels (priority, enabled, live_status);
 CREATE INDEX IF NOT EXISTS idx_sessions_status_started ON sessions (status, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_segments_session_status ON media_segments (session_id, status);
 CREATE INDEX IF NOT EXISTS idx_frames_session_idx ON timeline_frames_5s (session_id, frame_index);
 CREATE INDEX IF NOT EXISTS idx_seeds_session_status ON highlight_seeds (session_id, status, seed_frame);
 CREATE INDEX IF NOT EXISTS idx_highlights_session_score ON highlights (session_id, confidence DESC, start_sec ASC);
 CREATE INDEX IF NOT EXISTS idx_clips_session_vlm ON clips (session_id, vlm_status);
+CREATE INDEX IF NOT EXISTS idx_clips_review_status ON clips (session_id, review_status);
 CREATE INDEX IF NOT EXISTS idx_metrics_stage_time ON pipeline_metrics (stage, recorded_at DESC);
+CREATE INDEX IF NOT EXISTS idx_trace_session_entity ON pipeline_trace_events (session_id, entity_type, entity_id);
+CREATE INDEX IF NOT EXISTS idx_trace_session_stage_time ON pipeline_trace_events (session_id, stage, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_uploads_status_expires ON upload_sessions (status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_exports_status_created ON export_jobs (status, created_at DESC);

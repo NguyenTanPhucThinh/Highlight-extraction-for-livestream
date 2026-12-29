@@ -1,12 +1,60 @@
-# Execution Checklist: Web Dashboard, 2-Phase VLM Cards & 10-Stage SE363 Telemetry
+# Execution Checklist: Product Workspace Dashboard, VLM Explanations, Exports & Operator Observability
 
 > **Specification:** [spec.md](./spec.md)
-> **Status:** Complete (Phase 6 of Refactor)
+> **Status:** In Progress (Baseline v2.0 Refactor Complete; ADR-012 Phases 1-6 Active)
 
 ---
 
-- [x] Replace upload routes with `/api/v1/channels` CRUD (`GET`, `POST`, `PATCH`, `DELETE`) and `/api/v1/sessions` (`GET`, detail with `seeds`, `POST /replay`, `POST /{id}/stop`, `DELETE`).
+## Completed Baseline (v2.0 Refactor Phase 6)
+
+- [x] Replace legacy upload routes with `/api/v1/channels` CRUD (`GET`, `POST`, `PATCH`, `DELETE`) and `/api/v1/sessions` (`GET`, detail with `seeds`, `POST /replay`, `POST /{id}/stop`, `DELETE`).
 - [x] Update SSE relay at `GET /api/v1/sessions/stream` (`channel.status`, `session.progress`, `session.seed_detected`, `session.clip_cut`, `session.clip_enriched`, `session.completed`, `session.failed`, `session.resync`).
 - [x] Add `GET /api/v1/clips/{clip_id}/product-image`, update `GET /api/v1/telemetry/summary` (10 stages), and update `GET /api/v1/health` (`encoder`, `model2`, `expansion`).
 - [x] Refactor `serving/web/` (`channels/` + `ReplayLauncherCard` on `/`, 5s timeline + seeds + 2-phase VLM product/price/promo cards on `/sessions/:sessionId`, 10-stage charts on `/telemetry`).
 - [x] Update FastAPI TestClient tests, Vitest tests, Playwright E2E smoke tests, and pass `typecheck`, `lint`, `test`, `pytest`, and `check_guardrails.py`.
+
+---
+
+## Phase 1 - SSoT Contracts, PostgreSQL Schema & ADR Foundation
+
+- [x] Materialize [`ADR-012`](../../decisions/012-product-workspace-observability-and-exports.md) (`Status: Accepted`) and update `docs/decisions/README.md`, `docs/README.md`, and `docs/contracts/README.md`.
+- [x] Update SSoT contracts: [`database-schema-contract.md`](../../contracts/database-schema-contract.md) (12 tables + idempotent `ALTER TABLE` upgrades), [`api-contract.md`](../../contracts/api-contract.md), [`stt-provider-contract.md`](../../contracts/stt-provider-contract.md) (`HighlightExplanation`), and [`storage-layout-contract.md`](../../contracts/storage-layout-contract.md) (`uploads/` and `exports/`).
+- [x] Update UI/UX and feature specs: [`screens-inventory.md`](../../ui-ux/screens-inventory.md), [`design-tokens.md`](../../ui-ux/design-tokens.md), [`spec.md`](./spec.md), and [`tasks.md`](./tasks.md).
+- [x] Upgrade `serving/db/schema.sql` (AST parity with canonical DDL), `.env.example`, `serving/common/config.py`, `serving/common/stt.py`, `serving/common/db.py`, and Phase 1 contract unit tests.
+
+---
+
+## Phase 2 - API Endpoints: Watchlist Bulk, Settings, Uploads, Exports, Library & Review
+
+- [ ] Implement `POST /api/v1/channels/bulk`, priority/group/skip fields on `/api/v1/channels`, and `GET`/`PATCH /api/v1/settings/collector`.
+- [ ] Implement resumable chunked uploads (`POST /api/v1/uploads/init`, `PUT .../parts/{part_number}`, `GET .../uploads/{upload_id}`, `POST .../complete`, `DELETE .../uploads/{upload_id}`) backed by MinIO `uploads/<upload_id>/` and 72h TTL cleanup.
+- [ ] Implement async zip exports (`POST /api/v1/exports`, `GET /api/v1/exports`, `GET .../exports/{job_id}`, `GET .../download`, `DELETE .../exports/{job_id}`) building `manifest.json`, `manifest.csv`, and MP4 folders in `exports/<job_id>.zip` (excluding `REJECTED` by default).
+- [ ] Implement 3-level library & search (`GET /api/v1/library/channels`, `/channels/{channel_id}/sessions`, `/library/clips`), `GET /api/v1/sessions/{session_id}/progress`, `PATCH /api/v1/clips/{clip_id}/review`, `POST /api/v1/clips/{clip_id}/retry-vlm`, and updated workspace SSE events.
+
+---
+
+## Phase 3 - Single-Call VLM Explanations & Collector Priority/Concurrency
+
+- [ ] Extend `serving/vlm_worker/` to pass `clip_start_sec`, `clip_end_sec`, `interaction_stats`, `boundary_context`, and `transcript_segments` into `VLMProvider.extract_product()`, validate `HighlightExplanation`, and persist `clips.explanation_json` across `mock`, `gemini`, and `openai_compatible` providers.
+- [ ] Update `serving/collector/` to honor `channels.priority`, enforce `system_settings["collector.max_concurrent_recordings"]` (fallback `COLLECTOR_MAX_CONCURRENT_CHANNELS`), and maintain `channels.skip_reason`.
+
+---
+
+## Phase 4 - Operator Observability, Trace Waterfalls & Targeted Retries
+
+- [ ] Instrument collector, STT/encoder workers, Spark pipelines, cutter, and VLM worker to emit `pipeline_trace_events` (`wait_ms`, `processing_ms`, `retry_count`, `status`, `metadata_json`).
+- [ ] Implement `/api/v1/operator/*` endpoints (`dataflow`, `sessions/{session_id}/trace`, `kafka` 7-topic lag + Spark checkpoint attribution, `services`, `logs`, `retry`, and `/api/v1/operator/stream` SSE).
+
+---
+
+## Phase 5 - Frontend User Workspace (`LIVESTREAM EXTRACTION`)
+
+- [ ] Build two-section sidebar layout with open-workspace Operator Mode toggle and bidirectional deep links.
+- [ ] Implement User screens: `/` Live Overview, `/channels` bulk + priority + concurrency controls, `/sessions` & `/sessions/:sessionId` stage progress + separated Product Enrichment & Why This Highlight explanation cards + review actions, `/library` 3-level folder explorer + cross-library search, `/exports` queue, and secondary chunked Video Upload drawer.
+
+---
+
+## Phase 6 - Frontend Operator Mode (`SYSTEM OPERATIONS`) & End-to-End Verification
+
+- [ ] Implement Operator screens: `/operator`, `/operator/dataflow`, `/operator/trace` + `/operator/sessions/:sessionId/trace`, `/operator/kafka`, `/operator/services`, `/operator/telemetry` (`/telemetry` alias), and `/operator/logs` with pause/resume SSE and targeted retry modals.
+- [ ] Run full verification suite (`typecheck`, `lint`, `vitest`, Playwright E2E across User + Operator flows, `pytest`, and `check_guardrails.py`).

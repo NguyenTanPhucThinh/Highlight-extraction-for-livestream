@@ -136,6 +136,12 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173"
     vite_api_base_url: str = "http://localhost:8000"
 
+    # --- Uploads and async zip exports ---
+    max_upload_bytes: int = Field(default=2 * 1024 * 1024 * 1024, gt=0)
+    upload_chunk_size_bytes: int = Field(default=8 * 1024 * 1024, gt=0)
+    upload_retention_hours: int = Field(default=72, ge=1)
+    export_zip_ttl_hours: int = Field(default=24, ge=1)
+
     @field_validator("audio_sample_rate_hz", mode="before")
     @classmethod
     def _parse_sample_rate_env(cls, value: object) -> object:
@@ -155,6 +161,8 @@ class Settings(BaseSettings):
             raise ValueError("clip_min_duration_sec must be smaller than clip_max_duration_sec")
         if self.collector_lease_ttl_sec <= self.collector_reload_interval_sec:
             raise ValueError("collector_lease_ttl_sec must exceed collector_reload_interval_sec")
+        if self.upload_chunk_size_bytes > self.max_upload_bytes:
+            raise ValueError("upload_chunk_size_bytes must not exceed max_upload_bytes")
         return self
 
     @property
