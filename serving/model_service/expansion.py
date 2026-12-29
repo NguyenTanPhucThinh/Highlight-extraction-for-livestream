@@ -115,6 +115,9 @@ def load_feature_slice(
                 rows[row["frame_index"]] = row
     segments = []
     if load_segments:
+        frames_per_segment = max((upper - lower + 1 for lower, upper, _ in shards),
+                                 default=max(1, 10 // frame_sec))
+        shard_bounds = {lower: upper + 1 for lower, upper, _ in shards}
         time_lo = max(0.0, first * frame_sec - 7.5)
         time_hi = min((available_frames if available_frames is not None else end) * frame_sec,
                       (end - 1) * frame_sec + 12.5)
@@ -123,11 +126,9 @@ def load_feature_slice(
             if match is None:
                 continue
             index = int(match[1])
-            if index < len(shards):
-                lower, upper, _ = shards[index]
-                object_start, object_end = lower * frame_sec, (upper + 1) * frame_sec
-            else:
-                object_start, object_end = index * 10.0, (index + 1) * 10.0
+            lower = index * frames_per_segment
+            upper = shard_bounds.get(lower, lower + frames_per_segment)
+            object_start, object_end = lower * frame_sec, upper * frame_sec
             if object_end <= time_lo or object_start >= time_hi:
                 continue
             for line in read_object(store, bucket, key).decode("utf-8").splitlines():
