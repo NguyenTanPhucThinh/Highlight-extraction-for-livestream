@@ -33,7 +33,9 @@ ENV PYSPARK_PYTHON=/usr/local/bin/python3.11 \
 COPY serving/requirements.txt /tmp/serving-requirements.txt
 COPY serving/spark/requirements.txt /tmp/spark-requirements.txt
 RUN python3.11 -m pip install --no-cache-dir \
-    -r /tmp/serving-requirements.txt -r /tmp/spark-requirements.txt
+    -r /tmp/serving-requirements.txt -r /tmp/spark-requirements.txt 'pillow>=11.0.0'
+
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 
 ARG MODEL_RUNTIME=mock
 RUN case "$MODEL_RUNTIME" in \

@@ -1,411 +1,338 @@
-"""Run explicitly with pytest tests/spark_runtime_check.py (Docker Compose and FFmpeg required)."""
+"""Explicit Docker integration check: pytest tests/spark_runtime_check.py -q -s."""
 
+import io
 import json
-import os
+import socket
 import subprocess
-from collections.abc import Callable
+import tarfile
 from pathlib import Path
 from time import monotonic, sleep
 from uuid import uuid4
 
-from confluent_kafka import Consumer, TopicPartition
+import httpx
+from confluent_kafka import Consumer
+from PIL import Image
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from serving.common.config import Settings
 from serving.common.db import create_db_engine
-from serving.common.events import AudioChunkEvent, HighlightsReadyEvent, PipelineDlqEvent, make_highlight_id
-from serving.common.kafka import create_producer
-from serving.common.storage import create_s3_client, transcript_jsonl_key, transcript_parquet_key
+from serving.common.events import (
+    Frame5sSummary,
+    FramesReadyEvent,
+    HighlightSeedEvent,
+    HighlightsReadyEvent,
+    MediaSegmentEvent,
+    frames_ready_key,
+    media_segment_key,
+)
+from serving.common.kafka import create_producer, ensure_topics, publish_event
+from serving.common.storage import (
+    build_s3_uri,
+    create_s3_client,
+    frame_entry_name,
+    session_audio_flac_key,
+    session_events_jsonl_key,
+    session_frames_tar_key,
+    session_segment_ts_key,
+    session_transcript_jsonl_key,
+)
+from serving.model_service.expansion import default_sample_expansion_head
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCAL_COMPOSE = """\
-services:
-  postgres:
-    ports: !override ['127.0.0.1::5432']
-  minio:
-    ports: !override ['127.0.0.1::9000']
-  model-service:
-    environment:
-      MODEL_INFERENCE_MODE: mock
-  spark-streaming:
-    mem_limit: 2g
-    depends_on: !override
-      postgres:
-        condition: service_healthy
-      minio-init:
-        condition: service_completed_successfully
-      kafka-init:
-        condition: service_completed_successfully
-      model-service:
-        condition: service_healthy
-    environment:
-      SPARK_MASTER_URL: local[2]
-      SPARK_TRIGGER_INTERVAL: '2 seconds'
-      SPARK_MAX_OFFSETS_PER_TRIGGER: '12'
-      CHUNK_OVERLAP_SEC: '5'
-      STT_PROVIDER: mock
-      MODEL_INFERENCE_MODE: http
-      MODEL_SERVICE_URL: http://model-service:8001
-      DEPLOYMENT_MODE: served_ai
-      MODEL_CONFIDENCE_THRESHOLD: '0'
-      MODEL_WINDOW_SEGMENTS: '1'
-      MODEL_WINDOW_STRIDE: '1'
-      CLIP_MIN_DURATION_SEC: '0.1'
-      CLIP_MERGE_GAP_SEC: '0.2'
-"""
 
-TIMEOUT_PROBE = """\
+TIMEOUT_PROBE = """
 import json
-import sys
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
-
 from serving.common.config import Settings
-from serving.spark.streaming_job import SparkRuntimeConfig, build_spark_session, build_streaming_dataframe
+from serving.common.events import FramesReadyEvent
+from serving.spark.streaming_job import (
+    ROCKSDB_STATE_STORE_PROVIDER, SparkRuntimeConfig, build_spark_session, build_streaming_dataframe,
+)
 
-completed, stalled = map(json.loads, sys.argv[1:])
 settings = Settings()
-runtime = replace(SparkRuntimeConfig.from_env(), completed_state_ttl_sec=10, stalled_state_ttl_sec=10)
-spark = build_spark_session(settings, runtime, master_override='local[2]')
+runtime = replace(SparkRuntimeConfig.from_env(settings), completed_state_ttl_sec=2,
+                  stalled_state_ttl_sec=12, segment_join_timeout_sec=2)
+spark = build_spark_session(settings, runtime, master_override='local[1]')
+assert spark.conf.get('spark.sql.streaming.stateStore.providerClass') == ROCKSDB_STATE_STORE_PROVIDER
+with TemporaryDirectory() as directory:
+    root = Path(directory)
+    incoming = root / 'incoming'
+    incoming.mkdir()
+    source = spark.readStream.text(str(incoming))
+    stream = build_streaming_dataframe(spark, settings, runtime, source_df=source)
+    query = (stream.writeStream.format('memory').queryName('phase4_timeouts')
+             .option('checkpointLocation', str(root / 'checkpoint')).trigger(processingTime='1 second').start())
+    try:
+        payloads = json.loads(__import__('sys').argv[1])
+        events = [FramesReadyEvent.model_validate(payload) for payload in payloads]
+        (incoming / 'events.jsonl').write_text(''.join(event.model_dump_json() + '\\n' for event in events))
+        deadline = monotonic() + 90
+        observed = set()
+        while monotonic() < deadline:
+            for row in spark.sql('SELECT record FROM phase4_timeouts').collect():
+                observed.add(json.loads(row.record)['session_id'])
+            progress = query.lastProgress or {}
+            operators = progress.get('stateOperators', [])
+            if len(observed) == 2 and operators and operators[0]['numRowsTotal'] == 0:
+                print('TIMEOUT_PROBE_OK: completed and stalled state removed; missing modality advanced')
+                break
+            if query.exception() is not None:
+                raise RuntimeError(str(query.exception()))
+            sleep(0.5)
+        else:
+            raise AssertionError('processing-time join and completed/stalled TTLs did not all fire')
+    finally:
+        query.stop()
+spark.stop()
+"""
 
-def await_result(predicate, description, seconds=120):
+
+def wait_until(predicate, description, *, seconds=180):
+    """Fail with a bounded, descriptive timeout instead of accepting empty evidence."""
     deadline = monotonic() + seconds
     while monotonic() < deadline:
         if predicate():
             return
         sleep(0.5)
-    raise AssertionError(f'{description}: {query.recentProgress}')
-
-def final_jobs():
-    payloads = (json.loads(row.record)['payload'] for row in spark.table('state_timeout_probe').collect())
-    return [payload['job_id'] for payload in payloads if payload.get('is_final_batch')]
-
-def add_batch(name, events):
-    staged = root / name
-    staged.write_text(''.join(json.dumps({'value': json.dumps(event)}) + '\\n' for event in events))
-    staged.rename(source / name)
-
-try:
-    with TemporaryDirectory() as directory:
-        root = Path(directory)
-        source = root / 'source'
-        source.mkdir()
-        add_batch('initial.json', [completed, stalled])
-        incoming = spark.readStream.schema('value string').json(str(source))
-        output = build_streaming_dataframe(spark, incoming, settings, runtime)
-        query = (
-            output.writeStream.format('memory').queryName('state_timeout_probe')
-            .trigger(processingTime='2 seconds').start()
-        )
-        try:
-            await_result(lambda: any(
-                progress['numInputRows'] == 2 and progress['stateOperators'][0]['numRowsTotal'] == 2
-                for progress in query.recentProgress if progress['stateOperators']
-            ), 'completed and stalled state groups were not both retained initially')
-            assert final_jobs() == [completed['job_id']]
-            await_result(lambda: any(
-                progress['numInputRows'] == 0 and progress['stateOperators'][0]['numRowsRemoved'] == 2
-                and progress['stateOperators'][0]['numRowsTotal'] == 0
-                for progress in query.recentProgress if progress['stateOperators']
-            ), 'no-data microbatch did not remove completed and stalled state')
-            add_batch('replay.json', [completed])
-            await_result(
-                lambda: final_jobs() == [completed['job_id']] * 2, 'completed input did not replay after expiry',
-            )
-            print('PASS: no-data microbatch removed 2 state groups; completed input replayed after expiry')
-        finally:
-            query.stop()
-finally:
-    spark.stop()
-"""
+    raise AssertionError(f"timed out waiting for {description}")
 
 
-def wait_until(predicate: Callable, description: str, *, seconds: float = 150):
-    deadline = monotonic() + seconds
-    while monotonic() < deadline:
-        value = predicate()
-        if value:
-            return value
-        sleep(0.5)
-    raise AssertionError(f"Timed out waiting for {description}")
+def healthy(url):
+    """Treat connection startup races as not-ready, not as skipped verification."""
+    try:
+        return httpx.get(url, timeout=2).is_success
+    except httpx.HTTPError:
+        return False
 
 
-def test_live_spark_local_checkpoint_recovery_and_sink_replay(tmp_path, request):
-    dockerfile = ROOT / "serving/spark/Dockerfile"
-    assert dockerfile.is_file(), "Task 04 Spark image is absent; live Structured Streaming entrypoint cannot start"
-    project = f"spark-task04-{uuid4().hex[:12]}"
-    local_override = tmp_path / "local.yml"
-    local_override.write_text(LOCAL_COMPOSE)
-    module_override = tmp_path / "module.yml"
-    module_compose = "services:\n  spark-streaming:\n    command: [python3.11, -m, serving.spark.streaming_job]\n"
-    module_override.write_text(module_compose)
-    compose = [
-        "docker", "compose", "--project-name", project, "--env-file", ".env.example", "--profile", "app",
-        "-f", "serving/docker-compose.yml", "-f", str(local_override),
-    ]
-    environment = dict(os.environ, SPARK_MASTER_URL="local[2]")
+def test_v2_fanout_rocksdb_checkpoint_sinks_and_processing_time_timeouts(tmp_path, request):
+    """Run real Kafka, PostgreSQL, MinIO, model HTTP, fan-out, and Spark processes."""
+    project = f"spark-phase4-{uuid4().hex[:10]}"
+    defaults = Settings(_env_file=None)
+    fixed_head = tmp_path / "fixed-head.json"
+    fixed_head.write_text(default_sample_expansion_head().model_copy(update={"mode": "fixed"}).model_dump_json())
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        broker_port = reservation.getsockname()[1]
+    environment = {name.upper(): str(value) for name, value in defaults.model_dump(mode="json").items()}
+    environment.update({
+        "POSTGRES_HOST": "postgres", "MINIO_ENDPOINT": "http://minio:9000",
+        "KAFKA_BOOTSTRAP_SERVERS": "kafka:9092", "MODEL_SERVICE_URL": "http://model:8001",
+        "SPARK_MASTER_URL": "local[2]", "SPARK_TRIGGER_INTERVAL": "1 second", "SPARK_WORKER_CORES": "1",
+        "SPARK_EXECUTOR_MEMORY": "512m", "SEGMENT_JOIN_TIMEOUT_SEC": "2",
+        "SPARK_COMPLETED_STATE_TTL_SEC": "3600", "SPARK_STALLED_STATE_TTL_SEC": "86400",
+        "STT_PROVIDER": "mock", "ENCODER_MODE": "mock", "MODEL2_MODE": "mock",
+        "HIGHLIGHT_SEED_THRESHOLD": "0", "DEPLOYMENT_MODE": "served_ai", "PYTHONPATH": "/app",
+        "EXPANSION_HEAD_PATH": "/tmp/fixed-head.json",
+    })
+    app = {"image": f"{project}:test", "environment": environment, "init": True, "mem_limit": "2g",
+           "volumes": [f"{fixed_head}:/tmp/fixed-head.json:ro"]}
+    configuration = {"services": {
+        "postgres": {
+            "image": "postgres:16-alpine", "environment": {
+                name: environment[name] for name in ("POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD")
+            }, "ports": ["127.0.0.1::5432"], "volumes": [
+                f"{ROOT / 'serving/db/schema.sql'}:/docker-entrypoint-initdb.d/schema.sql:ro",
+            ],
+        },
+        "minio": {
+            "image": "bitnamilegacy/minio@sha256:451fe6858cb770cc9d0e77ba811ce287420f781c7c1b806a386f6896471a349c",
+            "entrypoint": ["minio"], "command": ["server", "/tmp/minio"],
+            "environment": {name: environment[name] for name in ("MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD")},
+            "ports": ["127.0.0.1::9000"],
+        },
+        "kafka": {
+            "image": "apache/kafka:3.9.2", "ports": [f"127.0.0.1:{broker_port}:29092"], "environment": {
+                "KAFKA_NODE_ID": "1", "KAFKA_PROCESS_ROLES": "broker,controller",
+                "KAFKA_LISTENERS": "PLAINTEXT://:9092,CONTROLLER://:9093,HOST://:29092",
+                "KAFKA_ADVERTISED_LISTENERS": f"PLAINTEXT://kafka:9092,HOST://127.0.0.1:{broker_port}",
+                "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP": "PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,HOST:PLAINTEXT",
+                "KAFKA_INTER_BROKER_LISTENER_NAME": "PLAINTEXT", "KAFKA_CONTROLLER_LISTENER_NAMES": "CONTROLLER",
+                "KAFKA_CONTROLLER_QUORUM_VOTERS": "1@kafka:9093", "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR": "1",
+                "KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR": "1", "KAFKA_TRANSACTION_STATE_LOG_MIN_ISR": "1",
+                "KAFKA_AUTO_CREATE_TOPICS_ENABLE": "false", "KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS": "0",
+                "KAFKA_HEAP_OPTS": "-Xms256m -Xmx384m",
+            },
+        },
+        "model": {**app, "command": [
+            "python3.11", "-m", "uvicorn", "serving.model_service.app:app", "--host", "0.0.0.0", "--port", "8001",
+        ], "ports": ["127.0.0.1::8001"]},
+        "spark": {**app, "build": {"context": str(ROOT), "dockerfile": "serving/spark/Dockerfile"},
+                  "command": ["python3.11", "-m", "serving.spark.streaming_job"],
+                  "volumes": ["checkpoints:/tmp/spark-checkpoints"]},
+        "fanout": {**app, "command": ["python3.11", "-m", "serving.spark.feature_fanout"]},
+    }, "volumes": {"checkpoints": {}}}
+    compose_path = tmp_path / "compose.json"
+    compose_path.write_text(json.dumps(configuration))
+    command = ["docker", "compose", "--project-name", project, "-f", str(compose_path)]
 
-    def docker(*args, module=False, timeout=180, check=True, **options):
-        override = ["-f", str(module_override)] if module else []
-        return subprocess.run(
-            [*compose, *override, *args], cwd=ROOT, env=environment, check=check, timeout=timeout, **options,
-        )
+    def docker(*arguments, timeout=240, check=True, **kwargs):
+        return subprocess.run([*command, *arguments], cwd=ROOT, timeout=timeout, check=check, **kwargs)
 
-    docker("config", "--quiet")
-    request.addfinalizer(lambda: docker("down", "--volumes", "--remove-orphans"))
-    docker("up", "-d", "--build", "spark-streaming", timeout=900)
+    def teardown():
+        with (tmp_path / "docker.log").open("w") as log:
+            docker("logs", "--no-color", check=False, stdout=log, stderr=subprocess.STDOUT)
+        docker("down", "--volumes", "--remove-orphans", check=False)
 
-    def host_port(service, port):
-        binding = docker("port", service, str(port), capture_output=True, text=True).stdout.strip()
+    request.addfinalizer(teardown)
+    docker("build", "spark", timeout=900)
+    docker("up", "-d", "postgres", "minio", "kafka")
+
+    def port(service, internal):
+        binding = docker("port", service, str(internal), capture_output=True, text=True).stdout.strip()
         return int(binding.rsplit(":", 1)[1])
 
-    settings = Settings(
-        _env_file=ROOT / ".env.example", postgres_host="127.0.0.1", postgres_port=host_port("postgres", 5432),
-        minio_endpoint=f"http://127.0.0.1:{host_port('minio', 9000)}",
-        kafka_bootstrap_servers="127.0.0.1:29092",
-    )
+    settings = defaults.model_copy(update={
+        "postgres_host": "127.0.0.1", "postgres_port": port("postgres", 5432),
+        "minio_endpoint": f"http://127.0.0.1:{port('minio', 9000)}",
+        "kafka_bootstrap_servers": f"127.0.0.1:{broker_port}",
+    })
     engine = create_db_engine(settings)
     request.addfinalizer(engine.dispose)
-    s3 = create_s3_client(settings)
-    request.addfinalizer(s3.close)
+    store = create_s3_client(settings)
+    request.addfinalizer(store.close)
+    wait_until(lambda: healthy(f"{settings.minio_endpoint}/minio/health/ready"), "MinIO health")
+    store.create_bucket(Bucket=settings.minio_bucket)
+    docker("up", "-d", "model")
+
+    def ready():
+        try:
+            with engine.connect() as conn:
+                conn.execute(text("SELECT 1 FROM sessions LIMIT 1"))
+            return httpx.get(f"http://127.0.0.1:{port('model', 8001)}/health", timeout=2).is_success
+        except (OSError, httpx.HTTPError, SQLAlchemyError):
+            return False
+
+    wait_until(ready, "database and model health")
+    ensure_topics(settings, timeout_sec=30)
     producer = create_producer(settings)
-    consumer = Consumer({
-        "bootstrap.servers": settings.kafka_bootstrap_servers, "group.id": project,
-        "auto.offset.reset": "earliest", "enable.auto.commit": False,
-    })
+    consumer = Consumer({"bootstrap.servers": settings.kafka_bootstrap_servers, "group.id": project,
+                         "auto.offset.reset": "earliest", "enable.auto.commit": False})
     request.addfinalizer(consumer.close)
-    audio_path = tmp_path / "synthetic.flac"
-    subprocess.run(
-        ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "30",
-         str(audio_path)], check=True, timeout=20,
-    )
+    consumer.subscribe([settings.kafka_topic_frames_ready, settings.kafka_topic_highlights_seeds,
+                        settings.kafka_topic_highlights_ready])
+    docker("up", "-d", "spark", "fanout")
 
-    def rows(query, **params):
-        with engine.connect() as connection:
-            return [tuple(row) for row in connection.execute(text(query), params)]
+    def query(statement, **parameters):
+        with engine.connect() as conn:
+            return list(conn.execute(text(statement), parameters))
 
-    def seed(job_id, total, status="STREAMING"):
-        with engine.begin() as connection:
-            connection.execute(text("""
-                INSERT INTO jobs (id, source_filename, video_minio_uri, file_size_bytes, status, total_chunks)
-                VALUES (:job_id, 'synthetic.mp4', :uri, 1, :status, :total)
-            """), {"job_id": job_id, "uri": f"s3://{settings.minio_bucket}/uploads/{job_id}/video.mp4",
-                  "status": status, "total": total})
+    def seed_session():
+        session = str(uuid4())
+        with engine.begin() as conn:
+            conn.execute(text("INSERT INTO sessions (id, source_mode, status) VALUES (:id, 'replay', 'STREAMING')"),
+                         {"id": session})
+        return session
 
-    def event(job_id, index, total):
-        return AudioChunkEvent(
-            job_id=job_id, chunk_index=index, total_chunks=total, is_last_chunk=index + 1 == total,
-            chunk_start_sec=25 * index, chunk_end_sec=25 * index + 30, overlap_sec=5 if index else 0,
-            audio_minio_uri=f"s3://{settings.minio_bucket}/chunks/{job_id}/chunk-{index:06d}.flac",
+    audio_path = tmp_path / "silent.flac"
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono",
+                    "-t", "12", str(audio_path)], check=True, timeout=20)
+    jpeg = io.BytesIO()
+    Image.new("RGB", (16, 16), "blue").save(jpeg, format="JPEG")
+
+    def event(session, index, *, final=False):
+        start = index * 10
+        frames = [Frame5sSummary(frame_index=index * 2 + offset, frame_entry=frame_entry_name(index * 2 + offset))
+                  for offset in range(2)]
+        return MediaSegmentEvent(
+            session_id=session, source_mode="replay", ws_status="REPLAY", segment_index=index,
+            is_final_segment=final, actual_start_sec=start, actual_end_sec=start + 10,
+            audio_start_sec=max(0, start - 2), audio_end_sec=start + 10, audio_overlap_sec=2 if index else 0,
+            video_ts_uri=build_s3_uri(settings.minio_bucket, session_segment_ts_key(session, index)),
+            audio_flac_uri=build_s3_uri(settings.minio_bucket, session_audio_flac_key(session, index)),
+            frames_tar_uri=build_s3_uri(settings.minio_bucket, session_frames_tar_key(session, index)),
+            events_jsonl_uri=build_s3_uri(settings.minio_bucket, session_events_jsonl_key(session, index)),
+            frames_5s=frames,
         )
 
-    def key(message):
-        return message.audio_minio_uri.split("/", 3)[3]
+    def upload(item):
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as bundle:
+            for frame in item.frames_5s:
+                member = tarfile.TarInfo(frame.frame_entry)
+                member.size = len(jpeg.getvalue())
+                bundle.addfile(member, io.BytesIO(jpeg.getvalue()))
+        for key, body in ((session_audio_flac_key(item.session_id, item.segment_index), audio_path.read_bytes()),
+                          (session_frames_tar_key(item.session_id, item.segment_index), archive.getvalue())):
+            store.put_object(Bucket=settings.minio_bucket, Key=key, Body=body)
 
-    def upload(message):
-        s3.upload_file(str(audio_path), settings.minio_bucket, key(message))
+    session = seed_session()
+    messages = [event(session, index, final=index == 2) for index in range(3)]
+    for item in messages:
+        upload(item)
+    for item in (messages[2], messages[0], messages[1]):
+        publish_event(producer, settings.kafka_topic_media_segments,
+                      media_segment_key(session, item.segment_index), item, flush=True)
+    wait_until(lambda: query("SELECT highlights_finalized FROM sessions WHERE id = :id", id=session)[0][0],
+               "out-of-order finalization through both worker entrypoints")
+    assert query("SELECT COUNT(*) FROM timeline_frames_5s WHERE session_id = :id", id=session)[0][0] == 6
+    assert query("SELECT COUNT(*) FROM highlight_seeds WHERE session_id = :id", id=session)[0][0] == 1
+    assert query("SELECT COUNT(*) FROM highlights WHERE session_id = :id", id=session)[0][0] == 1
+    assert query("SELECT status, expected_clips FROM sessions WHERE id = :id", id=session)[0] == ("FINALIZING", 1)
+    transcript = store.get_object(Bucket=settings.minio_bucket, Key=session_transcript_jsonl_key(session))["Body"]
+    with transcript:
+        assert transcript.read()
+    assert store.list_objects_v2(Bucket=settings.minio_bucket, Prefix="analytics/metrics/")["KeyCount"] > 0
+    seen = []
 
-    def publish(*messages):
-        delivered = []
-        for message in messages:
-            producer.produce(
-                settings.kafka_topic_audio_chunks, key=message.job_id, value=message.model_dump_json(), partition=0,
-                on_delivery=lambda error, _: delivered.append(error),
-            )
-        assert producer.flush(15) == 0 and delivered == [None] * len(messages)
+    def consume_final():
+        message = consumer.poll(0.5)
+        if message is not None and not message.error():
+            model = {settings.kafka_topic_frames_ready: FramesReadyEvent,
+                     settings.kafka_topic_highlights_seeds: HighlightSeedEvent,
+                     settings.kafka_topic_highlights_ready: HighlightsReadyEvent}[message.topic()]
+            parsed = model.model_validate_json(message.value())
+            seen.append(parsed)
+        return (any(isinstance(item, HighlightsReadyEvent) and item.session_id == session and item.is_final_batch
+                    for item in seen)
+                and any(isinstance(item, HighlightSeedEvent) for item in seen)
+                and {item.modality for item in seen if isinstance(item, FramesReadyEvent)} == {"stt", "encode"})
 
-    def get_object(object_key):
-        with s3.get_object(Bucket=settings.minio_bucket, Key=object_key)["Body"] as body:
-            return body.read()
+    wait_until(consume_final, "validated v2 seed and final Kafka publications")
+    assert any(isinstance(item, HighlightSeedEvent) for item in seen)
+    completions = [item for item in seen if isinstance(item, FramesReadyEvent)]
+    assert {item.modality for item in completions} == {"stt", "encode"}
+    docker("restart", "spark")
+    for item in messages:
+        publish_event(producer, settings.kafka_topic_media_segments,
+                      media_segment_key(session, item.segment_index), item, flush=True)
+    later = seed_session()
+    terminal = event(later, 0, final=True)
+    upload(terminal)
+    publish_event(producer, settings.kafka_topic_media_segments, media_segment_key(later, 0), terminal, flush=True)
+    wait_until(lambda: query("SELECT highlights_finalized FROM sessions WHERE id = :id", id=later)[0][0],
+               "checkpoint restart and subsequent session")
+    assert query("SELECT COUNT(*) FROM timeline_frames_5s WHERE session_id = :id", id=session)[0][0] == 6
+    assert query("SELECT COUNT(*) FROM highlights WHERE session_id = :id", id=session)[0][0] == 1
+    assert query("SELECT expected_clips FROM sessions WHERE id = :id", id=later)[0][0] == 0
+    missing = seed_session()
+    template = event(missing, 0, final=True)
+    from serving.spark.feature_fanout import build_segment_metadata
 
-    def snapshot(job_id):
-        return (
-            rows("""SELECT status, highlights_finalized, expected_clips, processed_chunks
-                    FROM jobs WHERE id = :job""", job=job_id),
-            rows("SELECT chunk_index, status FROM video_chunks WHERE job_id = :job ORDER BY chunk_index", job=job_id),
-            rows("""SELECT segment_index, start_sec, end_sec, text FROM transcript_segments
-                    WHERE job_id = :job ORDER BY segment_index""", job=job_id),
-            rows("SELECT id, start_sec, end_sec FROM highlights WHERE job_id = :job ORDER BY start_sec", job=job_id),
-        )
-
-    def read_event():
-        message = consumer.poll(1)
-        if message is None:
-            return None
-        assert message.error() is None, str(message.error())
-        assert len(message.value()) <= 64 * 1024
-        if message.topic() == settings.kafka_topic_dlq:
-            return PipelineDlqEvent.model_validate_json(message.value())
-        return HighlightsReadyEvent.model_validate_json(message.value())
-
-    def received_finals(expected_jobs, expected_dlq=()):
-        finals = {}
-        dead_letters = []
-
-        def poll():
-            batch = read_event()
-            if isinstance(batch, PipelineDlqEvent):
-                dead_letters.append(batch)
-            elif isinstance(batch, HighlightsReadyEvent) and batch.is_final_batch:
-                jobs, _, segments, highlights = snapshot(batch.job_id)
-                assert jobs[0][1] and jobs[0][2] == batch.total_highlights_emitted == len(highlights)
-                transcript_lines = get_object(transcript_jsonl_key(batch.job_id)).splitlines()
-                assert [json.loads(line) for line in transcript_lines] == [
-                    {"start": start, "end": end, "text": words} for _, start, end, words in segments
-                ]
-                parquet = get_object(transcript_parquet_key(batch.job_id))
-                assert parquet[:4] == parquet[-4:] == b"PAR1"
-                finals[batch.job_id] = batch
-            if expected_jobs <= finals.keys() and set(expected_dlq) <= {
-                (event.job_id, event.chunk_index) for event in dead_letters
-            }:
-                return finals, dead_letters
-            return None
-
-        return wait_until(poll, f"final Kafka events for {sorted(expected_jobs)}")
-
-    try:
-        consumer.subscribe([settings.kafka_topic_highlights_ready, settings.kafka_topic_dlq])
-        job, sentinel, ready, barrier = (str(uuid4()) for _ in range(4))
-        seed(job, 3)
-        seed(sentinel, 1, "UPLOADED")
-        seed(ready, 1, "READY")
-        seed(barrier, 1, "CHUNKING")
-        first, poison, last = (event(job, index, 3) for index in range(3))
-        for message in (first, last):
-            upload(message)
-        publish(first)
-
-        def receive_early():
-            batch = read_event()
-            if isinstance(batch, HighlightsReadyEvent) and batch.job_id == job:
-                assert not batch.is_final_batch and batch.highlights
-                return batch
-            return None
-
-        early = wait_until(receive_early, "non-empty Kafka highlight batch while the tail is withheld")
-        early_job, early_chunks, _, early_highlights = snapshot(job)
-        assert early_job == [("STREAMING", False, None, 1)]
-        assert [index for index, _ in early_chunks] == [first.chunk_index]
-        assert {(item.highlight_id, item.start_sec, item.end_sec) for item in early.highlights} <= {
-            (str(identifier), start, end) for identifier, start, end in early_highlights
-        }
-        assert not s3.list_objects_v2(Bucket=settings.minio_bucket, Prefix=f"transcripts/{job}/")["KeyCount"]
-
-        wait_until(
-            lambda: rows("SELECT 1 FROM video_chunks WHERE job_id = :job AND chunk_index = 0", job=job),
-            "first persisted chunk before stopping the original driver",
-        )
-        wait_until(
-            lambda: rows("SELECT id FROM pipeline_metrics WHERE stage = 'spark_microbatch' AND items_processed > 0"),
-            "first completed Spark microbatch before simulating restart",
-        )
-        docker("stop", "spark-streaming")
-        s3.delete_object(Bucket=settings.minio_bucket, Key=key(first))
-        invalid_job, healthy_job = str(uuid4()), str(uuid4())
-        seed(invalid_job, 2)
-        seed(healthy_job, 1)
-        geometry_prefix = event(invalid_job, 0, 2)
-        invalid_successor = AudioChunkEvent(
-            job_id=invalid_job, chunk_index=1, total_chunks=2, is_last_chunk=True,
-            chunk_start_sec=20, chunk_end_sec=50, overlap_sec=10,
-            audio_minio_uri=event(invalid_job, 1, 2).audio_minio_uri,
-        )
-        healthy = event(healthy_job, 0, 1)
-        for message in (geometry_prefix, invalid_successor, healthy):
-            upload(message)
-        # Queue all five records on one partition before starting the recovered query.
-        publish(last, poison, geometry_prefix, invalid_successor, healthy)
-        docker("up", "-d", "--no-deps", "--force-recreate", "spark-streaming", module=True)
-        finals, dead_letters = received_finals(
-            {job, invalid_job, healthy_job}, expected_dlq=[(job, 1), (invalid_job, 1)],
-        )
-        original_final = finals[job]
-        wait_until(
-            lambda: rows("SELECT 1 FROM pipeline_metrics WHERE stage = 'spark_microbatch' AND items_processed = 5"),
-            "all recovery records committed in a single Spark microbatch",
-        )
-        assert snapshot(invalid_job)[1] == [(0, "CLASSIFIED"), (1, "FAILED")]
-        invalid_claim_check = {"audio_minio_uri": invalid_successor.audio_minio_uri}
-        assert [
-            (failed.chunk_index, failed.stage, failed.error_code, failed.original_payload)
-            for failed in dead_letters if failed.job_id == invalid_job
-        ] == [(1, "stateful_decode", "CHUNK_OVERLAP_EXCEEDS_CONFIG", invalid_claim_check)]
-        assert not [failed for failed in dead_letters if failed.job_id == healthy_job]
-        healthy_state, healthy_chunks, _, healthy_highlights = snapshot(healthy_job)
-        assert healthy_state == [("CUTTING", True, len(healthy_highlights), 1)]
-        assert healthy_chunks == [(0, "CLASSIFIED")]
-        assert finals[healthy_job].total_highlights_emitted > 0
-
-        persisted = snapshot(job)
-        job_rows, chunks, segments, highlights = persisted
-        assert job_rows == [("CUTTING", True, len(highlights), 3)]
-        assert chunks == [(0, "CLASSIFIED"), (1, "FAILED"), (2, "CLASSIFIED")]
-        assert [index for index, *_ in segments] == list(range(len(segments)))
-        assert segments and highlights
-        assert [(str(identifier), start, end) for identifier, start, end in highlights] == [
-            (make_highlight_id(job, start, end), start, end) for _, start, end in highlights
-        ]
-        assert [(failed.chunk_index, failed.original_payload) for failed in dead_letters if failed.job_id == job] == [
-            (1, {"audio_minio_uri": poison.audio_minio_uri}),
-        ]
-        assert finals[job].total_highlights_emitted == len(highlights)
-        chunks_parquet = get_object(transcript_parquet_key(job))
-        assert chunks_parquet[:4] == chunks_parquet[-4:] == b"PAR1"
-
-        upload(first)
-        ready_event, barrier_event = event(ready, 0, 1), event(barrier, 0, 1)
-        for message in (ready_event, barrier_event):
-            upload(message)
-        publish(first, poison, last, first, poison, last, event(sentinel, 0, 1), ready_event, barrier_event)
-        finals, _ = received_finals({sentinel, ready, barrier})
-        assert finals[sentinel].highlights == [] and finals[sentinel].total_highlights_emitted == 0
-        assert snapshot(job) == persisted
-        assert snapshot(sentinel)[0] == [("CUTTING", True, 0, 1)]
-        assert snapshot(ready)[0][0][0] == "READY"
-        assert snapshot(barrier)[0][0][0] == "CUTTING"
-
-        metrics = wait_until(
-            lambda: rows("""SELECT duration_ms, items_processed FROM pipeline_metrics
-                            WHERE stage = 'spark_microbatch' AND deployment_mode = 'served_ai'
-                            AND items_processed > 0"""),
-            "positive Spark microbatch telemetry sample",
-        )
-        assert all(duration >= 0 and count > 0 for duration, count in metrics)
-        analytics = s3.list_objects_v2(Bucket=settings.minio_bucket, Prefix="analytics/metrics/date=")
-        metric_objects = [item["Key"] for item in analytics.get("Contents", []) if item["Key"].endswith(".parquet")]
-        assert metric_objects
-        assert all(get_object(object_key)[:4] == b"PAR1" for object_key in metric_objects)
-
-        docker("stop", "spark-streaming")
-        # Distinguish new sink output from anything queued before the fresh-checkpoint replay.
-        output_partitions = consumer.assignment()
-        assert {partition.topic for partition in output_partitions} == {
-            settings.kafka_topic_highlights_ready, settings.kafka_topic_dlq,
-        }
-        consumer.assign([
-            TopicPartition(
-                partition.topic, partition.partition, consumer.get_watermark_offsets(partition, timeout=10)[1],
-            )
-            for partition in output_partitions
-        ])
-        module_override.write_text(
-            f"{module_compose}    environment:\n      SPARK_CHECKPOINT_DIR: /tmp/spark-checkpoints/replay\n"
-            "      SPARK_MAX_OFFSETS_PER_TRIGGER: '1'\n"
-        )
-        docker("up", "-d", "--no-deps", "--force-recreate", "spark-streaming", module=True)
-        replayed, _ = received_finals({job}, expected_dlq=[(job, 1)])
-        assert replayed[job].highlights == original_final.highlights
-        assert replayed[job].total_highlights_emitted == original_final.total_highlights_emitted
-        assert snapshot(job) == persisted
-
-        docker("stop", "spark-streaming")
-        docker(
-            "run", "--rm", "--no-deps", "-T", "spark-streaming", "python3.11", "-",
-            ready_event.model_dump_json(), last.model_dump_json(), input=TIMEOUT_PROBE, text=True, timeout=240,
-        )
-    except Exception:
-        docker("logs", "--tail", "70", "spark-streaming", check=False)
-        raise
+    publish_event(producer, settings.kafka_topic_frames_ready, frames_ready_key(missing), FramesReadyEvent(
+        session_id=missing, segment_index=0, is_final_segment=True, modality="encode", status="DEGRADED",
+        frame_indices=[0, 1], has_image_flags=[False, False], features_uri=f"s3://{settings.minio_bucket}/features/{missing}/",
+        artifact_uri=None, latency_ms=0, segment_metadata=build_segment_metadata(template),
+    ), flush=True)
+    wait_until(lambda: query("SELECT highlights_finalized FROM sessions WHERE id = :id", id=missing)[0][0],
+               "processing-time join timeout without any new Kafka input")
+    checkpoint_probe = docker("exec", "-T", "spark", "sh", "-c",
+                              "find /tmp/spark-checkpoints -path '*SST*' -o -name '*.zip'",
+                              capture_output=True, text=True)
+    assert checkpoint_probe.stdout.strip(), "RocksDB checkpoint files were not produced"
+    final_pair = [FramesReadyEvent(
+        session_id=missing, segment_index=0, is_final_segment=True, modality=modality, status="DEGRADED",
+        frame_indices=[0, 1], features_uri=f"s3://{settings.minio_bucket}/features/{missing}/", latency_ms=0,
+        segment_metadata=build_segment_metadata(template), has_text=False if modality == "stt" else None,
+        has_image_flags=[False, False] if modality == "encode" else None,
+    ) for modality in ("stt", "encode")]
+    stalled = final_pair[1].model_copy(update={"session_id": str(uuid4()), "is_final_segment": False})
+    timeout_result = docker("run", "--rm", "--no-deps", "-T", "spark", "python3.11", "-c", TIMEOUT_PROBE,
+                            json.dumps([item.model_dump(mode="json") for item in [*final_pair, stalled]]),
+                            capture_output=True, text=True)
+    assert "TIMEOUT_PROBE_OK" in timeout_result.stdout, timeout_result.stderr
+    print(f"Verified v2 fan-out, ordered joins, final sentinels, FK-safe sinks, RocksDB recovery: {project}")
