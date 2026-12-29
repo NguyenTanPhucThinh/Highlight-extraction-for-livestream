@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import inspect
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -75,8 +76,38 @@ def _build_net(torch: Any) -> Any:
             events: Any,
             missing_flags: Any,
         ) -> Any:
-            logits = self.core([vision, speech, audio, comment, events], missing_flags)
-            return torch.sigmoid(logits)
+            xs = [vision, speech, audio, comment, events]
+            if not hasattr(self.core.tr, "layers"):
+                return torch.sigmoid(self.core(xs, missing_flags))
+
+            import torch.nn.functional as f_nn
+            encoded = [encoder(tensor) for encoder, tensor in zip(self.core.enc, xs, strict=True)]
+            flags_f = missing_flags.float()
+            h = self.core.fuse(torch.cat(encoded + [flags_f], -1)) + self.core.pos[: flags_f.shape[1]]
+            batch_size, seq_len = h.shape[0], h.shape[1]
+            n_heads = 4
+            head_dim = HIDDEN_DIM // n_heads
+            scale = 1.0 / math.sqrt(head_dim)
+            mask = self.core._causal_mask[:seq_len, :seq_len].unsqueeze(0).unsqueeze(0)
+
+            for layer in self.core.tr.layers:
+                x_norm = layer.norm1(h)
+                mha = layer.self_attn
+                qkv = f_nn.linear(x_norm, mha.in_proj_weight, mha.in_proj_bias)
+                q, k, v = qkv.chunk(3, dim=-1)
+                q = q.reshape(batch_size, seq_len, n_heads, head_dim).transpose(1, 2)
+                k = k.reshape(batch_size, seq_len, n_heads, head_dim).transpose(1, 2)
+                v = v.reshape(batch_size, seq_len, n_heads, head_dim).transpose(1, 2)
+                attn_scores = torch.matmul(q, k.transpose(-2, -1)) * scale
+                attn_scores = attn_scores.masked_fill(mask, float("-inf"))
+                attn_probs = f_nn.softmax(attn_scores, dim=-1)
+                attn_out = torch.matmul(attn_probs, v).transpose(1, 2).reshape(batch_size, seq_len, HIDDEN_DIM)
+                h = h + mha.out_proj(attn_out)
+                h = h + layer.linear2(f_nn.relu(layer.linear1(layer.norm2(h))))
+
+            if getattr(self.core.tr, "norm", None) is not None:
+                h = self.core.tr.norm(h)
+            return torch.sigmoid(self.core.head(h).squeeze(-1))
 
     return Net, ExportNet
 
@@ -98,7 +129,7 @@ def _sample_inputs(batch: int, seq_len: int, seed: int) -> dict[str, np.ndarray]
 
 def _verify_parity(
     torch: Any,
-    export_net: Any,
+    net: Any,
     onnx_path: Path,
     *,
     atol: float = 1e-4,
@@ -109,9 +140,10 @@ def _verify_parity(
     max_diff = 0.0
     for idx, seq_len in enumerate((CTX_FRAMES, 4)):
         feed = _sample_inputs(batch=2, seq_len=seq_len, seed=100 + idx)
-        torch_args = [torch.from_numpy(feed[name]) for name in (*BRANCHES, "missing_flags")]
+        xs = [torch.from_numpy(feed[name]) for name in BRANCHES]
+        flags = torch.from_numpy(feed["missing_flags"])
         with torch.no_grad():
-            pt_out = export_net(*torch_args).detach().cpu().numpy()
+            pt_out = torch.sigmoid(net(xs, flags)).detach().cpu().numpy()
         ort_out = np.asarray(session.run(None, feed)[0], dtype=np.float32)
         if pt_out.shape != ort_out.shape:
             raise RuntimeError(f"ONNX output shape {ort_out.shape} != PyTorch shape {pt_out.shape} for T={seq_len}")
@@ -149,7 +181,7 @@ def export_checkpoint(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     onnx_path = out_dir / "model2.onnx"
-    dummy_np = _sample_inputs(batch=1, seq_len=CTX_FRAMES, seed=0)
+    dummy_np = _sample_inputs(batch=2, seq_len=CTX_FRAMES, seed=0)
     dummy_args = tuple(torch.from_numpy(dummy_np[name]) for name in (*BRANCHES, "missing_flags"))
     input_names = [*BRANCHES, "missing_flags"]
     output_names = ["scores"]
@@ -169,7 +201,7 @@ def export_checkpoint(
         torch.onnx.export(export_net, dummy_args, str(onnx_path), **export_kwargs)
 
     if not skip_verify:
-        _verify_parity(torch, export_net, onnx_path)
+        _verify_parity(torch, net, onnx_path)
 
     artifact_sha256 = hashlib.sha256(onnx_path.read_bytes()).hexdigest()
     config = {
