@@ -18,7 +18,6 @@ from serving.common.events import FramesReadyEvent, HighlightSeedEvent, Highligh
 from serving.common.storage import create_s3_client, parse_s3_uri
 from serving.common.stt import TranscriptSegment
 from serving.model_service.encoders import read_object
-
 from serving.spark.interval_decoder import (
     PipelineConfig,
     SeedStatusUpdate,
