@@ -92,7 +92,10 @@ with TemporaryDirectory() as directory:
                 raise RuntimeError(str(query.exception()))
             sleep(0.5)
         else:
-            raise AssertionError('processing-time join and completed/stalled TTLs did not all fire')
+            raise AssertionError(
+                f'processing-time join and completed/stalled TTLs did not all fire: '
+                f'observed={sorted(observed)} operators={operators} batch={progress.get("batchId")}'
+            )
     finally:
         query.stop()
 spark.stop()
@@ -505,8 +508,11 @@ def test_v2_fanout_rocksdb_checkpoint_sinks_and_processing_time_timeouts(tmp_pat
     stalled = final_pair[1].model_copy(update={"session_id": str(uuid4()), "is_final_segment": False})
     timeout_result = docker("run", "--rm", "--no-deps", "-T", "spark", "python3.11", "-c", TIMEOUT_PROBE,
                             json.dumps([item.model_dump(mode="json") for item in [*final_pair, stalled]]),
-                            capture_output=True, text=True)
-    assert "TIMEOUT_PROBE_OK" in timeout_result.stdout, timeout_result.stderr
+                            capture_output=True, text=True, check=False)
+    assert timeout_result.returncode == 0 and "TIMEOUT_PROBE_OK" in timeout_result.stdout, (
+        f"timeout probe rc={timeout_result.returncode}\n"
+        f"STDOUT:\n{timeout_result.stdout}\nSTDERR:\n{timeout_result.stderr}"
+    )
 
     # F1 crash-window failure-injection probe: crash after fixed-fallback commit/publish,
     # flip model expansion head from fixed -> learned, replay from Batch 0 checkpoint,
