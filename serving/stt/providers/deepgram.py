@@ -25,17 +25,18 @@ def _words(items: list[dict[str, Any]]) -> list[TranscriptWord]:
 
 
 class DeepgramSTTProvider:
-    """Transcribe Vietnamese audio using Deepgram Nova-2."""
+    """Transcribe Vietnamese audio using Deepgram."""
 
     name = "deepgram"
 
     def __init__(
-        self, api_key: str, *, timeout_sec: float = 60.0, client: httpx.Client | None = None,
-        transport: httpx.BaseTransport | None = None,
+        self, api_key: str, *, model: str = "nova-3", timeout_sec: float = 60.0,
+        client: httpx.Client | None = None, transport: httpx.BaseTransport | None = None,
     ) -> None:
         if not api_key.strip():
             raise STTConfigurationError("DEEPGRAM_API_KEY is required", provider=self.name)
         self._api_key = api_key
+        self._model = model.strip() or "nova-3"
         self._timeout_sec = timeout_sec
         self._client = client or httpx.Client(transport=transport)
 
@@ -45,7 +46,7 @@ class DeepgramSTTProvider:
         duration = require_chunk_duration(request.audio_bytes, self.name)
         payload = post_json(
             self._client, "https://api.deepgram.com/v1/listen", self.name, timeout=self._timeout_sec,
-            params={"model": "nova-2", "language": "vi", "punctuate": "true", "utterances": "true",
+            params={"model": self._model, "language": request.language, "punctuate": "true", "utterances": "true",
                     "smart_format": "true"},
             headers={"Authorization": f"Token {self._api_key}", "Content-Type": request.mime_type},
             content=request.audio_bytes,
@@ -65,5 +66,6 @@ class DeepgramSTTProvider:
                 segments = group_words_into_segments(words, duration=duration)
         except (KeyError, TypeError, ValueError, AttributeError):
             raise STTError("deepgram returned invalid timestamps", provider=self.name) from None
-        return STTResponse(provider=self.name, language="vi", latency_ms=int((perf_counter() - started) * 1000),
+        return STTResponse(provider=self.name, language=request.language,
+                           latency_ms=int((perf_counter() - started) * 1000),
                            segments=segments)

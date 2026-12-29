@@ -1,8 +1,9 @@
 # ADR-008: Presigned S3 Direct Upload Control Plane and Alignment Clarifications
 
-> **Status:** Accepted
+> **Status:** Superseded by [ADR-009](009-auto-monitored-tiktok-live-and-replay-ingestion.md)
 > **Date:** 2026-12-13
 > **Updates:** Upload flow in [ADR-002](002-recorded-multi-video-parallel-ingest.md) and [ADR-006](006-open-single-workspace-web-ui.md)
+> **Note:** Direct browser video upload is removed in favor of automated TikTok Live channel monitoring and Live Replay ingestion in `serving/collector/`.
 
 ---
 

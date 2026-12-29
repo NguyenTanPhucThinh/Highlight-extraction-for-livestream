@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise a running serving stack from direct upload through playable clips."""
+"""Exercise a running v2 serving stack from deterministic Live Replay through 2-phase VLM clips."""
 
 from __future__ import annotations
 
@@ -24,14 +24,26 @@ import httpx
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from serving.api.schemas import DetailedHealthResponse, JobDetail, TelemetrySummaryResponse, UploadInitResponse
+from serving.api.schemas import (
+    DetailedHealthResponse,
+    ReplayLaunchResponse,
+    SessionDetail,
+    TelemetrySummaryResponse,
+)
+from serving.common.db import PIPELINE_METRIC_STAGES
 
-STAGES = ("ingest_chunk", "spark_microbatch", "clip_cut", "end_to_end")
-LIVE_EVENTS = {"job.progress", "job.clips_updated", "job.completed"}
+STAGES = PIPELINE_METRIC_STAGES
+LIVE_EVENTS = {
+    "session.progress",
+    "session.seed_detected",
+    "session.clip_cut",
+    "session.clip_enriched",
+    "session.completed",
+}
 
 
 class SmokeError(RuntimeError):
-    """A smoke assertion failed without including credentials or signed URLs."""
+    """A smoke assertion failed without exposing credentials or host internals."""
 
 
 @dataclass(frozen=True)
@@ -39,13 +51,16 @@ class SmokeConfig:
     api_url: str
     model_url: str
     web_url: str | None
-    video_path: Path
+    replay_source_path: str
+    replay_speed: str = "max"
     health_timeout_sec: float = 180.0
-    job_timeout_sec: float = 300.0
+    session_timeout_sec: float = 300.0
     poll_interval_sec: float = 2.0
 
     def __post_init__(self) -> None:
-        for value in (self.health_timeout_sec, self.job_timeout_sec, self.poll_interval_sec):
+        if not self.replay_source_path.strip():
+            raise ValueError("replay_source_path must not be empty")
+        for value in (self.health_timeout_sec, self.session_timeout_sec, self.poll_interval_sec):
             if not math.isfinite(value) or value <= 0:
                 raise ValueError("Timeouts and poll interval must be positive finite numbers")
 
@@ -75,15 +90,19 @@ def probe_clip_mp4(clip_path: Path) -> dict[str, Any]:
     """Require a positive-duration MP4 with video frames that decode without errors."""
     try:
         result = subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", "V", "-count_frames",
-             "-show_format", "-show_streams", "-of", "json", str(clip_path)],
+            [
+                "ffprobe", "-v", "error", "-select_streams", "V", "-count_frames",
+                "-show_format", "-show_streams", "-of", "json", str(clip_path),
+            ],
             capture_output=True, text=True, check=True, timeout=30,
         )
         probe = json.loads(result.stdout)
         duration = float(probe["format"]["duration"])
         if (
-            result.stderr.strip() or "mp4" not in probe["format"]["format_name"].split(",")
-            or not math.isfinite(duration) or duration <= 0
+            result.stderr.strip()
+            or "mp4" not in probe["format"]["format_name"].split(",")
+            or not math.isfinite(duration)
+            or duration <= 0
             or not any(
                 stream.get("codec_type") == "video" and int(stream.get("nb_read_frames", 0)) > 0
                 for stream in probe["streams"]
@@ -96,15 +115,18 @@ def probe_clip_mp4(clip_path: Path) -> dict[str, Any]:
 
 
 def check_health(payload: dict[str, Any]) -> None:
+    """Require healthy API dependencies and all three model-service components."""
     health = DetailedHealthResponse.model_validate(payload)
+    required = ("postgres", "minio", "kafka", "model_service", "encoder", "model2", "expansion")
     if health.status != "ok" or any(
         name not in health.dependencies or health.dependencies[name].status != "ok"
-        for name in ("postgres", "minio", "kafka", "model_service")
+        for name in required
     ):
         raise SmokeError("API dependencies are not healthy")
 
 
 def check_telemetry(payload: dict[str, Any], baseline_counts: dict[str, int]) -> None:
+    """Verify all 10 SE363 telemetry stages are finite and advanced over baseline."""
     telemetry = TelemetrySummaryResponse.model_validate(payload)
     for stage in STAGES:
         stats = telemetry.stage_latency_ms.get(stage)
@@ -118,9 +140,11 @@ def check_telemetry(payload: dict[str, Any], baseline_counts: dict[str, int]) ->
 
 
 def check_range(response: httpx.Response, file_size: int) -> None:
+    """Verify HTTP 206 partial-content response headers and byte length."""
     end = min(1023, file_size - 1)
     if (
-        response.status_code != 206 or response.headers.get("accept-ranges") != "bytes"
+        response.status_code != 206
+        or response.headers.get("accept-ranges") != "bytes"
         or response.headers.get("content-range") != f"bytes 0-{end}/{file_size}"
         or len(response.content) != end + 1
     ):
@@ -158,12 +182,17 @@ async def _wait_healthy(client: httpx.AsyncClient, config: SmokeConfig) -> None:
 
 
 async def _collect_events(
-    client: httpx.AsyncClient, api_url: str, job_id: str,
-    connected: asyncio.Event, events: list[str], completed: asyncio.Event,
+    client: httpx.AsyncClient,
+    api_url: str,
+    session_id_holder: list[str],
+    connected: asyncio.Event,
+    events: list[str],
+    completed: asyncio.Event,
 ) -> None:
-    async with client.stream("GET", f"{api_url}/api/v1/jobs/stream", timeout=None) as response:
+    async with client.stream("GET", f"{api_url}/api/v1/sessions/stream", timeout=None) as response:
         if response.status_code != 200 or not response.headers.get("content-type", "").startswith("text/event-stream"):
-            raise SmokeError("Jobs SSE subscription failed")
+            raise SmokeError("Sessions SSE subscription failed")
+
         async def lines() -> AsyncIterator[str]:
             async for line in response.aiter_lines():
                 if line == ": connected":
@@ -171,60 +200,51 @@ async def _collect_events(
                 yield line
 
         async for event, payload in parse_sse(lines()):
-            if payload.get("job_id") == job_id:
-                if event == "job.failed":
-                    raise SmokeError("Uploaded job failed according to SSE")
+            if session_id_holder and payload.get("session_id") == session_id_holder[0]:
+                if event == "session.failed":
+                    raise SmokeError("Replay session failed according to SSE")
                 if event in LIVE_EVENTS:
                     events.append(event)
-                if event == "job.completed":
+                if event == "session.completed":
                     completed.set()
-    raise SmokeError("Jobs SSE stream closed before verification finished")
+    raise SmokeError("Sessions SSE stream closed before verification finished")
 
 
-async def _wait_job(
-    client: httpx.AsyncClient, config: SmokeConfig, job_id: str, collector: asyncio.Task[None],
-) -> JobDetail:
+async def _wait_session(
+    client: httpx.AsyncClient, config: SmokeConfig, session_id: str, collector: asyncio.Task[None],
+) -> SessionDetail:
     while True:
         if collector.done():
             await collector
-        job = JobDetail.model_validate((await _request(client, "GET", f"{config.api_url}/api/v1/jobs/{job_id}")).json())
-        if job.status == "FAILED":
-            raise SmokeError("Uploaded job reached FAILED")
-        if job.status == "READY":
-            if not job.highlights or not any(highlight.clip for highlight in job.highlights):
-                raise SmokeError("READY job has no highlights with clips")
-            return job
+        session = SessionDetail.model_validate(
+            (await _request(client, "GET", f"{config.api_url}/api/v1/sessions/{session_id}")).json(),
+        )
+        if session.status == "FAILED":
+            raise SmokeError("Replay session reached FAILED")
+        if session.status in {"READY", "PARTIAL"}:
+            clips = [h.clip for h in session.highlights if h.clip is not None]
+            if not session.highlights or not clips:
+                raise SmokeError("Completed session has no highlights with clips")
+            if all(c.cut_status == "READY" and c.vlm_status == "READY" for c in clips):
+                return session
         await asyncio.sleep(config.poll_interval_sec)
 
 
 async def _run_smoke(config: SmokeConfig) -> dict[str, Any]:
-    if not config.video_path.is_file() or config.video_path.stat().st_size == 0:
-        raise SmokeError("Provide an existing non-empty MP4 video")
     async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
         await _wait_healthy(client, config)
         telemetry_url = f"{config.api_url}/api/v1/telemetry/summary"
         baseline = TelemetrySummaryResponse.model_validate((await _request(client, "GET", telemetry_url)).json())
         baseline_counts = {stage: stats.count for stage, stats in baseline.stage_latency_ms.items()}
-        upload = UploadInitResponse.model_validate((await _request(
-            client, "POST", f"{config.api_url}/api/v1/uploads/init", json={
-                "source_filename": config.video_path.name, "content_type": "video/mp4",
-                "file_size_bytes": config.video_path.stat().st_size,
-            },
-        )).json())
 
-        async def video_bytes() -> AsyncIterator[bytes]:
-            with config.video_path.open("rb") as source:
-                while block := source.read(1024 * 1024):
-                    yield block
-
-        headers = {**upload.required_headers, "Content-Length": str(config.video_path.stat().st_size)}
-        await _request(client, upload.method, upload.upload_url, content=video_bytes(), headers=headers)
-        job_id = str(upload.job_id)
         connected, completed = asyncio.Event(), asyncio.Event()
         events: list[str] = []
-        collector = asyncio.create_task(_collect_events(client, config.api_url, job_id, connected, events, completed))
+        session_id_holder: list[str] = []
+        collector = asyncio.create_task(
+            _collect_events(client, config.api_url, session_id_holder, connected, events, completed),
+        )
         try:
-            async with asyncio.timeout(config.job_timeout_sec):
+            async with asyncio.timeout(config.session_timeout_sec):
                 connection = asyncio.create_task(connected.wait())
                 try:
                     await asyncio.wait((collector, connection), return_when=asyncio.FIRST_COMPLETED)
@@ -234,30 +254,44 @@ async def _run_smoke(config: SmokeConfig) -> dict[str, Any]:
                     connection.cancel()
                     with suppress(asyncio.CancelledError):
                         await connection
-                await _request(client, "POST", f"{config.api_url}/api/v1/uploads/{job_id}/complete",
-                               json={"source_filename": config.video_path.name})
-                job = await _wait_job(client, config, job_id, collector)
+
+                launch = ReplayLaunchResponse.model_validate((await _request(
+                    client,
+                    "POST",
+                    f"{config.api_url}/api/v1/sessions/replay",
+                    json={"source_path": config.replay_source_path, "speed": config.replay_speed},
+                )).json())
+                session_id = str(launch.session_id)
+                session_id_holder.append(session_id)
+
+                session = await _wait_session(client, config, session_id, collector)
                 while not completed.is_set():
                     if collector.done():
                         await collector
                     await asyncio.sleep(config.poll_interval_sec)
         except TimeoutError:
-            raise SmokeError("Job or live SSE completion exceeded the job deadline") from None
+            raise SmokeError("Replay session or SSE completion exceeded the timeout deadline") from None
         finally:
             collector.cancel()
             with suppress(asyncio.CancelledError):
                 await collector
-        clips = [highlight.clip for highlight in job.highlights if highlight.clip is not None]
+
+        clips = [highlight.clip for highlight in session.highlights if highlight.clip is not None]
         with TemporaryDirectory(prefix="highlight-smoke-") as temporary:
             for clip in clips:
+                if clip.cut_status != "READY" or clip.file_size_bytes is None:
+                    raise SmokeError("Smoke clip did not reach READY cut_status")
                 base = f"{config.api_url}/api/v1/clips/{clip.clip_id}"
                 partial = await _request(client, "GET", f"{base}/stream", headers={"Range": "bytes=0-1023"})
                 check_range(partial, clip.file_size_bytes)
                 download = await _request(client, "GET", f"{base}/download")
                 if (
-                    download.status_code != 200 or len(download.content) != clip.file_size_bytes
-                    or not re.fullmatch(r'attachment; filename="[^"/]+\.mp4"',
-                                        download.headers.get("content-disposition", ""))
+                    download.status_code != 200
+                    or len(download.content) != clip.file_size_bytes
+                    or not re.fullmatch(
+                        r'attachment; filename="[^"/]+\.mp4"',
+                        download.headers.get("content-disposition", ""),
+                    )
                 ):
                     raise SmokeError("Clip download has invalid size or MP4 attachment headers")
                 destination = Path(temporary) / f"{clip.clip_id}.mp4"
@@ -265,6 +299,11 @@ async def _run_smoke(config: SmokeConfig) -> dict[str, Any]:
                 probe_clip_mp4(destination)
                 if partial.content != download.content[:len(partial.content)]:
                     raise SmokeError("Clip Range response bytes do not match the download")
+                if clip.product and clip.product.image_url:
+                    image = await _request(client, "GET", f"{config.api_url}{clip.product.image_url}")
+                    if not image.headers.get("content-type", "").startswith("image/jpeg") or not image.content:
+                        raise SmokeError("Clip product image proxy returned invalid JPEG payload")
+
         last_telemetry_error = "Telemetry did not respond"
         try:
             async with asyncio.timeout(config.health_timeout_sec):
@@ -278,16 +317,25 @@ async def _run_smoke(config: SmokeConfig) -> dict[str, Any]:
                         await asyncio.sleep(config.poll_interval_sec)
         except TimeoutError:
             raise SmokeError(f"{last_telemetry_error} before the telemetry deadline") from None
+
         if config.web_url:
-            for route in ("/", f"/jobs/{job_id}", "/telemetry"):
+            for route in ("/", f"/sessions/{session_id}", "/telemetry"):
                 if (await _request(client, "GET", f"{config.web_url}{route}")).status_code != 200:
                     raise SmokeError("Web route did not return HTTP 200")
-        return {"job_id": job_id, "status": job.status, "highlight_count": len(job.highlights),
-                "clip_count": len(clips), "sse_events": events, "stage_latency_ms": telemetry["stage_latency_ms"]}
+
+        return {
+            "session_id": session_id,
+            "status": session.status,
+            "seed_count": len(session.seeds),
+            "highlight_count": len(session.highlights),
+            "clip_count": len(clips),
+            "sse_events": events,
+            "stage_latency_ms": telemetry["stage_latency_ms"],
+        }
 
 
 def run_smoke(config: SmokeConfig) -> dict[str, Any]:
-    """Verify an isolated stack where no other uploads can advance workspace telemetry."""
+    """Verify an isolated running v2 stack via Live Replay and 2-phase SSE."""
     try:
         return asyncio.run(_run_smoke(config))
     except (httpx.HTTPError, ValueError, TimeoutError):
@@ -299,17 +347,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--api-url", default=os.getenv("E2E_API_URL", "http://localhost:8000"))
     parser.add_argument("--model-url", default=os.getenv("E2E_MODEL_URL", "http://localhost:8001"))
     parser.add_argument("--web-url", default=os.getenv("E2E_WEB_URL", "http://localhost:5173"))
-    parser.add_argument("--video-path", type=Path, default=os.getenv("E2E_VIDEO_PATH"))
+    parser.add_argument("--source-path", default=os.getenv("E2E_REPLAY_SOURCE"))
+    parser.add_argument("--speed", default=os.getenv("E2E_REPLAY_SPEED", "max"))
     parser.add_argument("--health-timeout-sec", type=float, default=180.0)
-    parser.add_argument("--job-timeout-sec", type=float, default=300.0)
+    parser.add_argument("--session-timeout-sec", type=float, default=300.0)
     parser.add_argument("--poll-interval-sec", type=float, default=2.0)
     args = parser.parse_args(argv)
-    if args.video_path is None:
-        parser.error("--video-path or E2E_VIDEO_PATH is required")
+    if not args.source_path:
+        parser.error("--source-path or E2E_REPLAY_SOURCE is required")
     try:
-        config = SmokeConfig(args.api_url.rstrip("/"), args.model_url.rstrip("/"),
-                             args.web_url.rstrip("/") or None, args.video_path,
-                             args.health_timeout_sec, args.job_timeout_sec, args.poll_interval_sec)
+        config = SmokeConfig(
+            args.api_url.rstrip("/"),
+            args.model_url.rstrip("/"),
+            args.web_url.rstrip("/") or None,
+            args.source_path,
+            args.speed,
+            args.health_timeout_sec,
+            args.session_timeout_sec,
+            args.poll_interval_sec,
+        )
         print(json.dumps(run_smoke(config), indent=2))
     except (SmokeError, ValueError) as error:
         print(f"Smoke verification failed: {error}", file=sys.stderr)

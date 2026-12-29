@@ -1,63 +1,35 @@
-# Feature Specification: Commercial STT Adapters & Served AI Model Service
+# Feature Specification: STT, Feature Encoder, `model2`, `O(1)` Expansion & VLM Adapters
 
-> **Status:** Approved
-> **Target Modules:** `serving/stt/` + `serving/model_service/`
+> **Status:** Approved Target Spec (Pending Code Refactor - Phase 3)
+> **Target Modules:** `serving/stt/` + `serving/model_service/` + `serving/vlm_worker/providers/`
 > **Related Contracts:** [`stt-provider-contract.md`](../../contracts/stt-provider-contract.md), [`model-inference-contract.md`](../../contracts/model-inference-contract.md)
 
 ---
 
 ## 1. Goal & Scope
 
-### Primary Goal
-Provide a clean, resilient adapter layer for third-party Vietnamese commercial STT services (`Deepgram`, `Google Cloud STT`, `Azure Speech`, `Mock`) alongside a standalone HTTP `model-service` serving predictions from the self-trained highlight classifier.
+Provide pluggable Vietnamese STT (with mandatory shared hallucination filter), the single-container Served AI `model-service` (`/v1/encode`, `/v1/model2/predict`, `/v1/expand`), and pluggable `VLMProvider` adapters for async Pipeline 3 enrichment.
 
 ### In-Scope
-- [x] `STTProvider` protocol and provider factory (`serving/stt/factory.py`) driven by `STT_PROVIDER`.
-- [x] Retry/backoff HTTP handling for commercial STT providers plus word-to-sentence segment grouping.
-- [x] Deterministic `MockSTTProvider` supporting CI, unit tests, and zero-cost Docker verification.
-- [x] `serving/model_service/` FastAPI app loading `MODEL_ARTIFACT_URI` (or deterministic keyword/heuristic mock predictor when `MODEL_INFERENCE_MODE=mock`), exposing `POST /v1/predict` and `GET /health`.
+- [ ] `STTProvider` (`deepgram`, `google`, `azure`, `mock`) aligned with `training/` STT choice + shared **STT Hallucination Filter** (repetitive loops, music hallucinations, promo boilerplate).
+- [x] `serving/model_service/` endpoints:
+  - `GET /health` (independent status for `encoder`, `model2`, `expansion`; HTTP `503` on bad manifest/`text_encoder`/`expansion_head.json`)
+  - `POST /v1/encode` (single-pass SigLIP `siglip-base-patch16-224` averaged across `IMAGES_PER_FRAME` samples into raw finite `float16[768]` + pure-NumPy 7-dim acoustic stats stripping `audio_overlap_sec` + optional MinIO-only PhoBERT comment embeddings writing 8-column `features/<session_id>/frames_<from>_<to>.parquet`, plus deterministic mock mode)
+  - `POST /v1/encode-text` (PhoBERT `[CLS]` speech text encoder writing immutable `features/<session_id>/speech_<from>_<to>.parquet`)
+  - `POST /v1/model2/predict` (Pipeline 1 batched causal `CTX=12` 5-branch highlight detector with missing-modality flags, `context_frames`, and backward-compatible mock/legacy mode)
+  - `POST /v1/expand` (Pipeline 2 `O(1)` 6-feature expansion using `HUONG_DAN.md` math + `total_frames` + pruned local-vocab `running_df_counts` + `expansion_head.json` + `[-60s, +120s]` fallback)
+- [ ] `VLMProvider` protocol (`mock`, `gemini`, `openai_compatible`) isolated under `serving/vlm_worker/providers/`, accepting `active_shopping_snapshot_at_start` alongside in-clip shopping events.
 
 ### Out-of-Scope
-- Training loops, dataset labeling, or PhoWhisper fine-tuning (handled externally in `training/`).
+- Training loops or importing `training/` internals.
+- Running VLM synchronously inside `model-service` or Spark.
 
 ---
 
-## 2. Data & Control Flow
+## 2. Invariants & Acceptance Criteria
 
-```mermaid
-flowchart LR
-    Spark["Spark UDF / Caller"] -->|"STTRequest (audio bytes, vi)"| Factory["STTProvider Factory"]
-    Factory -->|"STT_PROVIDER=deepgram"| DG["Deepgram Provider"]
-    Factory -->|"STT_PROVIDER=google"| GC["Google Cloud STT Provider"]
-    Factory -->|"STT_PROVIDER=azure"| AZ["Azure Speech Provider"]
-    Factory -->|"STT_PROVIDER=mock"| MK["MockSTTProvider"]
-
-    Spark -->|"POST /v1/predict (window)"| MS["model-service FastAPI"]
-    MS -->|"MODEL_INFERENCE_MODE=http (PyTorch/ONNX)"| PT["Loaded Self-Trained Predictor (model.pt / model.onnx)"]
-    MS -->|"MODEL_INFERENCE_MODE=mock"| MP["Deterministic Mock Predictor"]
-```
-
----
-
-## 3. Invariants & Edge Cases
-
-- **SDK Isolation:** Vendor SDK imports are strictly isolated inside `serving/stt/providers/`.
-- **Rate-Limit Resilience:** `429 Too Many Requests` respects `Retry-After` headers when present and uses bounded exponential backoff + jitter otherwise.
-- **Model Startup Readiness:** `GET /health` returns HTTP `503` if `MODEL_INFERENCE_MODE=http` and the PyTorch (`model.pt`) or ONNX (`model.onnx`) artifact fails to load, preventing Spark from routing batches to an uninitialized service.
-- **Tokenizer Encapsulation:** Any Vietnamese word segmentation required by the trained checkpoint runs inside `serving/model_service/` per `config.json`.
-
----
-
-## 4. Acceptance Criteria (Gherkin)
-
-```gherkin
-Scenario: Transcribe Vietnamese audio chunk via configured provider
-  Given STT_PROVIDER=deepgram and a valid 16 kHz mono FLAC chunk
-  When STTProvider.transcribe() is called
-  Then it returns chunk-local segments with non-overlapping start_sec < end_sec and Vietnamese text
-
-Scenario: Score sliding window via model-service
-  Given a running model-service container with MODEL_INFERENCE_MODE=mock
-  When Spark sends POST /v1/predict with 64 transcript segments
-  Then model-service returns 64 segment_scores in [0.0, 1.0] within 100ms
-```
+- **Single-Pass Encoding:** SigLIP runs **once per 5-second frame** in `/v1/encode`; `/v1/expand` and `serving/vlm_worker/` strictly reuse `features/<session_id>/frames_*.parquet`.
+- **Exact `O(1)` Equivalence:** Passing `running_img_mean`, explicit `total_frames`, and pruned local-vocab `running_df_counts` to `/v1/expand` produces identical `start_sec`/`end_sec` as full-session `HUONG_DAN.md` computation while keeping HTTP payloads compact.
+- **Safe Fallback:** `mode="fixed"`, `>20%` missing images (`<=20%` forward-fills previous vector), or `/v1/expand` errors return fixed `[-60s, +120s]`.
+- **Startup Validation:** Invalid `expansion_head.json` (wrong feature names, lengths, `std <= 0`, NaN/Inf) fails readiness with HTTP `503`.
+- **Provider Isolation:** Commercial STT SDKs stay inside `serving/stt/providers/`; VLM SDKs stay inside `serving/vlm_worker/providers/`.

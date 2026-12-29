@@ -1,244 +1,240 @@
-"""Spark driver for the checkpointed chunk-to-highlights stream."""
+"""RocksDB-backed v2 per-session Structured Streaming entrypoint."""
 
+from __future__ import annotations
+
+import io
 import json
 import logging
 import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, replace
-from math import isfinite
-from typing import TYPE_CHECKING, Any, Literal
+from time import monotonic
+from typing import Any
+
+import pyarrow.parquet as pq
 
 from serving.common.config import Settings, get_settings
-from serving.common.inference import HighlightPredictor, PredictRequest, PredictResponse
-from serving.spark.interval_decoder import CHUNK_OVERLAP_ERROR_CODE, ChunkGeometryError, DecoderConfig, JobStreamState
-from serving.spark.model_client import worker_model_client
-from serving.spark.sinks import SparkSinkWriter
-from serving.spark.stt_udf import make_stt_pandas_udf
-from serving.spark.transcript_merger import ChunkTranscript, GlobalTranscriptSegment
+from serving.common.events import FramesReadyEvent, HighlightSeedEvent, HighlightsReadyEvent, PipelineDlqEvent
+from serving.common.storage import create_s3_client, parse_s3_uri
+from serving.common.stt import TranscriptSegment
+from serving.model_service.encoders import read_object
+from serving.spark.interval_decoder import (
+    PipelineConfig,
+    SeedStatusUpdate,
+    SegmentFeaturePayload,
+    SessionStreamState,
+    StatefulStepOutput,
+    TimelineFrameRecord,
+)
+from serving.spark.model_client import worker_model_service_client
+from serving.spark.sinks import (
+    SparkSinkWriter,
+    load_resolved_seed_decision_from_engine,
+    process_stateful_microbatch,
+    worker_db_engine,
+)
 
-if TYPE_CHECKING:
-    from pyspark.sql import DataFrame, SparkSession
-
-LOGGER = logging.getLogger(__name__)
+ROCKSDB_STATE_STORE_PROVIDER = "org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider"
 
 
 @dataclass(frozen=True)
 class SparkRuntimeConfig:
-    deployment_mode: Literal["served_ai", "embedded_ai"] = "served_ai"
-    max_offsets_per_trigger: int = 12
-    stt_concurrency: int = 4
+    """Spark-only operational tuning, separate from stable shared Settings fields."""
+
+    deployment_mode: str = "served_ai"
+    max_offsets_per_trigger: int = 64
     starting_offsets: str = "earliest"
     model_timeout_sec: float = 30.0
     model_max_retries: int = 3
     completed_state_ttl_sec: int = 3600
     stalled_state_ttl_sec: int = 86400
-
-    def __post_init__(self) -> None:
-        if min(self.max_offsets_per_trigger, self.stt_concurrency) < 1:
-            raise ValueError("Spark offsets per trigger and STT concurrency must be positive")
-        if not isfinite(self.model_timeout_sec) or self.model_timeout_sec <= 0 or self.model_max_retries < 0:
-            raise ValueError("model timeout must be finite and positive and retries non-negative")
-        if not self.starting_offsets:
-            raise ValueError("Spark starting offsets cannot be empty")
-        if min(self.completed_state_ttl_sec, self.stalled_state_ttl_sec) < 1:
-            raise ValueError("Spark state TTLs must be positive")
+    segment_join_timeout_sec: int = 30
 
     @classmethod
-    def from_env(cls, env: Mapping[str, str] | None = None) -> "SparkRuntimeConfig":
-        values = os.environ if env is None else env
-        mode = values.get("DEPLOYMENT_MODE", "served_ai")
-        if mode not in ("served_ai", "embedded_ai"):
-            raise ValueError("DEPLOYMENT_MODE must be served_ai or embedded_ai")
-        return cls(
-            deployment_mode=mode,
-            max_offsets_per_trigger=int(values.get("SPARK_MAX_OFFSETS_PER_TRIGGER", "12")),
-            stt_concurrency=int(values.get("SPARK_STT_CONCURRENCY", "4")),
-            starting_offsets=values.get("SPARK_STARTING_OFFSETS", "earliest"),
-            model_timeout_sec=float(values.get("MODEL_REQUEST_TIMEOUT_SEC", "30")),
-            model_max_retries=int(values.get("MODEL_MAX_RETRIES", "3")),
-            completed_state_ttl_sec=int(values.get("SPARK_COMPLETED_STATE_TTL_SEC", "3600")),
-            stalled_state_ttl_sec=int(values.get("SPARK_STALLED_STATE_TTL_SEC", "86400")),
+    def from_env(cls, settings: Settings | None = None) -> SparkRuntimeConfig:
+        """Honor tuning overrides while retaining typed shared TTL defaults."""
+        settings = settings or get_settings()
+        runtime = cls(
+            deployment_mode=os.getenv("DEPLOYMENT_MODE", "served_ai"),
+            max_offsets_per_trigger=int(os.getenv("SPARK_MAX_OFFSETS_PER_TRIGGER", "64")),
+            starting_offsets=os.getenv("SPARK_STARTING_OFFSETS", "earliest"),
+            model_timeout_sec=float(os.getenv("MODEL_REQUEST_TIMEOUT_SEC", "30")),
+            model_max_retries=int(os.getenv("MODEL_MAX_RETRIES", "3")),
+            completed_state_ttl_sec=int(os.getenv("SPARK_COMPLETED_STATE_TTL_SEC",
+                                                str(settings.spark_completed_state_ttl_sec))),
+            stalled_state_ttl_sec=int(os.getenv(
+                "SPARK_STALLED_STATE_TTL_SEC", str(settings.spark_stalled_state_ttl_sec),
+            )),
+            segment_join_timeout_sec=int(os.getenv("SEGMENT_JOIN_TIMEOUT_SEC", str(settings.segment_join_timeout_sec))),
         )
+        if (runtime.deployment_mode not in {"served_ai", "embedded_ai"}
+                or runtime.max_offsets_per_trigger <= 0 or runtime.model_timeout_sec <= 0
+                or runtime.model_max_retries < 0 or runtime.completed_state_ttl_sec < 0
+                or runtime.stalled_state_ttl_sec < 0 or runtime.segment_join_timeout_sec <= 0):
+            raise ValueError("invalid Spark runtime configuration")
+        return runtime
 
 
 def build_spark_session(
     settings: Settings, runtime: SparkRuntimeConfig, *, master_override: str | None = None,
-) -> "SparkSession":
+) -> Any:
+    """Use the packaged offline connector and a checkpoint-consistent RocksDB store."""
     from pyspark.sql import SparkSession
 
     return (
-        SparkSession.builder.appName("livestream-highlights")
+        SparkSession.builder.appName("livestream-highlights-v2")
         .master(master_override or settings.spark_master_url)
         .config("spark.driver.memory", "512m")
         .config("spark.executor.memory", settings.spark_executor_memory)
         .config("spark.executor.cores", settings.spark_worker_cores)
         .config("spark.sql.shuffle.partitions", settings.spark_worker_cores)
         .config("spark.sql.execution.arrow.maxRecordsPerBatch", runtime.max_offsets_per_trigger)
+        .config("spark.sql.streaming.stateStore.providerClass", ROCKSDB_STATE_STORE_PROVIDER)
+        .config("spark.sql.streaming.stateStore.rocksdb.boundedMemoryUsage", "true")
+        .config("spark.sql.streaming.stateStore.rocksdb.maxMemoryUsageMB", "128")
         .getOrCreate()
     )
 
 
-@dataclass(frozen=True)
-class _LazyPredictor:
-    model_version: str
-    settings_json: str
-    runtime: SparkRuntimeConfig
+def _load_segment_features(
+    stt_event: FramesReadyEvent | None, encode_event: FramesReadyEvent | None, *, store: Any,
+) -> SegmentFeaturePayload:
+    transcripts = []
+    vectors = {}
+    audio_stats: dict[int, list[float]] = {}
+    has_comment: dict[int, bool] = {}
+    has_speech: dict[int, bool] = {}
+    if stt_event is not None and stt_event.status == "OK":
+        if stt_event.artifact_uri is not None:
+            content = read_object(store, *parse_s3_uri(stt_event.artifact_uri))
+            transcripts = [TranscriptSegment.model_validate_json(line) for line in content.splitlines() if line.strip()]
+        if stt_event.speech_artifact_uri is not None:
+            speech_table = pq.read_table(io.BytesIO(read_object(store, *parse_s3_uri(stt_event.speech_artifact_uri))))
+            for row in speech_table.to_pylist():
+                has_speech[int(row["frame_index"])] = bool(row.get("has_speech"))
+    if encode_event is not None and encode_event.status == "OK" and encode_event.artifact_uri is not None:
+        table = pq.read_table(io.BytesIO(read_object(store, *parse_s3_uri(encode_event.artifact_uri))))
+        flags = dict(zip(encode_event.frame_indices, encode_event.has_image_flags or [], strict=True))
+        cols = set(table.column_names)
+        for row in table.to_pylist():
+            index = row["frame_index"]
+            if index not in flags:
+                continue
+            present = bool(flags[index] and row["has_image"])
+            has_audio = bool(row["has_audio"]) if "has_audio" in cols else bool(row.get("audio_vector"))
+            image_vec = [float(v) for v in row["image_vector"]] if present and row["image_vector"] is not None else None
+            vectors[index] = (present, image_vec, has_audio)
+            if "audio_stats" in cols and row.get("audio_stats") is not None:
+                audio_stats[index] = [float(v) for v in row["audio_stats"]]
+            if "has_comment" in cols:
+                has_comment[index] = bool(row.get("has_comment"))
+    return SegmentFeaturePayload(
+        vectors,
+        transcripts,
+        audio_stats=audio_stats,
+        has_comment=has_comment,
+        has_speech=has_speech,
+    )
 
-    def predict_window(self, request: PredictRequest) -> PredictResponse:
-        return worker_model_client(
-            self.settings_json, self.runtime.deployment_mode, self.runtime.model_timeout_sec,
-            self.runtime.model_max_retries,
-        ).predict_window(request)
+
+def _encode_output(output: StatefulStepOutput) -> str:
+    return json.dumps(asdict(output), default=lambda value: value.model_dump(mode="json"), allow_nan=False)
 
 
-def _decode_chunk(value: str) -> ChunkTranscript:
-    data = json.loads(value)
-    segments = tuple(GlobalTranscriptSegment(**segment) for segment in data.pop("segments"))
-    return ChunkTranscript(**data, segments=segments)
+def _decode_output(payload: str) -> StatefulStepOutput:
+    values = json.loads(payload)
+    values["timeline_frames"] = [TimelineFrameRecord(**row) for row in values["timeline_frames"]]
+    values["seed_updates"] = [SeedStatusUpdate(**row) for row in values["seed_updates"]]
+    for name, model in (("seed_events", HighlightSeedEvent), ("highlights_ready_events", HighlightsReadyEvent),
+                        ("dlq_events", PipelineDlqEvent)):
+        values[name] = [model.model_validate(row) for row in values[name]]
+    return StatefulStepOutput(**values)
 
 
 def build_streaming_dataframe(
-    spark: "SparkSession", source_df: "DataFrame", settings: Settings, runtime: SparkRuntimeConfig,
-) -> "DataFrame":
+    spark: Any, settings: Settings, runtime: SparkRuntimeConfig, *, source_df: Any | None = None,
+) -> Any:
+    """Join both modalities by session and service processing-time join/TTL deadlines."""
     import pandas as pd
     from pyspark.sql import functions as sql
-    from pyspark.sql.streaming.state import GroupState, GroupStateTimeout
+    from pyspark.sql.streaming.state import GroupStateTimeout
 
-    config = DecoderConfig(
-        settings.model_window_segments, settings.model_window_stride, settings.model_confidence_threshold,
-        settings.clip_merge_gap_sec, settings.clip_min_duration_sec, settings.chunk_overlap_sec,
+    source = source_df if source_df is not None else (
+        spark.readStream.format("kafka")
+        .option("kafka.bootstrap.servers", settings.kafka_bootstrap_servers)
+        .option("subscribe", settings.kafka_topic_frames_ready)
+        .option("startingOffsets", runtime.starting_offsets)
+        .option("maxOffsetsPerTrigger", runtime.max_offsets_per_trigger)
+        .load()
     )
-    predictor: HighlightPredictor = _LazyPredictor(settings.model_version, settings.model_dump_json(), runtime)
-    transcribe = make_stt_pandas_udf(settings.model_dump(), runtime.stt_concurrency)
-    values = source_df.select(sql.col("value").cast("string").alias("value"))
-    transcripts = values.select(
-        sql.lower(sql.get_json_object("value", "$.job_id")).alias("job_id"),
-        transcribe(sql.col("value")).alias("transcript"),
-    )
+    values = source.select(sql.col("value").cast("string").alias("value"))
+    keyed = values.select(sql.get_json_object("value", "$.session_id").alias("session_id"), "value")
+    config = replace(PipelineConfig.from_settings(settings), segment_join_timeout_sec=runtime.segment_join_timeout_sec)
 
-    def update(_key: tuple[str | None], frames: Iterator[pd.DataFrame], group: GroupState) -> Iterator[pd.DataFrame]:
-        if group.hasTimedOut:
-            group.remove()
-            return
-        state = JobStreamState.from_json(group.get[0]) if group.exists else None
+    def update(key: tuple[str], batches: Iterator[pd.DataFrame], group: Any) -> Iterator[pd.DataFrame]:
         now_ms = group.getCurrentProcessingTimeMs()
-        if state is not None and 0 < state.expires_at_ms <= now_ms:
+        state = (SessionStreamState.from_json(group.get[0], config) if group.exists
+                 else SessionStreamState(key[0], config))
+        ttl_sec = runtime.completed_state_ttl_sec if state.is_finalized else runtime.stalled_state_ttl_sec
+        if group.hasTimedOut and now_ms >= state.last_activity_ms + ttl_sec * 1000:
             group.remove()
-            state = None
-        fresh: dict[int, ChunkTranscript] = {}
-        for frame in frames:
-            for value in frame["transcript"].dropna():
-                chunk = _decode_chunk(value)
-                if state is None:
-                    state = JobStreamState(job_id=chunk.job_id)
-                if (
-                    not state.complete and chunk.chunk_index >= state.next_chunk
-                    and chunk.chunk_index not in state.chunks
-                ):
-                    fresh.setdefault(chunk.chunk_index, chunk)
-        if state is None:
             return
-        if not fresh:
-            if state.expires_at_ms:
-                group.setTimeoutDuration(state.expires_at_ms - now_ms)
-            return
-        while True:
-            try:
-                batches = state.ingest_chunks(tuple(fresh.values()), predictor, config)
-                break
-            except ChunkGeometryError as error:
-                fresh[error.chunk.chunk_index] = replace(
-                    error.chunk, segments=(), failed=True,
-                    error_code=CHUNK_OVERLAP_ERROR_CODE, error_message=str(error),
-                )
-        output = [{"kind": "chunk", "payload": asdict(chunk)} for chunk in fresh.values()]
-        output.extend({"kind": "decoded", "payload": asdict(batch)} for batch in batches)
-        ttl_sec = runtime.completed_state_ttl_sec if state.complete else runtime.stalled_state_ttl_sec
-        state.expires_at_ms = now_ms + ttl_sec * 1000
+        events = [FramesReadyEvent.model_validate_json(value) for batch in batches for value in batch["value"]]
+        store = create_s3_client(settings)
+        try:
+            model_client = worker_model_service_client(
+                settings, deployment_mode=runtime.deployment_mode, timeout_sec=runtime.model_timeout_sec,
+                max_retries=runtime.model_max_retries,
+            )
+            output = state.process_events(
+                events, model_client=model_client,
+                feature_loader=lambda speech, encoded: _load_segment_features(speech, encoded, store=store),
+                now_ms=now_ms,
+                resolved_seed_lookup=lambda seed_id: load_resolved_seed_decision_from_engine(
+                    worker_db_engine(settings.postgres_dsn), key[0], seed_id,
+                ),
+            )
+        finally:
+            store.close()
         group.update((state.to_json(),))
-        group.setTimeoutDuration(ttl_sec * 1000)
-        yield pd.DataFrame({"record": [json.dumps(entry, ensure_ascii=False) for entry in output]})
+        group.setTimeoutDuration(state.next_timeout_ms(
+            now_ms, completed_ttl_sec=runtime.completed_state_ttl_sec, stalled_ttl_sec=runtime.stalled_state_ttl_sec,
+        ))
+        if output.timeline_frames or output.highlights_ready_events or output.dlq_events:
+            yield pd.DataFrame({"record": [_encode_output(output)]})
 
-    return transcripts.groupBy("job_id").applyInPandasWithState(
-        update, outputStructType="record string", stateStructType="state_json string",
-        outputMode="Append", timeoutConf=GroupStateTimeout.ProcessingTimeTimeout,
+    return keyed.groupBy("session_id").applyInPandasWithState(
+        update, outputStructType="record string", stateStructType="state_json string", outputMode="Append",
+        timeoutConf=GroupStateTimeout.ProcessingTimeTimeout,
     )
 
 
-def _offset_lag(progress: Mapping[str, Any]) -> int | None:
-    counts = []
-    for source in progress["sources"]:
-        latest, end = source.get("latestOffset"), source.get("endOffset")
-        if isinstance(latest, dict) and isinstance(end, dict):
-            counts.extend(
-                max(0, positions[partition] - offset)
-                for topic, offsets in end.items() if (positions := latest.get(topic)) is not None
-                for partition, offset in offsets.items() if partition in positions
-            )
-    return sum(counts) if counts else None
-
-
-def _progress_listener(writer: SparkSinkWriter) -> Any:
-    from pyspark.sql.streaming import StreamingQueryListener
-
-    class MicrobatchListener(StreamingQueryListener):
-        def onQueryStarted(self, event: Any) -> None:
-            LOGGER.info("Spark query started: %s", event.id)
-
-        def onQueryProgress(self, event: Any) -> None:
-            progress = json.loads(event.progress.json)
-            if progress["numInputRows"] == 0:
-                return
-            try:
-                writer.write_microbatch_metric(
-                    duration_ms=progress["durationMs"].get("triggerExecution", 0),
-                    items_processed=progress["numInputRows"], kafka_lag=_offset_lag(progress),
-                    batch_id=progress["batchId"],
-                )
-            except Exception as error:
-                LOGGER.error("Spark microbatch telemetry write failed: %s", type(error).__name__)
-
-        def onQueryIdle(self, event: Any) -> None:
-            pass
-
-        def onQueryTerminated(self, event: Any) -> None:
-            LOGGER.info("Spark query terminated: %s", event.id)
-
-    return MicrobatchListener()
-
-
-def run_streaming_job(settings: Settings | None = None, runtime: SparkRuntimeConfig | None = None) -> None:
+def run_streaming_job(settings: Settings | None = None) -> None:
+    """Run Pipeline 1 + 2; the independent Tier 0B worker has its own module entrypoint."""
     settings = settings or get_settings()
-    runtime = runtime or SparkRuntimeConfig.from_env()
+    runtime = SparkRuntimeConfig.from_env(settings)
     spark = build_spark_session(settings, runtime)
     writer = SparkSinkWriter(settings, deployment_mode=runtime.deployment_mode)
-    listener = _progress_listener(writer)
-    spark.streams.addListener(listener)
 
-    def write_batch(frame: "DataFrame", batch_id: int) -> None:
-        writer.write_batch(batch_id, [json.loads(row.record) for row in frame.collect()])
+    def write_batch(frame: Any, batch_id: int) -> None:
+        started = monotonic()
+        outputs = [_decode_output(row.record) for row in frame.toLocalIterator()]
+        process_stateful_microbatch(
+            outputs, sink=writer, batch_id=batch_id, duration_ms=max(0, int((monotonic() - started) * 1000)),
+        )
 
     try:
-        source = (
-            spark.readStream.format("kafka")
-            .option("kafka.bootstrap.servers", settings.kafka_bootstrap_servers)
-            .option("subscribe", settings.kafka_topic_audio_chunks)
-            .option("startingOffsets", runtime.starting_offsets)
-            .option("maxOffsetsPerTrigger", runtime.max_offsets_per_trigger)
-            .load()
-        )
         query = (
-            build_streaming_dataframe(spark, source, settings, runtime).writeStream
-            .foreachBatch(write_batch)
+            build_streaming_dataframe(spark, settings, runtime).writeStream.foreachBatch(write_batch)
             .option("checkpointLocation", settings.spark_checkpoint_dir)
-            .trigger(processingTime=settings.spark_trigger_interval)
-            .start()
+            .trigger(processingTime=settings.spark_trigger_interval).start()
         )
         query.awaitTermination()
     finally:
-        spark.streams.removeListener(listener)
         spark.stop()
-        writer.close()
+        writer.producer.flush(15)
+        writer.engine.dispose()
+        writer.s3_client.close()
 
 
 if __name__ == "__main__":

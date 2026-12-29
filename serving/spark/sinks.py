@@ -1,272 +1,370 @@
-"""Persist committed stream outputs and publish downstream claim-check events."""
+"""Transactional v2 persistence followed by acknowledged claim-check publication."""
 
-from collections import defaultdict
+from __future__ import annotations
+
+import io
+import json
 from collections.abc import Mapping, Sequence
+from dataclasses import asdict
 from datetime import UTC, datetime
-from typing import Any, Literal
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from sqlalchemy import Connection, Engine, bindparam, text
+import pyarrow as pa
+import pyarrow.parquet as pq
+from botocore.exceptions import ClientError
+from sqlalchemy import Connection, Engine, create_engine, text
 
 from serving.common.config import Settings
 from serving.common.db import (
     create_db_engine,
     insert_pipeline_metric,
     upsert_highlight,
-    upsert_transcript_segment,
-    upsert_video_chunk,
+    upsert_highlight_seed,
+    upsert_media_segment,
+    upsert_timeline_frame_5s,
 )
 from serving.common.events import (
     HighlightItem,
     HighlightsReadyEvent,
+    MediaSegmentEvent,
     PipelineDlqEvent,
     dlq_key,
+    frames_ready_key,
+    highlight_seed_key,
     highlights_ready_key,
 )
 from serving.common.kafka import create_producer, publish_event
-from serving.common.storage import analytics_metrics_key, create_s3_client, transcript_jsonl_key, transcript_parquet_key
+from serving.common.storage import (
+    analytics_metrics_key,
+    create_s3_client,
+    features_prefix,
+    session_transcript_jsonl_key,
+)
+from serving.model_service.encoders import read_object
 
-from .interval_decoder import CHUNK_OVERLAP_ERROR_CODE
-from .transcript_merger import GlobalTranscriptSegment, to_transcript_jsonl_line
+from .interval_decoder import ResolvedSeedDecision, StatefulStepOutput
 
-Record = Mapping[str, Any]
+if TYPE_CHECKING:
+    from .feature_fanout import FanoutBatchResult
 
-_JOB = text("SELECT video_minio_uri FROM jobs WHERE id = :job_id FOR UPDATE")
-_CHUNKS = text("""
-    SELECT chunk_index, chunk_start_sec, chunk_end_sec, overlap_sec, audio_minio_uri,
-           status, stt_latency_ms, error_message
-    FROM video_chunks WHERE job_id = :job_id ORDER BY chunk_index
+_LOCK_SESSION = text("SELECT id FROM sessions WHERE id = :session_id FOR UPDATE")
+_PROGRESS = text("""
+UPDATE sessions SET
+    processed_segments = GREATEST(processed_segments, (
+        SELECT COUNT(*) FROM media_segments WHERE session_id = :session_id AND status = 'SCORED'
+    )),
+    processed_minutes = GREATEST(processed_minutes, :processed_minutes),
+    status = CASE WHEN status = 'RECORDING' THEN 'STREAMING' ELSE status END,
+    updated_at = NOW()
+WHERE id = :session_id
 """)
-_CHUNK_STATUSES = text("""
-    SELECT chunk_index, status FROM video_chunks
-    WHERE job_id = :job_id AND chunk_index IN :indices
-""").bindparams(bindparam("indices", expanding=True))
-_SEGMENTS = text("""
-    SELECT chunk_index, segment_index, start_sec, end_sec, text, confidence
-    FROM transcript_segments WHERE job_id = :job_id ORDER BY segment_index
+_FINALIZE = text("""
+UPDATE sessions SET highlights_finalized = TRUE,
+    expected_clips = GREATEST(COALESCE(expected_clips, 0), :expected_clips),
+    duration_sec = :duration_sec,
+    status = CASE WHEN status IN ('RECORDING', 'STREAMING') THEN :status ELSE status END,
+    updated_at = NOW()
+WHERE id = :session_id
 """)
-_UPDATE_PROGRESS = text("""
-    UPDATE jobs SET processed_chunks = (
-        SELECT COUNT(*) FROM video_chunks WHERE job_id = :job_id AND status <> 'PENDING'
-    ), updated_at = NOW() WHERE id = :job_id
+_LOAD_RESOLVED_SEED = text("""
+SELECT
+    s.id AS seed_id,
+    s.status AS seed_status,
+    s.run_start_frame AS run_start_frame,
+    s.seed_sec AS seed_sec,
+    h.id AS highlight_id,
+    h.batch_seq AS batch_seq,
+    h.source_seed_id AS source_seed_id,
+    h.start_sec AS start_sec,
+    h.end_sec AS end_sec,
+    h.confidence AS confidence,
+    h.expansion_mode AS expansion_mode,
+    h.head_version AS head_version,
+    h.metadata AS metadata
+FROM highlight_seeds s
+LEFT JOIN highlights h
+    ON h.session_id = s.session_id AND h.source_seed_id = s.id
+WHERE s.session_id = :session_id AND s.id = :seed_id
+ORDER BY h.created_at ASC NULLS LAST, h.id ASC NULLS LAST
+LIMIT 1
 """)
-_FINISH = text("""
-    UPDATE jobs SET highlights_finalized = TRUE, expected_clips = :expected_clips,
-        status = CASE WHEN status IN ('UPLOADED', 'CHUNKING', 'STREAMING') THEN 'CUTTING' ELSE status END,
-        updated_at = NOW() WHERE id = :job_id AND NOT highlights_finalized
-""")
-_CLASSIFY = text("""
-    UPDATE video_chunks SET status = 'CLASSIFIED', updated_at = NOW()
-    WHERE job_id = :job_id AND chunk_index = :chunk_index AND status = 'TRANSCRIBED'
-""")
-_FAIL_MODEL = text("""
-    UPDATE video_chunks SET status = 'FAILED', error_message = :error_message, updated_at = NOW()
-    WHERE job_id = :job_id AND chunk_index = :chunk_index RETURNING audio_minio_uri
+_LOAD_SESSION_RESOLVED_SEEDS = text("""
+SELECT
+    s.id AS seed_id,
+    s.status AS seed_status,
+    s.run_start_frame AS run_start_frame,
+    s.seed_sec AS seed_sec,
+    h.id AS highlight_id,
+    h.batch_seq AS batch_seq,
+    h.source_seed_id AS source_seed_id,
+    h.start_sec AS start_sec,
+    h.end_sec AS end_sec,
+    h.confidence AS confidence,
+    h.expansion_mode AS expansion_mode,
+    h.head_version AS head_version,
+    h.metadata AS metadata
+FROM highlight_seeds s
+LEFT JOIN highlights h
+    ON h.session_id = s.session_id AND h.source_seed_id = s.id
+WHERE s.session_id = :session_id
+ORDER BY h.created_at ASC NULLS LAST, h.id ASC NULLS LAST
 """)
 
 
-def process_microbatch_records(records: Sequence[Record]) -> dict[str, tuple[list[Record], list[Record]]]:
-    """Group the two stream output kinds by job, writing chunks before decoder outputs."""
-    jobs: dict[str, tuple[list[Record], list[Record]]] = {}
-    for record in records:
-        payload = record["payload"]
-        chunks, decoded = jobs.setdefault(payload["job_id"], ([], []))
-        match record["kind"]:
-            case "chunk":
-                chunks.append(payload)
-            case "decoded":
-                decoded.append(payload)
-            case _:
-                raise ValueError("unrecognized microbatch output kind")
-    return jobs
+def _highlight_from_row(row: Mapping[str, Any]) -> HighlightItem:
+    raw_meta = row.get("metadata")
+    if isinstance(raw_meta, str):
+        meta = json.loads(raw_meta) if raw_meta else {}
+    elif isinstance(raw_meta, Mapping):
+        meta = dict(raw_meta)
+    else:
+        meta = {}
+    payload: dict[str, Any] = {
+        **meta,
+        "highlight_id": str(meta.get("highlight_id") or row["highlight_id"]),
+        "source_seed_id": str(meta.get("source_seed_id") or row.get("source_seed_id") or row["seed_id"]),
+        "start_sec": float(row["start_sec"]),
+        "end_sec": float(row["end_sec"]),
+        "confidence": float(row["confidence"]),
+        "expansion_mode": str(row["expansion_mode"]),
+        "head_version": str(row["head_version"]),
+    }
+    if "run_start_sec" not in payload and row.get("run_start_frame") is not None:
+        payload["run_start_sec"] = float(row["run_start_frame"]) * 5.0
+    if "seed_sec" not in payload and row.get("seed_sec") is not None:
+        payload["seed_sec"] = float(row["seed_sec"])
+    return HighlightItem.model_validate(payload)
 
 
-def _parquet_bytes(rows: list[dict[str, Any]], schema: Any) -> bytes:
-    import pyarrow as pa
-    import pyarrow.parquet as pq
+def _decision_from_row(row: Mapping[str, Any]) -> ResolvedSeedDecision | None:
+    if row.get("highlight_id") is not None:
+        batch_seq = row.get("batch_seq")
+        return ResolvedSeedDecision(
+            status="EXPANDED",
+            highlight=_highlight_from_row(row),
+            batch_seq=int(batch_seq) if batch_seq is not None else None,
+        )
+    status = row.get("seed_status")
+    if status in {"SKIPPED_COVERED", "DROPPED_SHORT"}:
+        return ResolvedSeedDecision(status=str(status))
+    return None
 
-    with pa.BufferOutputStream() as output:
-        pq.write_table(pa.Table.from_pylist(rows, schema=schema), output)
-        return output.getvalue().to_pybytes()
+
+def _load_session_resolved_seeds(conn: Connection, session_id: str) -> dict[str, ResolvedSeedDecision]:
+    rows = conn.execute(_LOAD_SESSION_RESOLVED_SEEDS, {"session_id": session_id}).mappings().all()
+    if not isinstance(rows, Sequence):
+        return {}
+    decisions: dict[str, ResolvedSeedDecision] = {}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        seed_id = str(row["seed_id"])
+        if seed_id in decisions:
+            continue
+        decision = _decision_from_row(row)
+        if decision is not None:
+            decisions[seed_id] = decision
+    return decisions
+
+
+@lru_cache(maxsize=4)
+def worker_db_engine(postgres_dsn: str) -> Engine:
+    """Keep one pooled SQLAlchemy engine per worker process for seed lookups."""
+    return create_engine(postgres_dsn, pool_pre_ping=True)
+
+
+def load_resolved_seed_decision_from_engine(
+    engine: Engine, session_id: str, seed_id: str,
+) -> ResolvedSeedDecision | None:
+    """Read durable first-writer seed resolution from PostgreSQL for crash recovery."""
+    with engine.connect() as conn:
+        row = conn.execute(_LOAD_RESOLVED_SEED, {"session_id": session_id, "seed_id": seed_id}).mappings().one_or_none()
+    if not isinstance(row, Mapping):
+        return None
+    return _decision_from_row(row)
 
 
 class SparkSinkWriter:
+    """Persist idempotent rows before publishing any dependent downstream events."""
+
     def __init__(
-        self, settings: Settings, *, deployment_mode: Literal["served_ai", "embedded_ai"] = "served_ai",
-        engine: Engine | None = None, s3_client: Any | None = None, producer: Any | None = None,
+        self, settings: Settings, *, engine: Engine | None = None, s3_client: Any | None = None,
+        producer: Any | None = None, deployment_mode: str = "served_ai",
     ) -> None:
-        self._settings = settings
-        self._deployment_mode = deployment_mode
-        self._engine = engine if engine is not None else create_db_engine(settings)
-        self._storage = s3_client if s3_client is not None else create_s3_client(settings)
-        self._producer = producer if producer is not None else create_producer(settings)
-        self._owns_engine = engine is None
-        self._owns_storage = s3_client is None
-        self._metric_namespace = uuid4().hex
+        self.settings = settings
+        self.engine = engine if engine is not None else create_db_engine(settings)
+        self.s3_client = s3_client if s3_client is not None else create_s3_client(settings)
+        self.producer = producer if producer is not None else create_producer(settings)
+        self.deployment_mode = deployment_mode
 
-    def close(self) -> None:
-        if self._owns_engine:
-            self._engine.dispose()
-        if self._owns_storage:
-            self._storage.close()
+    def _metric_payload(self, metric: dict[str, Any], session_id: str | None) -> dict[str, Any]:
+        return {"session_id": session_id, "deployment_mode": self.deployment_mode, "kafka_lag": None,
+                "items_processed": 1, **metric}
 
-    def _put(self, key: str, data: bytes, content_type: str) -> None:
-        self._storage.put_object(Bucket=self._settings.minio_bucket, Key=key, Body=data, ContentType=content_type)
-
-    def _metric(self, conn: Connection, stage: str, duration_ms: int, **fields: Any) -> None:
-        insert_pipeline_metric(conn, {
-            "stage": stage, "duration_ms": duration_ms, "deployment_mode": self._deployment_mode, **fields,
-        })
-
-    def _write_chunk(self, conn: Connection, chunk: Record, current_status: str | None) -> PipelineDlqEvent | None:
-        job_id, index = chunk["job_id"], chunk["chunk_index"]
-        geometry_failure = chunk["error_code"] == CHUNK_OVERLAP_ERROR_CODE
-        new_chunk = current_status in (None, "PENDING")
-        if new_chunk or geometry_failure:
-            upsert_video_chunk(conn, {
-                "job_id": job_id, "chunk_index": index, "chunk_start_sec": chunk["chunk_start_sec"],
-                "chunk_end_sec": chunk["chunk_end_sec"], "overlap_sec": chunk["overlap_sec"],
-                "audio_minio_uri": chunk["audio_minio_uri"], "status": "FAILED" if chunk["failed"] else "TRANSCRIBED",
-                "stt_latency_ms": chunk["stt_latency_ms"], "error_message": chunk["error_message"],
-            })
-            if new_chunk and chunk["stt_latency_ms"] is not None:
-                self._metric(conn, "stt_api", chunk["stt_latency_ms"], job_id=job_id)
-        if chunk["failed"]:
-            return PipelineDlqEvent(
-                job_id=job_id, chunk_index=index, stage="stateful_decode" if geometry_failure else "stt",
-                error_code=chunk["error_code"],
-                error_message=chunk["error_message"], original_payload={"audio_minio_uri": chunk["audio_minio_uri"]},
-            )
-        return None
-
-    def _write_decoded(
-        self, conn: Connection, batch: Record, video_uri: str,
-    ) -> tuple[HighlightsReadyEvent | None, list[PipelineDlqEvent]]:
-        job_id = batch["job_id"]
-        for segment in batch["new_segments"]:
-            upsert_transcript_segment(conn, segment)
-        for highlight in batch["highlights"]:
-            upsert_highlight(conn, {
-                **highlight, "id": highlight["highlight_id"], "job_id": job_id,
-                "batch_seq": batch["batch_seq"], "model_version": batch["model_version"],
-            })
-        for index in batch["classified_chunks"]:
-            conn.execute(_CLASSIFY, {"job_id": job_id, "chunk_index": index})
-        failures = []
-        error_message = "Model could not score a transcript window"
-        for index in batch["model_failed_chunks"]:
-            uri = conn.execute(_FAIL_MODEL, {
-                "job_id": job_id, "chunk_index": index, "error_message": error_message,
-            }).scalar_one()
-            failures.append(PipelineDlqEvent(
-                job_id=job_id, chunk_index=index, stage="model", error_code="MODEL_INFERENCE_FAILED",
-                error_message=error_message, original_payload={"audio_minio_uri": uri},
-            ))
-        if batch["model_latency_ms"] > 0:
-            self._metric(conn, "model_predict", batch["model_latency_ms"], job_id=job_id)
-        if batch["is_final_batch"]:
-            conn.execute(_FINISH, {"job_id": job_id, "expected_clips": batch["total_highlights_emitted"]})
-        if not (batch["highlights"] or batch["is_final_batch"]):
-            return None, failures
-        event = HighlightsReadyEvent(
-            job_id=job_id, batch_seq=batch["batch_seq"], is_final_batch=batch["is_final_batch"],
-            finalized_until_sec=batch["finalized_until_sec"],
-            total_highlights_emitted=batch["total_highlights_emitted"],
-            video_minio_uri=video_uri, model_version=batch["model_version"],
-            highlights=[HighlightItem.model_validate({
-                key: value for key, value in item.items() if key != "metadata"
-            }) for item in batch["highlights"]],
-        )
-        return event, failures
-
-    def _write_transcript_snapshot(self, job_id: str) -> None:
-        import pyarrow as pa
-
-        with self._engine.connect() as conn:
-            params = {"job_id": job_id}
-            segments = conn.execute(_SEGMENTS, params).mappings().all()
-            chunks = conn.execute(_CHUNKS, params).mappings().all()
-        jsonl = "".join(
-            to_transcript_jsonl_line(GlobalTranscriptSegment(job_id=job_id, **row)) + "\n" for row in segments
-        )
-        per_chunk = defaultdict(list)
-        for segment in segments:
-            per_chunk[segment["chunk_index"]].append(dict(segment))
-        segment_type = pa.struct([
-            ("chunk_index", pa.int64()), ("segment_index", pa.int64()), ("start_sec", pa.float64()),
-            ("end_sec", pa.float64()), ("text", pa.string()), ("confidence", pa.float64()),
-        ])
-        schema = pa.schema([
-            ("job_id", pa.string()), ("chunk_index", pa.int64()), ("chunk_start_sec", pa.float64()),
-            ("chunk_end_sec", pa.float64()), ("overlap_sec", pa.float64()), ("audio_minio_uri", pa.string()),
-            ("status", pa.string()), ("stt_latency_ms", pa.int64()), ("error_message", pa.string()),
-            ("segments", pa.list_(segment_type)),
-        ])
-        parquet_rows = [{**row, "job_id": job_id, "segments": per_chunk[row["chunk_index"]]} for row in chunks]
-        self._put(transcript_jsonl_key(job_id), jsonl.encode(), "application/x-ndjson")
-        self._put(
-            transcript_parquet_key(job_id), _parquet_bytes(parquet_rows, schema), "application/vnd.apache.parquet",
-        )
-
-    def write_batch(self, batch_id: int, records: Sequence[Record]) -> dict[str, int]:
-        jobs = process_microbatch_records(records)
-        dead_letters: list[PipelineDlqEvent] = []
-        ready: list[HighlightsReadyEvent] = []
-        changed_jobs = []
-        with self._engine.begin() as conn:
-            for job_id, (chunks, batches) in sorted(jobs.items()):
-                params = {"job_id": job_id}
-                video_uri = conn.execute(_JOB, params).scalar_one_or_none()
-                if video_uri is None:
-                    continue
-                changed_jobs.append(job_id)
-                indices = sorted({chunk["chunk_index"] for chunk in chunks})
-                existing = {
-                    row.chunk_index: row.status
-                    for row in conn.execute(_CHUNK_STATUSES, {**params, "indices": indices})
-                } if indices else {}
-                for chunk in chunks:
-                    event = self._write_chunk(conn, chunk, existing.get(chunk["chunk_index"]))
-                    if event is not None:
-                        dead_letters.append(event)
-                for batch in sorted(batches, key=lambda item: item["batch_seq"]):
-                    event, failures = self._write_decoded(conn, batch, video_uri)
-                    dead_letters.extend(failures)
-                    if event is not None:
-                        ready.append(event)
-                conn.execute(_UPDATE_PROGRESS, params)
-        for job_id in sorted({event.job_id for event in ready if event.is_final_batch}):
-            self._write_transcript_snapshot(job_id)
-        for event in dead_letters:
-            publish_event(self._producer, self._settings.kafka_topic_dlq, dlq_key(event.job_id), event, flush=True)
-        for event in ready:
-            publish_event(
-                self._producer, self._settings.kafka_topic_highlights_ready, highlights_ready_key(event.job_id),
-                event, flush=True,
-            )
-        return {
-            "batch_id": batch_id, "jobs": len(changed_jobs), "highlights_ready": len(ready), "dlq": len(dead_letters),
-        }
-
-    def write_microbatch_metric(
-        self, *, duration_ms: int, items_processed: int, kafka_lag: int | None = None, batch_id: int | None = None,
-    ) -> None:
-        import pyarrow as pa
-
+    def _archive_metrics(self, metrics: list[dict[str, Any]]) -> None:
+        if not metrics:
+            return
         now = datetime.now(UTC)
-        name = f"spark-{self._metric_namespace}-{batch_id if batch_id is not None else uuid4().hex}.parquet"
-        fields = {"items_processed": items_processed, "kafka_lag": kafka_lag}
-        rows = [{
-            **fields, "stage": "spark_microbatch", "deployment_mode": self._deployment_mode, "duration_ms": duration_ms,
-            "batch_id": batch_id, "recorded_at": now,
-        }]
         schema = pa.schema([
-            ("stage", pa.string()), ("deployment_mode", pa.string()), ("duration_ms", pa.int64()),
-            ("items_processed", pa.int64()), ("kafka_lag", pa.int64()), ("batch_id", pa.int64()),
+            ("session_id", pa.string()), ("deployment_mode", pa.string()), ("stage", pa.string()),
+            ("duration_ms", pa.int64()), ("kafka_lag", pa.int64()), ("items_processed", pa.int64()),
             ("recorded_at", pa.timestamp("us", tz="UTC")),
         ])
-        self._put(
-            analytics_metrics_key(now.date(), name), _parquet_bytes(rows, schema), "application/vnd.apache.parquet",
+        payload = io.BytesIO()
+        pq.write_table(pa.Table.from_pylist([{**metric, "recorded_at": now} for metric in metrics], schema=schema),
+                       payload)
+        self.s3_client.put_object(
+            Bucket=self.settings.minio_bucket, Key=analytics_metrics_key(now.date(), f"{uuid4()}.parquet"),
+            Body=payload.getvalue(), ContentType="application/vnd.apache.parquet",
         )
-        with self._engine.begin() as conn:
-            self._metric(conn, "spark_microbatch", duration_ms, **fields)
+
+    def _consolidate_transcript(self, session_id: str) -> None:
+        bucket = self.settings.minio_bucket
+        prefix = features_prefix(session_id) + "segments_"
+        keys = []
+        for page in self.s3_client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
+            keys.extend(item["Key"] for item in page.get("Contents", []) if item["Key"].endswith(".jsonl"))
+        transcript = b"".join(read_object(self.s3_client, bucket, key) for key in sorted(keys))
+        try:
+            self.s3_client.put_object(
+                Bucket=bucket, Key=session_transcript_jsonl_key(session_id), Body=transcript,
+                ContentType="application/x-ndjson", IfNoneMatch="*",
+            )
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") not in {"412", "PreconditionFailed"}:
+                raise
+
+    def load_resolved_seed_decision(self, session_id: str, seed_id: str) -> ResolvedSeedDecision | None:
+        """Load the durable terminal decision for a seed from PostgreSQL if already committed."""
+        return load_resolved_seed_decision_from_engine(self.engine, session_id, seed_id)
+
+    def write_step_output(self, output: StatefulStepOutput) -> None:
+        """Write seeds before highlight foreign keys, then publish in pipeline order."""
+        metrics = [self._metric_payload(metric, output.session_id) for metric in output.metrics]
+        events_to_publish: list[HighlightsReadyEvent] = []
+        with self.engine.begin() as conn:
+            conn.execute(_LOCK_SESSION, {"session_id": output.session_id})
+            for frame in output.timeline_frames:
+                upsert_timeline_frame_5s(conn, asdict(frame))
+            existing_decisions = (
+                _load_session_resolved_seeds(conn, output.session_id)
+                if (output.seed_updates or output.highlights_ready_events)
+                else {}
+            )
+            for update in output.seed_updates:
+                if update.seed_id in existing_decisions:
+                    continue
+                row = asdict(update)
+                row["id"] = row.pop("seed_id")
+                upsert_highlight_seed(conn, row)
+            for event in output.highlights_ready_events:
+                if not event.highlights:
+                    events_to_publish.append(event)
+                    continue
+                published_items: list[HighlightItem] = []
+                event_batch_seq = event.batch_seq
+                for item in event.highlights:
+                    decision = existing_decisions.get(item.source_seed_id)
+                    if decision is not None:
+                        if decision.status == "EXPANDED" and decision.highlight is not None:
+                            published_items.append(decision.highlight)
+                            if decision.batch_seq is not None and len(event.highlights) == 1:
+                                event_batch_seq = decision.batch_seq
+                        continue
+                    upsert_highlight(conn, {
+                        "id": item.highlight_id, "session_id": output.session_id, "batch_seq": event.batch_seq,
+                        "source_seed_id": item.source_seed_id, "start_sec": item.start_sec, "end_sec": item.end_sec,
+                        "confidence": item.confidence, "expansion_mode": item.expansion_mode,
+                        "head_version": item.head_version, "metadata": item.model_dump(mode="json"),
+                    })
+                    existing_decisions[item.source_seed_id] = ResolvedSeedDecision(
+                        status="EXPANDED", highlight=item, batch_seq=event.batch_seq,
+                    )
+                    published_items.append(item)
+                if published_items or event.is_final_batch:
+                    events_to_publish.append(event.model_copy(update={
+                        "batch_seq": event_batch_seq,
+                        "highlights": published_items,
+                    }))
+            for index in sorted({frame.segment_index for frame in output.timeline_frames}):
+                conn.execute(text("""
+                    UPDATE media_segments SET status = 'SCORED', updated_at = NOW()
+                    WHERE session_id = :session_id AND segment_index = :segment_index
+                """), {"session_id": output.session_id, "segment_index": index})
+            conn.execute(_PROGRESS, {"session_id": output.session_id, "processed_minutes": output.processed_minutes})
+            if output.is_finalized:
+                conn.execute(_FINALIZE, {"session_id": output.session_id, "expected_clips": output.expected_clips,
+                                         "duration_sec": output.duration_sec, "status": "FINALIZING"})
+            for metric in metrics:
+                insert_pipeline_metric(conn, metric)
+        self._archive_metrics(metrics)
+        if output.is_finalized:
+            self._consolidate_transcript(output.session_id)
+        for seed in output.seed_events:
+            publish_event(self.producer, self.settings.kafka_topic_highlights_seeds,
+                          highlight_seed_key(output.session_id), seed, flush=True)
+        for event in events_to_publish:
+            publish_event(self.producer, self.settings.kafka_topic_highlights_ready,
+                          highlights_ready_key(output.session_id), event, flush=True)
+        for event in output.dlq_events:
+            self.publish_dlq(event)
+
+    def write_fanout_result(self, result: FanoutBatchResult, *, segment_event: MediaSegmentEvent) -> None:
+        """Persist the segment and both modality metrics before publishing completion."""
+        event = segment_event
+        metrics = [self._metric_payload({"stage": metric.stage, "duration_ms": metric.duration_ms,
+                                        "items_processed": metric.items_processed}, event.session_id)
+                   for metric in result.metrics]
+        by_modality = {item.modality: item for item in result.frames_ready_events}
+        with self.engine.begin() as conn:
+            conn.execute(_LOCK_SESSION, {"session_id": event.session_id})
+            previous = conn.execute(text(
+                "SELECT status FROM media_segments WHERE session_id = :session_id AND segment_index = :segment_index"
+            ), {"session_id": event.session_id, "segment_index": event.segment_index}).scalar_one_or_none()
+            upsert_media_segment(conn, {
+                **event.model_dump(include={
+                    "session_id", "segment_index", "actual_start_sec", "actual_end_sec", "audio_overlap_sec",
+                    "is_final_segment", "video_ts_uri", "audio_flac_uri", "frames_tar_uri", "events_jsonl_uri",
+                }),
+                "status": "SCORED" if previous == "SCORED" else "FEATURES_READY",
+                "stt_latency_ms": by_modality["stt"].latency_ms,
+                "encode_latency_ms": by_modality["encode"].latency_ms,
+                "error_message": "feature extraction degraded" if result.dlq_events else None,
+            })
+            for metric in metrics:
+                insert_pipeline_metric(conn, metric)
+        self._archive_metrics(metrics)
+        for dead in result.dlq_events:
+            self.publish_dlq(dead)
+        for ready in result.frames_ready_events:
+            publish_event(self.producer, self.settings.kafka_topic_frames_ready, frames_ready_key(event.session_id),
+                          ready, flush=True)
+
+    def record_microbatch_metric(
+        self, *, duration_ms: int, kafka_lag: int | None, items_processed: int, session_id: str | None = None,
+    ) -> None:
+        """Persist the Spark stage using the same ten-stage metric contract."""
+        metric = self._metric_payload({"stage": "spark_microbatch", "duration_ms": duration_ms,
+                                       "kafka_lag": kafka_lag, "items_processed": items_processed}, session_id)
+        with self.engine.begin() as conn:
+            insert_pipeline_metric(conn, metric)
+        self._archive_metrics([metric])
+
+    def publish_dlq(self, event: PipelineDlqEvent) -> None:
+        """Publish only the validated claim-check DLQ DTO."""
+        publish_event(self.producer, self.settings.kafka_topic_dlq, dlq_key(event.session_id), event, flush=True)
+
+
+def process_stateful_microbatch(
+    outputs: Sequence[StatefulStepOutput], *, sink: SparkSinkWriter, batch_id: int = 0,
+    duration_ms: int | None = None, kafka_lag: int | None = None,
+) -> int:
+    """Write every state output and exactly one aggregate metric for the micro-batch."""
+    count = 0
+    for output in outputs:
+        sink.write_step_output(output)
+        count += len(output.timeline_frames) + len(output.seed_events) + len(output.highlights_ready_events)
+    sink.record_microbatch_metric(duration_ms=duration_ms or 0, kafka_lag=kafka_lag, items_processed=count)
+    return count

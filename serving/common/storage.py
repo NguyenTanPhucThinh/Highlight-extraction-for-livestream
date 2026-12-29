@@ -1,11 +1,10 @@
-"""Canonical object paths and S3-compatible client setup."""
+"""Canonical v2 object paths, S3-compatible client setup, and session cleanup."""
 
-import json
+from __future__ import annotations
+
 import logging
 from datetime import date
-from pathlib import Path
 from typing import Annotated, Any
-from urllib.parse import urlencode
 from uuid import UUID
 
 import boto3
@@ -16,12 +15,8 @@ from pydantic import AfterValidator
 from .config import Settings
 
 logger = logging.getLogger(__name__)
-_UNCONFIRMED_UPLOAD_RULE = json.loads(
-    Path(__file__).with_name("unconfirmed-upload-lifecycle.json").read_text(encoding="utf-8")
-)
-_UNCONFIRMED_UPLOAD_TAG, = _UNCONFIRMED_UPLOAD_RULE["Filter"]["And"]["Tags"]
-UNCONFIRMED_UPLOAD_TAG_KEY: str = _UNCONFIRMED_UPLOAD_TAG["Key"]
-UNCONFIRMED_UPLOAD_TAG_VALUE: str = _UNCONFIRMED_UPLOAD_TAG["Value"]
+
+MODEL_ACTIVE_COMPONENTS = ("encoder", "model2", "expansion", "text_encoder")
 
 
 def validate_uuid_str(value: str | UUID, field_name: str = "id") -> str:
@@ -30,33 +25,124 @@ def validate_uuid_str(value: str | UUID, field_name: str = "id") -> str:
         return str(value)
     try:
         canonical = str(UUID(value))
-    except ValueError as exc:
+    except (TypeError, ValueError, AttributeError) as exc:
         raise ValueError(f"{field_name} must be a lowercase UUID") from exc
     if value != canonical:
         raise ValueError(f"{field_name} must be a lowercase UUID")
     return canonical
 
 
-def upload_video_key(job_id: str | UUID) -> str:
-    """Return the key for the original recorded video."""
-    return f"uploads/{validate_uuid_str(job_id, 'job_id')}/video.mp4"
+def normalize_uuid_str(value: str | UUID, field_name: str = "id") -> str:
+    """Normalize any valid UUID string or UUID object to canonical lowercase text."""
+    try:
+        return str(UUID(str(value)))
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise ValueError(f"{field_name} must be a valid UUID") from exc
 
 
-def audio_chunk_object_key(job_id: str | UUID, chunk_index: int) -> str:
-    """Return the zero-padded key for a FLAC chunk."""
-    if chunk_index < 0:
-        raise ValueError("chunk_index must be non-negative")
-    return f"chunks/{validate_uuid_str(job_id, 'job_id')}/chunk_{chunk_index:05d}.flac"
+def _non_negative_index(value: int, field_name: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise ValueError(f"{field_name} must be a non-negative integer")
+    return value
 
 
-def transcript_jsonl_key(job_id: str | UUID) -> str:
-    """Return the consolidated transcript key."""
-    return f"transcripts/{validate_uuid_str(job_id, 'job_id')}/transcript.jsonl"
+def session_segment_ts_key(session_id: str | UUID, segment_index: int) -> str:
+    """Return the rolling MPEG-TS segment key for a session."""
+    session_key = validate_uuid_str(session_id, "session_id")
+    index = _non_negative_index(segment_index, "segment_index")
+    return f"sessions/{session_key}/segments/seg_{index:05d}.ts"
 
 
-def transcript_parquet_key(job_id: str | UUID) -> str:
-    """Return the per-chunk transcript snapshot key."""
-    return f"transcripts/{validate_uuid_str(job_id, 'job_id')}/chunks.parquet"
+def session_audio_flac_key(session_id: str | UUID, segment_index: int) -> str:
+    """Return the overlapped 16 kHz mono FLAC key for a session segment."""
+    session_key = validate_uuid_str(session_id, "session_id")
+    index = _non_negative_index(segment_index, "segment_index")
+    return f"sessions/{session_key}/audio/seg_{index:05d}.flac"
+
+
+def session_frames_tar_key(session_id: str | UUID, segment_index: int) -> str:
+    """Return the 5-second JPEG frame bundle key for a session segment."""
+    session_key = validate_uuid_str(session_id, "session_id")
+    index = _non_negative_index(segment_index, "segment_index")
+    return f"sessions/{session_key}/frames/seg_{index:05d}_frames.tar"
+
+
+def session_events_jsonl_key(session_id: str | UUID, segment_index: int) -> str:
+    """Return the synchronized Webcast events key for a session segment."""
+    session_key = validate_uuid_str(session_id, "session_id")
+    index = _non_negative_index(segment_index, "segment_index")
+    return f"sessions/{session_key}/events/seg_{index:05d}.jsonl"
+
+
+def session_transcript_jsonl_key(session_id: str | UUID) -> str:
+    """Return the consolidated deduplicated transcript key for a session."""
+    session_key = validate_uuid_str(session_id, "session_id")
+    return f"sessions/{session_key}/transcript.jsonl"
+
+
+def frame_entry_name(frame_index: int) -> str:
+    """Return the canonical zero-padded JPEG entry name for a 5-second frame."""
+    index = _non_negative_index(frame_index, "frame_index")
+    return f"frame_{index:06d}.jpg"
+
+
+def frame_sample_entry_name(frame_index: int, image_number: int = 0, images_per_frame: int = 1) -> str:
+    """Return the JPEG entry name for a 5-second frame sample."""
+    index = _non_negative_index(frame_index, "frame_index")
+    if isinstance(images_per_frame, bool) or not isinstance(images_per_frame, int) or images_per_frame < 1:
+        raise ValueError("images_per_frame must be a positive integer")
+    sample = _non_negative_index(image_number, "image_number")
+    if sample >= images_per_frame:
+        raise ValueError("image_number must be smaller than images_per_frame")
+    if images_per_frame == 1:
+        return f"frame_{index:06d}.jpg"
+    return f"frame_{index:06d}_{sample}.jpg"
+
+
+def features_prefix(session_id: str | UUID) -> str:
+    """Return the immutable Feature Store prefix for a session."""
+    return f"features/{validate_uuid_str(session_id, 'session_id')}/"
+
+
+def features_frames_parquet_key(session_id: str | UUID, from_frame: int, to_frame: int) -> str:
+    """Return the append-only frame-embedding Parquet key for an inclusive frame range."""
+    session_key = validate_uuid_str(session_id, "session_id")
+    start = _non_negative_index(from_frame, "from_frame")
+    end = _non_negative_index(to_frame, "to_frame")
+    if end < start:
+        raise ValueError("to_frame must not be smaller than from_frame")
+    return f"features/{session_key}/frames_{start:06d}_{end:06d}.parquet"
+
+
+def features_speech_parquet_key(session_id: str | UUID, from_frame: int, to_frame: int) -> str:
+    """Return the append-only speech-embedding Parquet key for an inclusive frame range."""
+    session_key = validate_uuid_str(session_id, "session_id")
+    start = _non_negative_index(from_frame, "from_frame")
+    end = _non_negative_index(to_frame, "to_frame")
+    if end < start:
+        raise ValueError("to_frame must not be smaller than from_frame")
+    return f"features/{session_key}/speech_{start:06d}_{end:06d}.parquet"
+
+
+def features_segments_jsonl_key(session_id: str | UUID, segment_index: int) -> str:
+    """Return the filtered STT segments JSONL key for a session segment."""
+    session_key = validate_uuid_str(session_id, "session_id")
+    index = _non_negative_index(segment_index, "segment_index")
+    return f"features/{session_key}/segments_{index:05d}.jsonl"
+
+
+def clip_video_key(session_id: str | UUID, highlight_id: str | UUID) -> str:
+    """Return the zero-edit MP4 clip key for a finalized highlight."""
+    session_key = validate_uuid_str(session_id, "session_id")
+    highlight_key = validate_uuid_str(highlight_id, "highlight_id")
+    return f"clips/{session_key}/{highlight_key}.mp4"
+
+
+def clip_product_image_key(session_id: str | UUID, highlight_id: str | UUID) -> str:
+    """Return the VLM product thumbnail key for a finalized highlight."""
+    session_key = validate_uuid_str(session_id, "session_id")
+    highlight_key = validate_uuid_str(highlight_id, "highlight_id")
+    return f"clips/{session_key}/{highlight_key}_product.jpg"
 
 
 def _path_part(value: str) -> str:
@@ -67,27 +153,30 @@ def _path_part(value: str) -> str:
 
 def analytics_metrics_key(metric_date: date | str, filename: str) -> str:
     """Return a Parquet metrics key partitioned by calendar date."""
-    date_text = metric_date if isinstance(metric_date, str) else metric_date.isoformat()
-    if date.fromisoformat(date_text).isoformat() != date_text:
+    date_text = metric_date.isoformat() if isinstance(metric_date, date) else metric_date
+    if not isinstance(date_text, str):
+        raise ValueError("metric_date must be a date or YYYY-MM-DD string")
+    try:
+        parsed_date = date.fromisoformat(date_text)
+    except ValueError as exc:
+        raise ValueError("metric_date must be in YYYY-MM-DD format") from exc
+    if parsed_date.isoformat() != date_text:
         raise ValueError("metric_date must be in YYYY-MM-DD format")
     if not filename.endswith(".parquet"):
         raise ValueError("metrics filenames must end in .parquet")
     return f"analytics/metrics/date={date_text}/{_path_part(filename)}"
 
 
-def clip_object_key(job_id: str | UUID, highlight_id: str | UUID) -> str:
-    """Return a clip key based on its stable highlight ID, not display rank."""
-    return f"clips/{validate_uuid_str(job_id, 'job_id')}/{validate_uuid_str(highlight_id, 'highlight_id')}.mp4"
-
-
-def model_active_key(filename: str) -> str:
+def model_active_key(component: str, filename: str) -> str:
     """Return the key for an active model artifact or configuration."""
-    return f"models/active/{_path_part(filename)}"
+    if component not in MODEL_ACTIVE_COMPONENTS:
+        raise ValueError("component must be one of encoder, model2, expansion, text_encoder")
+    return f"models/active/{component}/{_path_part(filename)}"
 
 
-def model_version_key(tag: str, filename: str) -> str:
-    """Return the key for a versioned model artifact or configuration."""
-    return f"models/versions/{_path_part(tag)}/{_path_part(filename)}"
+def expansion_head_key() -> str:
+    """Return the canonical active expansion head manifest key."""
+    return model_active_key("expansion", "expansion_head.json")
 
 
 def build_s3_uri(bucket: str, key: str) -> str:
@@ -99,6 +188,8 @@ def build_s3_uri(bucket: str, key: str) -> str:
 
 def parse_s3_uri(uri: str) -> tuple[str, str]:
     """Split an S3 URI into its bucket and unmodified object key."""
+    if not isinstance(uri, str):
+        raise ValueError("expected an S3 URI with a bucket and object key")
     scheme, separator, path = uri.partition("://")
     bucket, _, key = path.partition("/")
     if (
@@ -136,58 +227,8 @@ def create_s3_client(settings: Settings, *, public: bool = False) -> Any:
     )
 
 
-def unconfirmed_upload_tagging() -> str:
-    """Return the value to sign as PutObject Tagging and send as x-amz-tagging."""
-    return urlencode({UNCONFIRMED_UPLOAD_TAG_KEY: UNCONFIRMED_UPLOAD_TAG_VALUE})
-
-def delete_job_objects(s3_client: Any, bucket: str, job_id: str | UUID) -> int:
-    """Delete all objects belonging to a job, failing on any partial S3 error."""
-    job_key = validate_uuid_str(job_id)
-    paginator = s3_client.get_paginator("list_objects_v2")
-    deleted = 0
-    for namespace in ("uploads", "chunks", "transcripts", "clips"):
-        for page in paginator.paginate(Bucket=bucket, Prefix=f"{namespace}/{job_key}/"):
-            objects = [{"Key": entry["Key"]} for entry in page.get("Contents", [])]
-            if objects:
-                result = s3_client.delete_objects(Bucket=bucket, Delete={"Objects": objects, "Quiet": True})
-                if result.get("Errors"):
-                    raise OSError("Job object deletion was incomplete")
-                deleted += len(objects)
-    return deleted
-
-
-def mark_upload_confirmed(s3_client: Any, bucket: str, job_id: str | UUID) -> None:
-    """Remove the expiry marker from a verified upload, preserving its other tags."""
-    object_ref = {"Bucket": bucket, "Key": upload_video_key(job_id)}
-    tags = s3_client.get_object_tagging(**object_ref)["TagSet"]
-    retained_tags = [tag for tag in tags if tag != _UNCONFIRMED_UPLOAD_TAG]
-    if retained_tags == tags:
-        return
-    if retained_tags:
-        s3_client.put_object_tagging(**object_ref, Tagging={"TagSet": retained_tags})
-    else:
-        s3_client.delete_object_tagging(**object_ref)
-
-
-def _ensure_upload_lifecycle(client: Any, bucket: str) -> None:
-    try:
-        rules = client.get_bucket_lifecycle_configuration(Bucket=bucket)["Rules"]
-    except ClientError as exc:
-        if exc.response["Error"]["Code"] != "NoSuchLifecycleConfiguration":
-            raise
-        rules = []
-
-    managed_id = _UNCONFIRMED_UPLOAD_RULE["ID"]
-    managed_rules = [rule for rule in rules if rule.get("ID") == managed_id]
-    if managed_rules != [_UNCONFIRMED_UPLOAD_RULE]:
-        other_rules = [rule for rule in rules if rule.get("ID") != managed_id]
-        client.put_bucket_lifecycle_configuration(
-            Bucket=bucket, LifecycleConfiguration={"Rules": [*other_rules, _UNCONFIRMED_UPLOAD_RULE]}
-        )
-
-
 def ensure_bucket_and_cors(settings: Settings, s3_client: Any | None = None) -> None:
-    """Ensure bucket creation, upload expiry, and browser CORS where supported."""
+    """Ensure the canonical bucket exists and browser CORS is configured where supported."""
     client = create_s3_client(settings) if s3_client is None else s3_client
     bucket = settings.minio_bucket
     try:
@@ -201,7 +242,6 @@ def ensure_bucket_and_cors(settings: Settings, s3_client: Any | None = None) -> 
             if create_error.response["Error"]["Code"] != "BucketAlreadyOwnedByYou":
                 raise
 
-    _ensure_upload_lifecycle(client, bucket)
     origins = settings.cors_origin_list
     if not origins:
         return
@@ -220,3 +260,23 @@ def ensure_bucket_and_cors(settings: Settings, s3_client: Any | None = None) -> 
         if exc.response["Error"]["Code"] != "NotImplemented":
             raise
         logger.info("Bucket CORS is unsupported; configure MinIO via MINIO_API_CORS_ALLOW_ORIGIN")
+
+
+def delete_session_objects(s3_client: Any, bucket: str, session_id: str | UUID) -> int:
+    """Delete every object owned by a session, failing on any partial S3 error."""
+    session_key = validate_uuid_str(session_id, "session_id")
+    paginator = s3_client.get_paginator("list_objects_v2")
+    deleted = 0
+    for prefix in (
+        f"sessions/{session_key}/",
+        f"features/{session_key}/",
+        f"clips/{session_key}/",
+    ):
+        for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+            objects = [{"Key": entry["Key"]} for entry in page.get("Contents", [])]
+            if objects:
+                result = s3_client.delete_objects(Bucket=bucket, Delete={"Objects": objects, "Quiet": True})
+                if result.get("Errors"):
+                    raise OSError("Session object deletion was incomplete")
+                deleted += len(objects)
+    return deleted

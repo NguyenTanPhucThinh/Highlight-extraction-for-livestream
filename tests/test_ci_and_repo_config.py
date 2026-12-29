@@ -75,7 +75,7 @@ def test_pyproject_and_yamllint_configs() -> None:
 
 
 def test_env_example_has_unique_keys_and_safe_defaults() -> None:
-    """Verify .env.example contains unique keys and zero-cost mock defaults."""
+    """Verify .env.example contains unique keys, v2 mock defaults, and no Redis or secrets."""
     env_path = REPO_ROOT / ".env.example"
     env_vars: dict[str, str] = {}
     for lineno, raw_line in enumerate(env_path.read_text(encoding="utf-8").splitlines(), start=1):
@@ -88,10 +88,27 @@ def test_env_example_has_unique_keys_and_safe_defaults() -> None:
         assert key not in env_vars, f".env.example:{lineno}: duplicate key '{key}'"
         env_vars[key] = value.strip()
 
-    assert env_vars.get("STT_PROVIDER") == "mock"
-    assert env_vars.get("MODEL_INFERENCE_MODE") == "mock"
-    for secret_key in ("DEEPGRAM_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "AZURE_SPEECH_KEY"):
+    for mock_key in ("STT_PROVIDER", "ENCODER_MODE", "MODEL2_MODE", "VLM_PROVIDER"):
+        assert env_vars.get(mock_key) == "mock"
+    for secret_key in (
+        "DEEPGRAM_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "AZURE_SPEECH_KEY",
+        "VLM_API_KEY",
+        "SIGN_API_KEY",
+        "TIKTOK_SESSIONID",
+    ):
         assert env_vars.get(secret_key, "") == ""
+    assert not any(key.startswith("REDIS_") for key in env_vars)
+
+
+def test_delivery_plan_phase1_checklist_completed() -> None:
+    """Verify all five Phase 1 delivery-plan checklist items are checked off."""
+    plan = (REPO_ROOT / "docs" / "specs" / "delivery-plan.md").read_text(encoding="utf-8")
+    phase1 = plan.split("## Phase 1:", 1)[1].split("## Phase 2:", 1)[0]
+    checklist = [line.strip() for line in phase1.splitlines() if line.strip().startswith("- [")]
+    assert len(checklist) == 5, f"Expected 5 Phase 1 checklist items, found {len(checklist)}: {checklist}"
+    assert all(item.startswith("- [x]") for item in checklist), f"Incomplete Phase 1 checklist: {checklist}"
 
 
 def test_guardrails_cli_passes_on_repository() -> None:

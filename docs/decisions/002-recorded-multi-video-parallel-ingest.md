@@ -1,7 +1,8 @@
 # ADR-002: Recorded Multi-Video Parallel Upload with Segmented Audio Chunk Streaming
 
-> **Status:** Accepted
+> **Status:** Superseded by [ADR-009](009-auto-monitored-tiktok-live-and-replay-ingestion.md)
 > **Date:** 2026-12-06
+> **Note:** Replaced by auto-monitored TikTok Live capture and Live Replay with rolling 10-second MPEG-TS segments and synchronized 1-second units.
 
 ---
 

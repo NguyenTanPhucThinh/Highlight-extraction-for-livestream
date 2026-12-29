@@ -21,71 +21,114 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(extra="ignore", case_sensitive=False)
 
     # --- Core runtime profile ---
-    app_env: str = "local"
+    app_env: str = "development"
     log_level: str = "INFO"
 
     # --- PostgreSQL ---
-    postgres_host: str = "postgres"
+    postgres_host: str = "localhost"
     postgres_port: int = Field(default=5432, ge=1, le=65535)
     postgres_db: str = "highlight_db"
     postgres_user: str = "highlight_user"
-    postgres_password: str = Field(default="change_me_local_postgres", repr=False)
+    postgres_password: str = Field(default="highlight_dev_password", repr=False)
 
     # --- MinIO (S3-compatible object storage) ---
-    minio_endpoint: str = "http://minio:9000"
+    minio_endpoint: str = "http://localhost:9000"
     minio_public_endpoint: str = "http://localhost:9000"
     minio_root_user: str = "minioadmin"
-    minio_root_password: str = Field(default="change_me_local_minio", repr=False)
+    minio_root_password: str = Field(default="minioadmin_dev_password", repr=False)
     minio_bucket: str = "highlight-lake"
     minio_secure: bool = False
-    upload_presigned_expiry_sec: int = Field(default=3600, ge=1)
-    upload_max_size_bytes: int = Field(default=5_368_709_120, ge=1)
 
-    # --- Apache Kafka (KRaft mode) ---
-    kafka_bootstrap_servers: str = "kafka:9092"
-    kafka_topic_video_uploaded: str = "livestream.video.uploaded"
-    kafka_topic_audio_chunks: str = "livestream.audio.chunks"
+    # --- Apache Kafka (KRaft mode, 7 claim-check topics) ---
+    kafka_bootstrap_servers: str = "localhost:29092"
+    kafka_topic_media_segments: str = "livestream.media.segments"
+    kafka_topic_frames_ready: str = "livestream.frames.ready"
+    kafka_topic_highlights_seeds: str = "livestream.highlights.seeds"
     kafka_topic_highlights_ready: str = "livestream.highlights.ready"
+    kafka_topic_clips_cut: str = "livestream.clips.cut"
     kafka_topic_clips_ready: str = "livestream.clips.ready"
     kafka_topic_dlq: str = "livestream.pipeline.dlq"
-    kafka_chunk_partitions: int = Field(default=6, ge=1)
+    kafka_segment_partitions: int = Field(default=6, ge=1)
+    kafka_frames_partitions: int = Field(default=6, ge=1)
+    kafka_highlight_partitions: int = Field(default=3, ge=1)
+
+    # --- Tier 0A: auto-monitored live collector and live replay ---
+    collector_max_concurrent_channels: int = Field(default=2, ge=1)
+    collector_poll_interval_sec: int = Field(default=30, ge=5)
+    collector_lease_ttl_sec: int = Field(default=90, ge=1)
+    collector_reload_interval_sec: int = Field(default=5, ge=1)
+    sign_api_key: str = Field(default="", repr=False)
+    tiktok_sessionid: str = Field(default="", repr=False)
+    replay_default_speed: float = Field(default=4.0, gt=0.0)
+    replay_data_dir: str = "/data/replay"
+
+    # --- Rolling segments, 5s frames and audio ---
+    seg_duration_sec: int = Field(default=10, ge=1)
+    frame_sec: int = Field(default=5, ge=1)
+    images_per_frame: int = Field(default=1, ge=1, le=5)
+    audio_overlap_sec: float = Field(default=2.0, ge=0.0)
+    audio_sample_rate_hz: Literal[16000] = 16000
 
     # --- Apache Spark Structured Streaming ---
     spark_master_url: str = "spark://spark-master:7077"
     spark_worker_memory: str = "2g"
     spark_worker_cores: int = Field(default=2, ge=1)
-    spark_executor_memory: str = "1536m"
+    spark_executor_memory: str = "1g"
     spark_trigger_interval: str = "5 seconds"
-    spark_watermark_delay: str = "120 seconds"
+    spark_watermark_delay: str = "60 seconds"
     spark_checkpoint_dir: str = "/tmp/spark-checkpoints"
+    segment_join_timeout_sec: int = Field(default=30, ge=1)
+    spark_completed_state_ttl_sec: int = Field(default=3600, ge=0)
+    spark_stalled_state_ttl_sec: int = Field(default=86400, ge=0)
 
-    # --- Audio chunking and clip cutting ---
-    chunk_duration_sec: int = Field(default=30, ge=1)
-    chunk_overlap_sec: int = Field(default=5, ge=0)
-    audio_sample_rate_hz: Literal[16000] = 16000
-    clip_cut_mode: Literal["stream_copy", "accurate_reencode"] = "stream_copy"
-    clip_max_keyframe_snap_sec: float = Field(default=2.0, ge=0.0)
-    clip_merge_gap_sec: float = Field(default=10.0, ge=0.0)
-    clip_min_duration_sec: float = Field(default=5.0, ge=0.0)
-
-    # --- Third-party commercial STT provider ---
+    # --- Tier 0B: pluggable commercial STT provider and hallucination filter ---
     stt_provider: Literal["mock", "deepgram", "google", "azure"] = "mock"
     stt_language: str = "vi"
     stt_timeout_sec: float = Field(default=60.0, gt=0.0)
     stt_max_retries: int = Field(default=3, ge=0)
+    stt_hallucination_filter_enabled: bool = True
+    stt_hallucination_max_repeat: int = Field(default=3, ge=1)
+    stt_hallucination_blocklist: str = "dang ky kenh,la la school,cam on cac ban da xem"
     deepgram_api_key: str = Field(default="", repr=False)
-    google_application_credentials: str = ""
+    deepgram_model: str = "nova-3"
+    google_application_credentials: str = Field(default="", repr=False)
     azure_speech_key: str = Field(default="", repr=False)
     azure_speech_region: str = ""
 
-    # --- Served AI model inference service ---
-    model_inference_mode: Literal["mock", "http"] = "mock"
-    model_service_url: str = "http://model-service:8001"
-    model_artifact_uri: str = "s3://highlight-lake/models/active/model.pt"
-    model_version: str = "v1-mock"
-    model_window_segments: int = Field(default=64, ge=1)
-    model_window_stride: int = Field(default=32, ge=1)
-    model_confidence_threshold: float = Field(default=0.50, ge=0.0, le=1.0)
+    # --- Served AI model inference service (encoder, model2 and expansion) ---
+    model_service_url: str = "http://localhost:8001"
+    encoder_mode: Literal["mock", "pytorch", "onnx"] = "mock"
+    encoder_model_version: str = "siglip-base-patch16-224"
+    encoder_artifact_uri: str = "s3://highlight-lake/models/active/encoder/siglip-base-patch16-224"
+    text_encoder_mode: Literal["mock", "pytorch", "onnx"] = "mock"
+    text_encoder_model_version: str = "phobert-base"
+    text_encoder_artifact_uri: str = "s3://highlight-lake/models/active/text_encoder/phobert-base"
+    enable_speech_embedding: bool = True
+    enable_comment_embedding: bool = True
+    model2_mode: Literal["mock", "pytorch", "onnx"] = "mock"
+    model2_model_version: str = "model2-v1-mock"
+    model2_artifact_uri: str = "s3://highlight-lake/models/active/model2/model2.onnx"
+    model2_ctx_frames: int = Field(default=12, ge=1)
+    expansion_head_path: str = "models/active/expansion/expansion_head.json"
+
+    # --- Pipeline 1 and 2: highlight runs, expansion and zero-edit clip cutting ---
+    highlight_seed_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
+    highlight_run_gap_frames: int = Field(default=2, ge=0)
+    highlight_run_min_frames: int = Field(default=3, ge=1)
+    highlight_run_max_frames: int = Field(default=12, ge=1)
+    clip_min_duration_sec: float = Field(default=20.0, ge=0.0)
+    clip_max_duration_sec: float = Field(default=300.0, gt=0.0)
+    clip_cut_mode: Literal["stream_copy", "accurate_reencode"] = "stream_copy"
+    clip_max_keyframe_snap_sec: float = Field(default=3.5, ge=0.0)
+
+    # --- Pipeline 3: async post-clip VLM enrichment ---
+    vlm_provider: Literal["mock", "gemini", "openai_compatible"] = "mock"
+    vlm_api_key: str = Field(default="", repr=False)
+    vlm_base_url: str = ""
+    vlm_model: str = "gemini-2.5-flash"
+    vlm_timeout_sec: float = Field(default=30.0, gt=0.0)
+    vlm_max_retries: int = Field(default=3, ge=0)
+    vlm_rate_limit_rpm: int = Field(default=30, ge=1)
 
     # --- FastAPI and React/Vite web workspace ---
     api_host: str = "0.0.0.0"
@@ -100,10 +143,18 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_cross_field_rules(self) -> Settings:
-        if self.chunk_overlap_sec >= self.chunk_duration_sec:
-            raise ValueError("chunk_overlap_sec must be smaller than chunk_duration_sec")
-        if self.model_window_stride > self.model_window_segments:
-            raise ValueError("model_window_stride must not exceed model_window_segments")
+        if self.frame_sec > self.seg_duration_sec or self.seg_duration_sec % self.frame_sec != 0:
+            raise ValueError("seg_duration_sec must be a positive multiple of frame_sec")
+        if self.audio_overlap_sec >= self.seg_duration_sec:
+            raise ValueError("audio_overlap_sec must be smaller than seg_duration_sec")
+        if self.highlight_run_min_frames > self.highlight_run_max_frames:
+            raise ValueError("highlight_run_min_frames must not exceed highlight_run_max_frames")
+        if self.highlight_run_gap_frames >= self.highlight_run_min_frames:
+            raise ValueError("highlight_run_gap_frames must be smaller than highlight_run_min_frames")
+        if self.clip_min_duration_sec >= self.clip_max_duration_sec:
+            raise ValueError("clip_min_duration_sec must be smaller than clip_max_duration_sec")
+        if self.collector_lease_ttl_sec <= self.collector_reload_interval_sec:
+            raise ValueError("collector_lease_ttl_sec must exceed collector_reload_interval_sec")
         return self
 
     @property
@@ -123,7 +174,6 @@ class Settings(BaseSettings):
     def cors_origin_list(self) -> list[str]:
         """Comma-separated ``CORS_ORIGINS`` split into a clean list of origins."""
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
-
 
 
 @lru_cache

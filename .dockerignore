@@ -11,3 +11,11 @@
 serving/web/dist
 serving/web/test-results
 serving/web/playwright-report
+data
+outputs
+*.mp4
+*.pt
+*.onnx
+*.parquet
+*.ts
+*.flac

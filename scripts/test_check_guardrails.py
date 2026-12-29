@@ -8,6 +8,32 @@ from pathlib import Path
 
 from scripts.check_guardrails import run_all_checks
 
+V2_TOPICS = (
+    "livestream.media.segments",
+    "livestream.frames.ready",
+    "livestream.highlights.seeds",
+    "livestream.highlights.ready",
+    "livestream.clips.cut",
+    "livestream.clips.ready",
+    "livestream.pipeline.dlq",
+)
+V2_BANNED_MEDIA_FIELDS = (
+    "video_bytes",
+    "audio_bytes",
+    "raw_pcm",
+    "base64_video",
+    "base64_audio",
+    "frame_bytes",
+    "base64_frame",
+    "image_vector_bytes",
+)
+VLM_VENDOR_MODULES = (
+    "google.genai",
+    "google.generativeai",
+    "openai",
+    "anthropic",
+)
+
 
 class GuardrailsTestCase(unittest.TestCase):
     def _make_clean_repo(self, tmp: str) -> Path:
@@ -49,14 +75,73 @@ class GuardrailsTestCase(unittest.TestCase):
             self.assertTrue(any("VISION.md:1: FORBIDDEN_EM_DASH" in v for v in violations))
             self.assertTrue(any("VISION.md:2: BROKEN_DOC_LINK" in v for v in violations))
 
-    def test_raw_media_in_kafka_is_rejected(self) -> None:
+    def test_v2_claim_check_rejects_each_banned_media_field_for_each_topic(self) -> None:
+        for topic in V2_TOPICS:
+            for field in V2_BANNED_MEDIA_FIELDS:
+                with self.subTest(topic=topic, field=field):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        root = self._make_clean_repo(tmp)
+                        producer = root / "serving" / "collector" / "segment_processor.py"
+                        producer.parent.mkdir(parents=True)
+                        producer.write_text(
+                            f'TOPIC = "{topic}"\npayload = {{"{field}": b"raw"}}\n',
+                            encoding="utf-8",
+                        )
+                        violations = run_all_checks(root)
+                        self.assertTrue(
+                            any(
+                                "FORBIDDEN_RAW_MEDIA_IN_KAFKA" in v
+                                and "serving/collector/segment_processor.py" in v
+                                for v in violations
+                            ),
+                            violations,
+                        )
+
+    def test_v2_claim_check_allows_claim_check_topics_without_raw_media(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = self._make_clean_repo(tmp)
-            producer = root / "serving" / "ingest" / "kafka_producer.py"
+            producer = root / "serving" / "collector" / "segment_processor.py"
             producer.parent.mkdir(parents=True)
-            producer.write_text('payload = {"job_id": "1", "audio_bytes": b"123"}\n', encoding="utf-8")
+            topic_lines = "\n".join(f'TOPIC_{index} = "{topic}"' for index, topic in enumerate(V2_TOPICS))
+            producer.write_text(
+                f'{topic_lines}\npayload = {{"artifact_uri": "s3://highlight-lake/features/sample/"}}\n',
+                encoding="utf-8",
+            )
             violations = run_all_checks(root)
-            self.assertTrue(any("FORBIDDEN_RAW_MEDIA_IN_KAFKA" in v for v in violations))
+            self.assertFalse(any("FORBIDDEN_RAW_MEDIA_IN_KAFKA" in v for v in violations), violations)
+
+    def test_vlm_sdk_imports_are_rejected_outside_provider_package(self) -> None:
+        for module in VLM_VENDOR_MODULES:
+            with self.subTest(module=module):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = self._make_clean_repo(tmp)
+                    adapter = root / "serving" / "api" / "vlm_adapter.py"
+                    adapter.parent.mkdir(parents=True)
+                    adapter.write_text(f"import {module}\n", encoding="utf-8")
+                    violations = run_all_checks(root)
+                    self.assertTrue(
+                        any(
+                            "DIRECT_VLM_SDK_IMPORT" in v
+                            and "serving/api/vlm_adapter.py" in v
+                            for v in violations
+                        ),
+                        violations,
+                    )
+
+    def test_vlm_sdk_imports_are_allowed_inside_provider_package(self) -> None:
+        for index, module in enumerate(VLM_VENDOR_MODULES):
+            with self.subTest(module=module):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = self._make_clean_repo(tmp)
+                    adapter = root / "serving" / "vlm_worker" / "providers" / f"provider_{index}.py"
+                    adapter.parent.mkdir(parents=True)
+                    adapter.write_text(f"import {module}\n", encoding="utf-8")
+                    violations = run_all_checks(root)
+                    relative_path = f"serving/vlm_worker/providers/provider_{index}.py"
+                    self.assertFalse(
+                        any("DIRECT_VLM_SDK_IMPORT" in v and relative_path in v for v in violations),
+                        violations,
+                    )
 
     def test_zero_edit_cutter_rejects_ffmpeg_filters(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

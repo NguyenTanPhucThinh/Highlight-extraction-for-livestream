@@ -43,12 +43,25 @@ SECRET_PATTERNS = (
     (re.compile(r'"private_key_id"\s*:\s*"[^"]{10,}"'), "GCP service account private key ID"),
 )
 
+V2_TOPICS = (
+    "livestream.media.segments",
+    "livestream.frames.ready",
+    "livestream.highlights.seeds",
+    "livestream.highlights.ready",
+    "livestream.clips.cut",
+    "livestream.clips.ready",
+    "livestream.pipeline.dlq",
+)
+
 BANNED_KAFKA_MEDIA_FIELDS = (
     "video_bytes",
     "audio_bytes",
     "raw_pcm",
     "base64_video",
     "base64_audio",
+    "frame_bytes",
+    "base64_frame",
+    "image_vector_bytes",
 )
 
 BANNED_FFMPEG_FLAGS = (
@@ -70,6 +83,12 @@ STT_VENDOR_MODULES = (
     "assemblyai",
     "google.cloud.speech",
     "azure.cognitiveservices.speech",
+)
+VLM_VENDOR_MODULES = (
+    "google.genai",
+    "google.generativeai",
+    "openai",
+    "anthropic",
 )
 
 MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#\s]+)(?:#[^)\s]+)?\)")
@@ -166,14 +185,14 @@ def check_kafka_claim_check(root: Path) -> list[str]:
         rel = path.relative_to(root).as_posix()
         text = path.read_text(encoding="utf-8", errors="ignore")
         lower_rel = rel.lower()
+        lower_text = text.lower()
         is_kafka_file = any(
-            token in lower_rel or token in text.lower()
+            token in lower_rel or token in lower_text
             for token in (
                 "kafka",
                 "confluent_kafka",
                 "aiokafka",
-                "livestream.audio.chunks",
-                "livestream.video.uploaded",
+                *V2_TOPICS,
             )
         )
         if not is_kafka_file:
@@ -209,14 +228,22 @@ def _imported_modules(tree: ast.AST) -> list[tuple[int, str]]:
                 found.append((node.lineno, alias.name))
         elif isinstance(node, ast.ImportFrom) and node.module:
             found.append((node.lineno, node.module))
+            for alias in node.names:
+                if alias.name != "*":
+                    found.append((node.lineno, f"{node.module}.{alias.name}"))
     return found
 
 
+def _module_matches(mod_name: str, vendor: str) -> bool:
+    return mod_name == vendor or mod_name.startswith(f"{vendor}.")
+
+
 def check_python_boundaries(root: Path) -> list[str]:
-    """Enforce serving/ decoupling from training/crawler/labeling and STT vendor SDK isolation."""
+    """Enforce serving/ decoupling from training/crawler/labeling and vendor SDK isolation."""
     violations: list[str] = []
     serving_dir = root / "serving"
     providers_dir = serving_dir / "stt" / "providers"
+    vlm_providers_dir = serving_dir / "vlm_worker" / "providers"
 
     for path in _iter_files(serving_dir, (".py",)):
         rel = path.relative_to(root).as_posix()
@@ -227,18 +254,33 @@ def check_python_boundaries(root: Path) -> list[str]:
             continue
 
         in_stt_providers = providers_dir in path.parents
+        in_vlm_providers = vlm_providers_dir in path.parents
+        reported_cross_boundary: set[tuple[int, str]] = set()
+        reported_stt_vendors: set[tuple[int, str]] = set()
+        reported_vlm_vendors: set[tuple[int, str]] = set()
         for lineno, mod_name in _imported_modules(tree):
             top = mod_name.split(".")[0]
-            if top in BANNED_CROSS_BOUNDARY_MODULES:
+            if top in BANNED_CROSS_BOUNDARY_MODULES and (lineno, top) not in reported_cross_boundary:
+                reported_cross_boundary.add((lineno, top))
                 violations.append(
                     f"{rel}:{lineno}: FORBIDDEN_CROSS_BOUNDARY_IMPORT: '{mod_name}' cannot be imported inside serving/"
                 )
-            if not in_stt_providers and any(
-                mod_name == vendor or mod_name.startswith(f"{vendor}.") for vendor in STT_VENDOR_MODULES
-            ):
-                violations.append(
-                    f"{rel}:{lineno}: DIRECT_STT_SDK_IMPORT: '{mod_name}' is allowed only under serving/stt/providers/"
-                )
+            if not in_stt_providers:
+                for vendor in STT_VENDOR_MODULES:
+                    if _module_matches(mod_name, vendor) and (lineno, vendor) not in reported_stt_vendors:
+                        reported_stt_vendors.add((lineno, vendor))
+                        violations.append(
+                            f"{rel}:{lineno}: DIRECT_STT_SDK_IMPORT: '{mod_name}' "
+                            "is allowed only under serving/stt/providers/"
+                        )
+            if not in_vlm_providers:
+                for vendor in VLM_VENDOR_MODULES:
+                    if _module_matches(mod_name, vendor) and (lineno, vendor) not in reported_vlm_vendors:
+                        reported_vlm_vendors.add((lineno, vendor))
+                        violations.append(
+                            f"{rel}:{lineno}: DIRECT_VLM_SDK_IMPORT: '{mod_name}' "
+                            "is allowed only under serving/vlm_worker/providers/"
+                        )
     return violations
 
 

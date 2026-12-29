@@ -8,15 +8,17 @@
 
 | Route | View Name | Primary Purpose | Core Components |
 | :--- | :--- | :--- | :--- |
-| `/` | **Workspace Overview & Multi-Upload** | Drag-and-drop N recorded `.mp4` videos in parallel and watch live pipeline progress | `BatchUploadDropzone`, `JobQueueTable`, `PipelineSummaryStrip` |
-| `/jobs/:jobId` | **Highlight Timeline & Shorts Viewer** | Inspect extracted highlight segments, play cut short `.mp4` clips inline, download clips, and inspect transcript context | `HighlightTimelineBar`, `ShortClipPlayer`, `HighlightListCard`, `TranscriptDrawer` |
-| `/telemetry` | **SE363 System Telemetry** | Monitor Big Data runtime performance across parallel videos for live course evaluation | `LatencyPercentileChart`, `ThroughputBarChart`, `KafkaLagGauge`, `ServiceHealthGrid` |
+| `/` | **Channel Watchlist & Active Sessions** | Manage watched TikTok channels, trigger Live Replay fixtures, and monitor live/replay sessions by `processed_minutes` over SSE | `ChannelWatchlistPanel`, `AddChannelForm`, `ReplayLauncherCard`, `SessionQueueTable`, `PipelineSummaryStrip` |
+| `/sessions/:sessionId` | **5s Timeline & Shorts Viewer** | Inspect 5s `model2_score`/chat curves, `seed_frame` markers, `-120s..+180s` probe overlay, `20-300s` clips (`learned` vs. `fixed` mode), inline MP4 playback, and 2-phase VLM product/price/promo cards | `FiveSecondTimelineBar`, `ShortClipPlayer`, `ClipVlmProductCard`, `SeedListPanel` |
+| `/telemetry` | **SE363 10-Stage System Telemetry** | Monitor Big Data runtime performance across live and replay sessions for course evaluation | `LatencyPercentileChart`, `ThroughputBarChart`, `KafkaLagGauge`, `ServiceHealthGrid` (`encoder`, `model2`, `expansion`) |
 
 ---
 
 ## 2. Key Interaction Rules
 
-1. **Parallel Upload Queue:** Selecting multiple files issues per-file `POST /api/v1/uploads/init` requests, streams each `.mp4` directly to MinIO via presigned `PUT` with independent progress bars/retries, and confirms via `POST /api/v1/uploads/{job_id}/complete` (`202 Accepted`) to attach live SSE tracking.
-2. **Progressive Mid-Video Clip Playback:** While a job is still `STREAMING`, `job.clips_updated` SSE events increment `clip_count` live and `/jobs/:jobId` lets operators preview and download already-cut clips immediately while dynamic ranks update as new highlights arrive.
-3. **Zero-Edit Playback Clarity:** Clip cards display exact `start_sec -> end_sec`, `duration_sec`, `confidence`, and `cut_mode` (`stream_copy` vs `accurate_reencode`) along with one-click download.
-4. **Telemetry Polling / Stream Window:** The telemetry page queries `GET /api/v1/telemetry/summary` on a 5-second interval and displays explicit `p50` / `p95` stage timings plus Kafka consumer lag.
+1. **Watchlist Hot-Reload:** Channel edits persist to PostgreSQL; collectors leasing via `SKIP LOCKED` pick up changes within 5 seconds and push `channel.status` over SSE.
+2. **One-Click Live Replay:** Launch deterministic replays (`source_path`, `speed`: `1x`, `4x`, `max`) via `POST /api/v1/sessions/replay`.
+3. **2-Phase Progressive Clip Delivery:**
+   - On `session.clip_cut`, the clip appears immediately with playable MP4 stream, download button, `expansion_mode` (`learned` / `fixed`), and a subtle `Enriching with VLM...` badge (`vlm_status=PENDING`).
+   - On `session.clip_enriched`, `product_name`, `price_text`, `promo_text`, and `product-image` populate in place without interrupting video playback.
+4. **10-Stage Telemetry Polling:** Polls `GET /api/v1/telemetry/summary` every 5 seconds for `p50`/`p95` across all 10 stages, Kafka lag, and `live_min_per_wall_min`.
