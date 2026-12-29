@@ -1,7 +1,8 @@
-"""Zero-edit clip cutting service."""
+"""Zero-edit multi-segment clip cutting service."""
 
 from .ffmpeg_cut import (
     DEFAULT_CUT_POLICY,
+    DEFAULT_MAX_KEYFRAME_SNAP_SEC,
     ClipProbeResult,
     CutMode,
     CutResult,
@@ -9,17 +10,20 @@ from .ffmpeg_cut import (
     CutterError,
     CutTimeoutError,
     MediaProbeError,
-    VideoInputCache,
-    build_accurate_reencode_command,
-    build_stream_copy_command,
+    SegmentInputCache,
+    SegmentSource,
+    build_concat_reencode_command,
+    build_concat_stream_copy_command,
     clamp_interval,
-    cut_clip,
+    cut_clip_from_segments,
     probe_clip,
     sweep_stale_caches,
+    write_concat_manifest,
 )
 
 __all__ = [
     "DEFAULT_CUT_POLICY",
+    "DEFAULT_MAX_KEYFRAME_SNAP_SEC",
     "ClipProbeResult",
     "CutMode",
     "CutResult",
@@ -27,11 +31,13 @@ __all__ = [
     "CutTimeoutError",
     "CutterError",
     "MediaProbeError",
-    "VideoInputCache",
-    "build_accurate_reencode_command",
-    "build_stream_copy_command",
+    "SegmentInputCache",
+    "SegmentSource",
+    "build_concat_reencode_command",
+    "build_concat_stream_copy_command",
     "clamp_interval",
-    "cut_clip",
+    "cut_clip_from_segments",
     "probe_clip",
     "sweep_stale_caches",
+    "write_concat_manifest",
 ]

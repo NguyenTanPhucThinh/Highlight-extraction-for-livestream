@@ -1,8 +1,6 @@
-"""Pluggable post-clip VLM adapters, independent of the worker consumer lifecycle."""
+"""Pluggable post-clip VLM adapters and async Pipeline 3 enrichment worker."""
 
-import httpx
-
-from serving.common.config import Settings, get_settings
+from serving.common.stt import VLMKeyframeInput
 
 from .contracts import (
     VLMConfigurationError,
@@ -12,20 +10,24 @@ from .contracts import (
     VLMProvider,
     VLMRetryableError,
 )
-from .providers import GeminiVLMProvider, MockVLMProvider, OpenAICompatibleVLMProvider
+from .keyframes import select_keyframes
+from .providers import GeminiVLMProvider, MockVLMProvider, OpenAICompatibleVLMProvider, create_vlm_provider
+from .throttling import TokenBucket
+from .worker import VLMWorker
 
-__all__ = ["VLMConfigurationError", "VLMError", "VLMExtractRequest", "VLMExtractResponse", "VLMProvider",
-           "VLMRetryableError", "create_vlm_provider"]
-
-
-def create_vlm_provider(settings: Settings | None = None, *, http_client: httpx.Client | None = None) -> VLMProvider:
-    """Select a provider without substituting mocks for missing commercial credentials."""
-    settings = settings or get_settings()
-    if settings.vlm_provider == "mock":
-        return MockVLMProvider()
-    provider = GeminiVLMProvider if settings.vlm_provider == "gemini" else OpenAICompatibleVLMProvider
-    url = settings.vlm_base_url
-    if settings.vlm_provider == "gemini" and not url:
-        url = "https://generativelanguage.googleapis.com/v1beta"
-    return provider(api_key=settings.vlm_api_key, base_url=url, model=settings.vlm_model,
-                    timeout_sec=settings.vlm_timeout_sec, http_client=http_client)
+__all__ = [
+    "GeminiVLMProvider",
+    "MockVLMProvider",
+    "OpenAICompatibleVLMProvider",
+    "TokenBucket",
+    "VLMConfigurationError",
+    "VLMError",
+    "VLMExtractRequest",
+    "VLMExtractResponse",
+    "VLMKeyframeInput",
+    "VLMProvider",
+    "VLMRetryableError",
+    "VLMWorker",
+    "create_vlm_provider",
+    "select_keyframes",
+]

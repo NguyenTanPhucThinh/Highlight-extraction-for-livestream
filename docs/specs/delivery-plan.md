@@ -39,9 +39,9 @@
 - [x] Pass `tests/test_spark_stream_logic.py` (including out-of-order segments, checkpoint replay, and `group_runs` streaming vs. batch equivalence).
 
 ## Phase 5: Zero-Edit Cutter & Async Pipeline 3 VLM Worker (`serving/cutter/`, `serving/vlm_worker/`)
-- [ ] Refactor `serving/cutter/` for multi-segment FFmpeg `concat` `-c copy` (filter-free re-encode fallback when drift > `CLIP_MAX_KEYFRAME_SNAP_SEC=3.5`) -> `clips` (`cut_status='READY'`, `vlm_status='PENDING'`; idempotent `cut_status='FAILED'` upsert on permanent failure) -> `livestream.clips.cut` (key `clip_id`, carrying `active_shopping_snapshot_at_start`).
-- [ ] Implement `serving/vlm_worker/` consuming `livestream.clips.cut`: SigLIP-guided 4-6 keyframe sampling, Python `tarfile` JPEG extraction, pluggable `VLMProvider` (`mock`/`gemini`/`openai_compatible`) with per-replica token bucket + `Retry-After` backoff + Kafka `consumer.pause()`/`resume()`, transcript + `active_shopping_snapshot_at_start` + in-clip `OecLiveShoppingEvent` snapshots -> `product.jpg` + `clips` update (`vlm_status='READY'|'FAILED'`) -> `livestream.clips.ready`.
-- [ ] Pass `tests/test_clip_cutter.py`, VLM worker tests, and zero-edit guardrails.
+- [x] Refactor `serving/cutter/` for multi-segment FFmpeg `concat` `-c copy` (filter-free re-encode fallback when drift > `CLIP_MAX_KEYFRAME_SNAP_SEC=3.5`) -> `clips` (`cut_status='READY'`, `vlm_status='PENDING'`; idempotent `cut_status='FAILED'` upsert on permanent failure) -> `livestream.clips.cut` (key `clip_id`, carrying `active_shopping_snapshot_at_start`).
+- [x] Implement `serving/vlm_worker/` consuming `livestream.clips.cut`: SigLIP-guided 4-6 keyframe sampling, Python `tarfile` JPEG extraction, pluggable `VLMProvider` (`mock`/`gemini`/`openai_compatible`) with per-replica token bucket + `Retry-After` backoff + Kafka `consumer.pause()`/`resume()`, transcript + `active_shopping_snapshot_at_start` + in-clip `OecLiveShoppingEvent` snapshots -> `product.jpg` + `clips` update (`vlm_status='READY'|'FAILED'`) -> `livestream.clips.ready`.
+- [x] Pass `tests/test_clip_cutter.py`, VLM worker tests, and zero-edit guardrails.
 
 > **Deferred Large-Scale Proposals:** Production-scale ideas beyond the local 15 GiB / SE363 baseline (windowed Parquet compaction, async DB sink, isolated re-encode pool, API gateway, `720 px` Laplacian sampling, reconnect grace window, dual SLA, VLM schema cross-check/DLQ replay) are preserved separately in [`future-scale-out-proposals.md`](future-scale-out-proposals.md).
 
