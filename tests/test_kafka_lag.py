@@ -21,7 +21,7 @@ def test_native_lag_probe_failure_does_not_exit_the_caller(monkeypatch, caplog):
                     "resource.setrlimit(resource.RLIMIT_CORE, (0, 0)); os.kill(os.getpid(), signal.SIGSEGV)"], **kwargs)
 
     monkeypatch.setattr(kafka.subprocess, "run", fault)
-    groups = (("livestream-ingest", "livestream.video.uploaded"),)
+    groups = (("feature-fanout", "livestream.media.segments"),)
     assert kafka._run_lag_probe("broker:9092", groups, 1.0) is None
     assert f"status {-signal.SIGSEGV}" in caplog.text
 
@@ -93,18 +93,18 @@ def _install_probe(monkeypatch, committed, latest=10):
 
 def test_lag_probe_requires_every_partition_committed(monkeypatch):
     _install_probe(monkeypatch, {0: 4, 1: 5})
-    assert kafka_lag_probe.read_group_lag("broker:9092", "livestream-ingest", "orders", 1.0) is None
+    assert kafka_lag_probe.read_group_lag("broker:9092", "feature-fanout", "orders", 1.0) is None
 
 def test_lag_probe_sums_all_committed_partitions(monkeypatch):
     _install_probe(monkeypatch, {0: 4, 1: 5, 2: 6}, latest=10)
-    assert kafka_lag_probe.read_group_lag("broker:9092", "livestream-ingest", "orders", 1.0) == 15
+    assert kafka_lag_probe.read_group_lag("broker:9092", "feature-fanout", "orders", 1.0) == 15
 
 def test_lag_probe_declines_partial_group_subset(monkeypatch):
     def fake(broker, group_id, topic_name, timeout_sec):
         return None if group_id == "clip-cutter" else 3
 
     monkeypatch.setattr(kafka_lag_probe, "read_group_lag", fake)
-    groups = [("livestream-ingest", "livestream.video.uploaded"), ("clip-cutter", "livestream.highlights.ready")]
+    groups = [("feature-fanout", "livestream.media.segments"), ("clip-cutter", "livestream.highlights.ready")]
     assert kafka_lag_probe.read_lag("broker:9092", groups, 1.0) is None
 
 def test_deployed_groups_follow_configured_topics():

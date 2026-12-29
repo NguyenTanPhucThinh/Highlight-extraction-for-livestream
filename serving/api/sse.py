@@ -1,4 +1,6 @@
-"""Fan out committed cutter events and reconcile job state through PostgreSQL."""
+"""Fan out committed Kafka pipeline events and reconcile v2 DB state over SSE."""
+
+from __future__ import annotations
 
 import asyncio
 import json
@@ -18,88 +20,179 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
 from serving.api.deps import ApiResources
-from serving.common.events import ClipsReadyEvent
+from serving.common.events import ClipCutEvent, ClipsReadyEvent, HighlightSeedEvent
 
 logger = logging.getLogger(__name__)
 _CONNECT_SNAPSHOT = text("SELECT pg_current_snapshot()::text")
 _PG_COMMIT_TS_ENABLED = text("SHOW track_commit_timestamp")
-_SNAPSHOT_COLUMNS = """
-    SELECT jobs.id AS job_id, jobs.status, jobs.total_chunks, jobs.processed_chunks,
-           jobs.error_message, jobs.highlights_finalized, jobs.updated_at,
-           (SELECT COUNT(*) FROM clips WHERE clips.job_id = jobs.id) AS clip_count,
-           (SELECT MAX(clips.created_at) FROM clips WHERE clips.job_id = jobs.id) AS latest_clip_at
+
+_CHANNEL_COLUMNS = """
+    SELECT id AS channel_id, unique_id, display_name, enabled, live_status,
+           active_session_id, last_error, updated_at
 """
-_SNAPSHOT = text(_SNAPSHOT_COLUMNS + "FROM jobs")
-_PG_SNAPSHOT = text(
-    _SNAPSHOT_COLUMNS
-    + ", NOT pg_visible_in_snapshot(jobs.xmin::text::xid8, CAST(:snap AS pg_snapshot)) AS committed_after_connect, "
-    + "COALESCE((SELECT BOOL_OR(NOT pg_visible_in_snapshot(clips.xmin::text::xid8, CAST(:snap AS pg_snapshot))) "
-    + "FROM clips WHERE clips.job_id = jobs.id), FALSE) AS clip_committed_after_connect "
-    + "FROM jobs",
+_CHANNELS = text(_CHANNEL_COLUMNS + "FROM channels ORDER BY created_at DESC, id DESC")
+_PG_CHANNELS = text(
+    _CHANNEL_COLUMNS
+    + ", NOT pg_visible_in_snapshot(channels.xmin::text::xid8, CAST(:snap AS pg_snapshot)) AS committed_after_connect "
+    + "FROM channels ORDER BY created_at DESC, id DESC",
 )
-_PG_COMMIT_TS_SNAPSHOT = text(
-    _SNAPSHOT_COLUMNS
-    + ", COALESCE(pg_xact_commit_timestamp(jobs.xmin) >= :connected_at, FALSE) AS committed_after_connect, "
-    + "COALESCE((SELECT BOOL_OR(COALESCE(pg_xact_commit_timestamp(clips.xmin) >= :connected_at, FALSE)) "
-    + "FROM clips WHERE clips.job_id = jobs.id), FALSE) AS clip_committed_after_connect "
-    + "FROM jobs",
+_PG_COMMIT_TS_CHANNELS = text(
+    _CHANNEL_COLUMNS
+    + ", COALESCE(pg_xact_commit_timestamp(channels.xmin) >= :connected_at, FALSE) AS committed_after_connect "
+    + "FROM channels ORDER BY created_at DESC, id DESC",
 )
-_CLIPS_COLUMNS = """
-    SELECT clips.id AS clip_id, clips.job_id, clips.created_at, highlights.batch_seq
+
+_SESSION_COLUMNS = """
+    SELECT sessions.id AS session_id, sessions.channel_id, sessions.source_mode,
+           sessions.status, sessions.ws_status, sessions.total_segments,
+           sessions.processed_segments, sessions.processed_minutes,
+           sessions.highlights_finalized, sessions.error_message, sessions.updated_at,
+           (SELECT COUNT(*) FROM clips WHERE clips.session_id = sessions.id) AS clip_count
+"""
+_SESSIONS = text(_SESSION_COLUMNS + "FROM sessions")
+_PG_SESSIONS = text(
+    _SESSION_COLUMNS
+    + ", NOT pg_visible_in_snapshot(sessions.xmin::text::xid8, CAST(:snap AS pg_snapshot)) AS committed_after_connect "
+    + "FROM sessions",
+)
+_PG_COMMIT_TS_SESSIONS = text(
+    _SESSION_COLUMNS
+    + ", COALESCE(pg_xact_commit_timestamp(sessions.xmin) >= :connected_at, FALSE) AS committed_after_connect "
+    + "FROM sessions",
+)
+
+_SEED_COLUMNS = """
+    SELECT id AS seed_id, session_id, run_start_frame, run_end_frame, seed_frame,
+           seed_sec, run_frame_count, confidence, model_version, status, created_at
+"""
+_SEEDS = text(_SEED_COLUMNS + "FROM highlight_seeds ORDER BY created_at ASC, seed_frame ASC, id ASC")
+_PG_SEEDS = text(
+    _SEED_COLUMNS
+    + ", NOT pg_visible_in_snapshot("
+    + "highlight_seeds.xmin::text::xid8, CAST(:snap AS pg_snapshot)) AS committed_after_connect "
+    + "FROM highlight_seeds ORDER BY created_at ASC, seed_frame ASC, id ASC",
+)
+_PG_COMMIT_TS_SEEDS = text(
+    _SEED_COLUMNS
+    + ", COALESCE(pg_xact_commit_timestamp(highlight_seeds.xmin) >= :connected_at, FALSE) AS committed_after_connect "
+    + "FROM highlight_seeds ORDER BY created_at ASC, seed_frame ASC, id ASC",
+)
+
+_CLIP_COLUMNS = """
+    SELECT clips.id AS clip_id, clips.session_id, clips.highlight_id, clips.cut_status,
+           clips.cut_mode, clips.actual_start_sec, clips.actual_end_sec, clips.duration_sec,
+           clips.vlm_status, clips.product_name, clips.price_text, clips.promo_text,
+           clips.product_image_uri, clips.created_at, clips.updated_at, highlights.batch_seq
 """
 _CLIPS = text(
-    _CLIPS_COLUMNS
+    _CLIP_COLUMNS
     + "FROM clips JOIN highlights ON highlights.id = clips.highlight_id "
     + "ORDER BY highlights.batch_seq ASC, clips.created_at ASC, clips.id ASC",
 )
 _PG_CLIPS = text(
-    _CLIPS_COLUMNS
+    _CLIP_COLUMNS
     + ", NOT pg_visible_in_snapshot(clips.xmin::text::xid8, CAST(:snap AS pg_snapshot)) AS committed_after_connect "
     + "FROM clips JOIN highlights ON highlights.id = clips.highlight_id "
     + "ORDER BY highlights.batch_seq ASC, clips.created_at ASC, clips.id ASC",
 )
 _PG_COMMIT_TS_CLIPS = text(
-    _CLIPS_COLUMNS
+    _CLIP_COLUMNS
     + ", COALESCE(pg_xact_commit_timestamp(clips.xmin) >= :connected_at, FALSE) AS committed_after_connect "
     + "FROM clips JOIN highlights ON highlights.id = clips.highlight_id "
     + "ORDER BY highlights.batch_seq ASC, clips.created_at ASC, clips.id ASC",
 )
 
-@dataclass(frozen=True)
-class _ClipInfo:
-    """Persisted clip metadata used to populate DB-fallback clip notifications."""
+RelayEvent = HighlightSeedEvent | ClipCutEvent | ClipsReadyEvent
 
-    clip_id: str
-    batch_seq: int
-    created_at: datetime
-    committed_after_connect: bool | None = None
 
 @dataclass(frozen=True)
-class _Snapshot:
-    """One job's subscriber-facing state plus commit visibility metadata."""
+class _RelayItem:
+    event: RelayEvent | None = None
+    resync_reason: str | None = None
 
+
+@dataclass(frozen=True)
+class _ChannelSnapshot:
     payload: dict[str, Any]
     updated_at: datetime
     committed_after_connect: bool | None = None
-    clip_committed_after_connect: bool | None = None
-    latest_clip_at: datetime | None = None
-    clips: tuple[_ClipInfo, ...] = ()
+
+
+@dataclass(frozen=True)
+class _SessionSnapshot:
+    payload: dict[str, Any]
+    updated_at: datetime
+    committed_after_connect: bool | None = None
+
+
+@dataclass(frozen=True)
+class _SeedSnapshot:
+    payload: dict[str, Any]
+    session_id: str
+    seed_id: str
+    created_at: datetime
+    committed_after_connect: bool | None = None
+
+
+@dataclass(frozen=True)
+class _ClipSnapshot:
+    payload: dict[str, Any]
+    session_id: str
+    clip_id: str
+    cut_status: str
+    vlm_status: str
+    created_at: datetime
+    updated_at: datetime
+    committed_after_connect: bool | None = None
+
+
+@dataclass(frozen=True)
+class _FullSnapshot:
+    channels: dict[str, _ChannelSnapshot]
+    sessions: dict[str, _SessionSnapshot]
+    seeds: tuple[_SeedSnapshot, ...]
+    clips: tuple[_ClipSnapshot, ...]
+
 
 def _timestamp(value: Any) -> datetime:
-    """Normalize a dialect-specific timestamp value to an aware UTC datetime."""
     parsed = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
     return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed
 
+
+def _parse_kafka_event(raw_value: Any, topic: str | None, resources: ApiResources) -> RelayEvent | None:
+    if isinstance(raw_value, (bytes, bytearray)):
+        raw_text = raw_value.decode("utf-8", errors="strict")
+    elif isinstance(raw_value, str):
+        raw_text = raw_value
+    else:
+        return None
+    settings = resources.settings
+    if topic == settings.kafka_topic_highlights_seeds:
+        return HighlightSeedEvent.model_validate_json(raw_text)
+    if topic == settings.kafka_topic_clips_cut:
+        return ClipCutEvent.model_validate_json(raw_text)
+    if topic == settings.kafka_topic_clips_ready:
+        return ClipsReadyEvent.model_validate_json(raw_text)
+    parsed = json.loads(raw_text)
+    if not isinstance(parsed, dict):
+        return None
+    if "seed_id" in parsed:
+        return HighlightSeedEvent.model_validate(parsed)
+    if "clip_minio_uri" in parsed:
+        return ClipCutEvent.model_validate(parsed)
+    return ClipsReadyEvent.model_validate(parsed)
+
+
 class KafkaRelay:
-    """Run one consumer per API process, regardless of how many browsers are open."""
+    """Run one consumer per API process across seeds, cut clips, and VLM ready topics."""
 
     def __init__(self, resources: ApiResources) -> None:
         self.resources = resources
-        self.subscribers: set[asyncio.Queue[ClipsReadyEvent]] = set()
+        self.subscribers: set[asyncio.Queue[_RelayItem]] = set()
         self.task: asyncio.Task[None] | None = None
         self.stop = asyncio.Event()
 
-    async def __aenter__(self) -> "KafkaRelay":
+    async def __aenter__(self) -> KafkaRelay:
         return self
 
     async def __aexit__(
@@ -110,24 +203,32 @@ class KafkaRelay:
             await self.task
 
     @asynccontextmanager
-    async def subscribe(self) -> AsyncIterator[asyncio.Queue[ClipsReadyEvent]]:
-        queue: asyncio.Queue[ClipsReadyEvent] = asyncio.Queue(maxsize=64)
+    async def subscribe(self) -> AsyncIterator[asyncio.Queue[_RelayItem]]:
+        queue: asyncio.Queue[_RelayItem] = asyncio.Queue(maxsize=64)
         self.subscribers.add(queue)
         if self.task is None:
             self.task = asyncio.create_task(self._run())
         try:
             yield queue
         finally:
-            self.subscribers.remove(queue)
+            self.subscribers.discard(queue)
 
     async def _run(self) -> None:
         resources = self.resources
+        settings = resources.settings
+        topics = [
+            settings.kafka_topic_highlights_seeds,
+            settings.kafka_topic_clips_cut,
+            settings.kafka_topic_clips_ready,
+        ]
         while not self.stop.is_set():
             consumer = None
             try:
                 consumer = await run_in_threadpool(
-                    resources.kafka_consumer_factory, resources.settings, f"api-sse-{uuid4()}",
-                    [resources.settings.kafka_topic_clips_ready],
+                    resources.kafka_consumer_factory,
+                    settings,
+                    f"api-sse-{uuid4()}",
+                    topics,
                     **{"isolation.level": "read_committed", "auto.offset.reset": "latest"},
                 )
                 while not self.stop.is_set():
@@ -137,15 +238,24 @@ class KafkaRelay:
                     if message.error():
                         logger.debug("SSE Kafka poll unavailable; database reconciliation remains active")
                         continue
+                    topic_attr = getattr(message, "topic", None)
+                    topic_name = topic_attr() if callable(topic_attr) else None
                     try:
-                        event = ClipsReadyEvent.model_validate_json(message.value())
-                    except (ValidationError, TypeError):
-                        logger.warning("Ignoring an invalid clips-ready event")
+                        event = _parse_kafka_event(message.value(), topic_name, resources)
+                    except (ValidationError, TypeError, ValueError):
+                        logger.warning("Ignoring an invalid SSE Kafka payload")
                         continue
-                    for queue in self.subscribers:
+                    if event is None:
+                        continue
+                    item = _RelayItem(event=event)
+                    for queue in list(self.subscribers):
                         if queue.full():
-                            queue.get_nowait()
-                        queue.put_nowait(event)
+                            while not queue.empty():
+                                with suppress(asyncio.QueueEmpty):
+                                    queue.get_nowait()
+                            queue.put_nowait(_RelayItem(resync_reason="queue_overflow"))
+                        else:
+                            queue.put_nowait(item)
             except Exception:
                 logger.warning("SSE Kafka consumer unavailable; database reconciliation remains active", exc_info=True)
             finally:
@@ -159,8 +269,8 @@ class KafkaRelay:
             except TimeoutError:
                 pass
 
+
 def _capture_connect_snapshot(resources: ApiResources) -> str | None:
-    """Capture an MVCC snapshot at subscribe time without touching the jobs table."""
     if resources.db_engine.dialect.name != "postgresql":
         return None
     with resources.db_engine.begin() as connection:
@@ -168,183 +278,337 @@ def _capture_connect_snapshot(resources: ApiResources) -> str | None:
         return str(connection.execute(_CONNECT_SNAPSHOT).scalar_one())
 
 
-def _rows_to_clips(rows: Iterable[Any]) -> dict[str, tuple[_ClipInfo, ...]]:
-    grouped: dict[str, list[_ClipInfo]] = {}
-    for row in rows:
-        job_id = str(row["job_id"])
-        committed = row["committed_after_connect"] if "committed_after_connect" in row else None
-        grouped.setdefault(job_id, []).append(
-            _ClipInfo(
-                clip_id=str(row["clip_id"]),
-                batch_seq=int(row["batch_seq"]),
-                created_at=_timestamp(row["created_at"]),
-                committed_after_connect=None if committed is None else bool(committed),
-            ),
-        )
-    return {job_id: tuple(items) for job_id, items in grouped.items()}
-
-
-def _rows_to_snapshot(rows: Iterable[Any], clip_rows: Iterable[Any] = ()) -> dict[str, _Snapshot]:
-    clips_by_job = _rows_to_clips(clip_rows)
-    snapshot: dict[str, _Snapshot] = {}
+def _build_channels(rows: Iterable[Any]) -> dict[str, _ChannelSnapshot]:
+    channels: dict[str, _ChannelSnapshot] = {}
     for row in rows:
         record = dict(row)
         updated_at = _timestamp(record.pop("updated_at"))
         committed = record.pop("committed_after_connect", None)
-        clip_committed = record.pop("clip_committed_after_connect", None)
-        latest_clip_raw = record.pop("latest_clip_at", None)
-        job_id = str(record["job_id"])
-        record["job_id"] = job_id
-        record["highlights_finalized"] = bool(record["highlights_finalized"])
-        snapshot[job_id] = _Snapshot(
+        channel_id = str(record["channel_id"])
+        record["channel_id"] = channel_id
+        record["enabled"] = bool(record["enabled"])
+        if record["active_session_id"] is not None:
+            record["active_session_id"] = str(record["active_session_id"])
+        channels[channel_id] = _ChannelSnapshot(
             payload=record,
             updated_at=updated_at,
             committed_after_connect=None if committed is None else bool(committed),
-            clip_committed_after_connect=None if clip_committed is None else bool(clip_committed),
-            latest_clip_at=None if latest_clip_raw is None else _timestamp(latest_clip_raw),
-            clips=clips_by_job.get(job_id, ()),
         )
-    return snapshot
+    return channels
 
 
-def _snapshot(resources: ApiResources, connect_snapshot: str | None = None) -> dict[str, _Snapshot]:
-    return _poll_snapshot(resources, connect_snapshot)[0]
+def _build_sessions(rows: Iterable[Any]) -> dict[str, _SessionSnapshot]:
+    sessions: dict[str, _SessionSnapshot] = {}
+    for row in rows:
+        record = dict(row)
+        updated_at = _timestamp(record.pop("updated_at"))
+        committed = record.pop("committed_after_connect", None)
+        session_id = str(record["session_id"])
+        record["session_id"] = session_id
+        if record["channel_id"] is not None:
+            record["channel_id"] = str(record["channel_id"])
+        record["highlights_finalized"] = bool(record["highlights_finalized"])
+        record["processed_minutes"] = float(record["processed_minutes"] or 0.0)
+        sessions[session_id] = _SessionSnapshot(
+            payload=record,
+            updated_at=updated_at,
+            committed_after_connect=None if committed is None else bool(committed),
+        )
+    return sessions
+
+
+def _build_seeds(rows: Iterable[Any]) -> tuple[_SeedSnapshot, ...]:
+    items: list[_SeedSnapshot] = []
+    for row in rows:
+        record = dict(row)
+        created_at = _timestamp(record.pop("created_at"))
+        committed = record.pop("committed_after_connect", None)
+        seed_id = str(record["seed_id"])
+        session_id = str(record["session_id"])
+        record["seed_id"] = seed_id
+        record["session_id"] = session_id
+        items.append(
+            _SeedSnapshot(
+                payload=record,
+                session_id=session_id,
+                seed_id=seed_id,
+                created_at=created_at,
+                committed_after_connect=None if committed is None else bool(committed),
+            ),
+        )
+    return tuple(items)
+
+
+def _build_clips(rows: Iterable[Any]) -> tuple[_ClipSnapshot, ...]:
+    items: list[_ClipSnapshot] = []
+    for row in rows:
+        record = dict(row)
+        created_at = _timestamp(record.pop("created_at"))
+        updated_at = _timestamp(record.pop("updated_at"))
+        committed = record.pop("committed_after_connect", None)
+        product_image_uri = record.pop("product_image_uri", None)
+        clip_id = str(record["clip_id"])
+        session_id = str(record["session_id"])
+        highlight_id = str(record["highlight_id"])
+        cut_status = str(record["cut_status"])
+        vlm_status = str(record["vlm_status"])
+        record["clip_id"] = clip_id
+        record["session_id"] = session_id
+        record["highlight_id"] = highlight_id
+        record["stream_url"] = None if cut_status == "FAILED" else f"/api/v1/clips/{clip_id}/stream"
+        record["download_url"] = None if cut_status == "FAILED" else f"/api/v1/clips/{clip_id}/download"
+        record["image_url"] = (
+            f"/api/v1/clips/{clip_id}/product-image"
+            if vlm_status == "READY" and product_image_uri
+            else None
+        )
+        items.append(
+            _ClipSnapshot(
+                payload=record,
+                session_id=session_id,
+                clip_id=clip_id,
+                cut_status=cut_status,
+                vlm_status=vlm_status,
+                created_at=created_at,
+                updated_at=updated_at,
+                committed_after_connect=None if committed is None else bool(committed),
+            ),
+        )
+    return tuple(items)
+
 
 def _poll_snapshot(
-    resources: ApiResources, connect_snapshot: str | None = None, connected_at: datetime | None = None,
-) -> tuple[dict[str, _Snapshot], bool]:
+    resources: ApiResources,
+    connect_snapshot: str | None = None,
+    connected_at: datetime | None = None,
+) -> tuple[_FullSnapshot, bool]:
     if resources.db_engine.dialect.name == "postgresql":
         with resources.db_engine.begin() as connection:
             connection.execute(text("SET LOCAL TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
             connection.execute(text("SET LOCAL statement_timeout = 5000"))
             if connect_snapshot is not None:
-                return _rows_to_snapshot(
-                    connection.execute(_PG_SNAPSHOT, {"snap": connect_snapshot}).mappings(),
-                    connection.execute(_PG_CLIPS, {"snap": connect_snapshot}).mappings(),
+                params = {"snap": connect_snapshot}
+                return _FullSnapshot(
+                    channels=_build_channels(connection.execute(_PG_CHANNELS, params).mappings()),
+                    sessions=_build_sessions(connection.execute(_PG_SESSIONS, params).mappings()),
+                    seeds=_build_seeds(connection.execute(_PG_SEEDS, params).mappings()),
+                    clips=_build_clips(connection.execute(_PG_CLIPS, params).mappings()),
                 ), True
             if connected_at is not None and connection.execute(_PG_COMMIT_TS_ENABLED).scalar_one() == "on":
-                return _rows_to_snapshot(
-                    connection.execute(_PG_COMMIT_TS_SNAPSHOT, {"connected_at": connected_at}).mappings(),
-                    connection.execute(_PG_COMMIT_TS_CLIPS, {"connected_at": connected_at}).mappings(),
+                params = {"connected_at": connected_at}
+                return _FullSnapshot(
+                    channels=_build_channels(connection.execute(_PG_COMMIT_TS_CHANNELS, params).mappings()),
+                    sessions=_build_sessions(connection.execute(_PG_COMMIT_TS_SESSIONS, params).mappings()),
+                    seeds=_build_seeds(connection.execute(_PG_COMMIT_TS_SEEDS, params).mappings()),
+                    clips=_build_clips(connection.execute(_PG_COMMIT_TS_CLIPS, params).mappings()),
                 ), True
-            return _rows_to_snapshot(
-                connection.execute(_SNAPSHOT).mappings(),
-                connection.execute(_CLIPS).mappings(),
+            return _FullSnapshot(
+                channels=_build_channels(connection.execute(_CHANNELS).mappings()),
+                sessions=_build_sessions(connection.execute(_SESSIONS).mappings()),
+                seeds=_build_seeds(connection.execute(_SEEDS).mappings()),
+                clips=_build_clips(connection.execute(_CLIPS).mappings()),
             ), False
     with resources.db_engine.connect() as connection:
-        return _rows_to_snapshot(
-            connection.execute(_SNAPSHOT).mappings(),
-            connection.execute(_CLIPS).mappings(),
+        return _FullSnapshot(
+            channels=_build_channels(connection.execute(_CHANNELS).mappings()),
+            sessions=_build_sessions(connection.execute(_SESSIONS).mappings()),
+            seeds=_build_seeds(connection.execute(_SEEDS).mappings()),
+            clips=_build_clips(connection.execute(_CLIPS).mappings()),
         ), False
 
-def _frame(event: str, payload: dict[str, Any]) -> str:
-    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
 
-def _clips_updated_frames(state: dict[str, Any], new_clips: list[_ClipInfo]) -> list[str]:
-    if not new_clips:
-        return [_frame("job.clips_updated", {**state, "batch_seq": None, "new_clip_ids": []})]
-    grouped: dict[int, list[str]] = {}
-    for clip in sorted(new_clips, key=lambda item: item.batch_seq):
-        grouped.setdefault(clip.batch_seq, []).append(clip.clip_id)
-    return [
-        _frame("job.clips_updated", {**state, "batch_seq": batch_seq, "new_clip_ids": clip_ids})
-        for batch_seq, clip_ids in grouped.items()
-    ]
+def _frame(event: str, payload: dict[str, Any], *, event_id: str | None = None) -> str:
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    prefix = f"id: {event_id}\n" if event_id is not None else ""
+    return f"{prefix}event: {event}\ndata: {body}\n\n"
 
 
-def _clip_is_new(clip: _ClipInfo, *, connected_at: datetime) -> bool:
-    if clip.committed_after_connect is not None:
-        return clip.committed_after_connect
-    return clip.created_at >= connected_at
+def _is_new(committed: bool | None, stamp: datetime, *, connected_at: datetime) -> bool:
+    return committed if committed is not None else stamp >= connected_at
 
 
 def _reconcile_snapshot(
-    current: dict[str, _Snapshot],
-    previous: dict[str, dict[str, Any]],
-    clip_counts: dict[str, int],
+    current: _FullSnapshot,
+    previous_channels: dict[str, dict[str, Any]],
+    previous_sessions: dict[str, dict[str, Any]],
     acknowledged: dict[str, str],
+    seen_seeds: dict[str, set[str]],
+    seen_cut_clips: dict[str, set[str]],
+    seen_enriched_clips: dict[str, set[str]],
     *,
     initialized: bool,
     connected_at: datetime,
-    seen_clip_ids: dict[str, set[str]] | None = None,
 ) -> list[str]:
     frames: list[str] = []
-    seen_map = seen_clip_ids if seen_clip_ids is not None else {}
-    for job_id, entry in current.items():
-        state = entry.payload
-        old = previous.get(job_id)
-        status, count = state["status"], state["clip_count"]
-        prior_count = clip_counts.get(job_id, 0)
-        seen = seen_map.setdefault(job_id, set())
-        terminal = status in {"READY", "FAILED"}
+
+    for channel_id, entry in current.channels.items():
         if not initialized:
-            should_emit = (
-                entry.committed_after_connect
-                if entry.committed_after_connect is not None
-                else entry.updated_at >= connected_at
-            )
+            if _is_new(entry.committed_after_connect, entry.updated_at, connected_at=connected_at):
+                frames.append(_frame("channel.status", entry.payload))
+        elif entry.payload != previous_channels.get(channel_id):
+            frames.append(_frame("channel.status", entry.payload))
 
-            if entry.clips:
-                new_clips = [
-                    clip for clip in entry.clips
-                    if clip.clip_id not in seen and _clip_is_new(clip, connected_at=connected_at)
-                ]
-                seen.update(clip.clip_id for clip in entry.clips)
-                clip_should_emit = bool(new_clips)
-            else:
-                new_clips = []
-                if entry.clip_committed_after_connect is not None:
-                    clip_should_emit = entry.clip_committed_after_connect
-                else:
-                    clip_should_emit = entry.latest_clip_at is not None and entry.latest_clip_at >= connected_at
+    for seed in current.seeds:
+        seen = seen_seeds.setdefault(seed.session_id, set())
+        if seed.seed_id in seen:
+            continue
+        seen.add(seed.seed_id)
+        if not initialized and not _is_new(seed.committed_after_connect, seed.created_at, connected_at=connected_at):
+            continue
+        frames.append(_frame("session.seed_detected", seed.payload))
 
-            if terminal:
-                already_acked = acknowledged.get(job_id) == status
-                acknowledged[job_id] = status
-                if should_emit and not already_acked:
-                    frames.append(_frame("job.completed" if status == "READY" else "job.failed", state))
-            else:
-                if should_emit:
-                    frames.append(_frame("job.progress", state))
-                if clip_should_emit and (new_clips or count > prior_count):
-                    frames.extend(_clips_updated_frames(state, new_clips))
+    for clip in current.clips:
+        cut_seen = seen_cut_clips.setdefault(clip.session_id, set())
+        enriched_seen = seen_enriched_clips.setdefault(clip.session_id, set())
+        if not initialized:
+            if clip.clip_id not in cut_seen:
+                cut_seen.add(clip.clip_id)
+                if _is_new(clip.committed_after_connect, clip.created_at, connected_at=connected_at):
+                    frames.append(_frame("session.clip_cut", clip.payload))
+            if clip.vlm_status in {"READY", "FAILED"} and clip.clip_id not in enriched_seen:
+                enriched_seen.add(clip.clip_id)
+                if _is_new(clip.committed_after_connect, clip.updated_at, connected_at=connected_at):
+                    frames.append(_frame("session.clip_enriched", clip.payload))
         else:
-            new_clips = [clip for clip in entry.clips if clip.clip_id not in seen]
-            seen.update(clip.clip_id for clip in new_clips)
-            if not terminal and state != old:
-                frames.append(_frame("job.progress", state))
-            if status != "READY" and (new_clips or (not entry.clips and count > prior_count)):
-                frames.extend(_clips_updated_frames(state, new_clips))
-            if terminal and acknowledged.get(job_id) != status:
-                acknowledged[job_id] = status
-                frames.append(_frame("job.completed" if status == "READY" else "job.failed", state))
-        clip_counts[job_id] = max(prior_count, count, len(seen))
-    for removed_id in previous.keys() - current.keys():
-        clip_counts.pop(removed_id, None)
+            if clip.clip_id not in cut_seen:
+                cut_seen.add(clip.clip_id)
+                frames.append(_frame("session.clip_cut", clip.payload))
+            if clip.vlm_status in {"READY", "FAILED"} and clip.clip_id not in enriched_seen:
+                enriched_seen.add(clip.clip_id)
+                frames.append(_frame("session.clip_enriched", clip.payload))
+
+    for session_id, entry in current.sessions.items():
+        state = entry.payload
+        status = state["status"]
+        terminal = status in {"READY", "PARTIAL", "FAILED"}
+        if not initialized:
+            should_emit = _is_new(entry.committed_after_connect, entry.updated_at, connected_at=connected_at)
+            if terminal:
+                already_acked = acknowledged.get(session_id) == status
+                acknowledged[session_id] = status
+                if should_emit and not already_acked:
+                    frames.append(_frame("session.failed" if status == "FAILED" else "session.completed", state))
+            elif should_emit:
+                frames.append(_frame("session.progress", state))
+        else:
+            if not terminal and state != previous_sessions.get(session_id):
+                frames.append(_frame("session.progress", state))
+            if terminal and acknowledged.get(session_id) != status:
+                acknowledged[session_id] = status
+                frames.append(_frame("session.failed" if status == "FAILED" else "session.completed", state))
+
+    for removed_id in previous_sessions.keys() - current.sessions.keys():
         acknowledged.pop(removed_id, None)
-        seen_map.pop(removed_id, None)
+        seen_seeds.pop(removed_id, None)
+        seen_cut_clips.pop(removed_id, None)
+        seen_enriched_clips.pop(removed_id, None)
+
     return frames
 
 
-async def stream_jobs(resources: ApiResources, relay: KafkaRelay) -> AsyncIterator[str]:
-    """Send live deltas without blocking connection setup, heartbeats, or Kafka delivery on DB reads."""
+def _kafka_item_to_frames(
+    item: _RelayItem,
+    acknowledged: dict[str, str],
+    seen_seeds: dict[str, set[str]],
+    seen_cut_clips: dict[str, set[str]],
+    seen_enriched_clips: dict[str, set[str]],
+) -> list[str]:
+    if item.resync_reason is not None:
+        return [_frame("session.resync", {"reason": item.resync_reason})]
+    event = item.event
+    if event is None:
+        return []
+    session_id = event.session_id
+    if isinstance(event, HighlightSeedEvent):
+        seen = seen_seeds.setdefault(session_id, set())
+        if event.seed_id in seen:
+            return []
+        seen.add(event.seed_id)
+        return [_frame("session.seed_detected", event.model_dump(mode="json"))]
+    if isinstance(event, ClipCutEvent):
+        seen = seen_cut_clips.setdefault(session_id, set())
+        if event.clip_id in seen:
+            return []
+        seen.add(event.clip_id)
+        payload = {
+            **event.model_dump(mode="json", include={
+                "session_id", "clip_id", "highlight_id", "batch_seq", "start_sec", "end_sec", "seed_sec",
+            }),
+            "cut_status": "READY",
+            "vlm_status": "PENDING",
+            "stream_url": f"/api/v1/clips/{event.clip_id}/stream",
+            "download_url": f"/api/v1/clips/{event.clip_id}/download",
+        }
+        return [_frame("session.clip_cut", payload)]
+    if isinstance(event, ClipsReadyEvent):
+        frames: list[str] = []
+        if event.clip_count > 0 and event.clip_id is not None:
+            enriched = seen_enriched_clips.setdefault(session_id, set())
+            if event.clip_id not in enriched:
+                enriched.add(event.clip_id)
+                payload = {
+                    **event.model_dump(mode="json", include={
+                        "session_id", "clip_id", "highlight_id", "batch_seq", "status",
+                        "vlm_status", "product_name", "price_text", "clip_count",
+                    }),
+                    "image_url": (
+                        f"/api/v1/clips/{event.clip_id}/product-image"
+                        if event.vlm_status == "READY"
+                        else None
+                    ),
+                }
+                frames.append(_frame("session.clip_enriched", payload))
+        if event.is_final_batch and session_id not in acknowledged:
+            acknowledged[session_id] = event.status
+            frames.append(
+                _frame(
+                    "session.completed",
+                    {
+                        "session_id": session_id,
+                        "status": event.status,
+                        "batch_seq": event.batch_seq,
+                        "clip_count": event.clip_count,
+                    },
+                ),
+            )
+        return frames
+    return []
+
+
+async def stream_sessions(
+    resources: ApiResources,
+    relay: KafkaRelay,
+    *,
+    last_event_id: str | None = None,
+) -> AsyncIterator[str]:
+    """Push 2-phase clip, seed, channel, and session updates over SSE."""
     connected_at = datetime.now(UTC)
     if resources.db_engine.dialect.name == "sqlite":
         connected_at = connected_at.replace(microsecond=0)
-    previous: dict[str, dict[str, Any]] = {}
-    clip_counts: dict[str, int] = {}
+
+    previous_channels: dict[str, dict[str, Any]] = {}
+    previous_sessions: dict[str, dict[str, Any]] = {}
     acknowledged: dict[str, str] = {}
-    seen_clip_ids: dict[str, set[str]] = {}
+    seen_seeds: dict[str, set[str]] = {}
+    seen_cut_clips: dict[str, set[str]] = {}
+    seen_enriched_clips: dict[str, set[str]] = {}
+    event_seq = 0
+
+    def with_id(raw_frame: str) -> str:
+        nonlocal event_seq
+        event_seq += 1
+        return f"id: {event_seq}\n{raw_frame}" if not raw_frame.startswith("id: ") else raw_frame
+
     loop = asyncio.get_running_loop()
     next_poll = loop.time()
     next_ping = next_poll + 15
     initialized = False
     initial_poll_failed = False
     connect_snapshot: str | None = None
-    poll_task: asyncio.Task[tuple[dict[str, _Snapshot], bool]] | None = None
-    queue_task: asyncio.Task[ClipsReadyEvent] | None = None
+    poll_task: asyncio.Task[tuple[_FullSnapshot, bool]] | None = None
+    queue_task: asyncio.Task[_RelayItem] | None = None
 
-    async def poll_once() -> tuple[dict[str, _Snapshot], bool]:
+    async def poll_once() -> tuple[_FullSnapshot, bool]:
         return await to_thread.run_sync(
             _poll_snapshot, resources, connect_snapshot, connected_at, abandon_on_cancel=True,
         )
@@ -361,6 +625,8 @@ async def stream_jobs(resources: ApiResources, relay: KafkaRelay) -> AsyncIterat
                 logger.debug("SSE connect snapshot unavailable", exc_info=True)
         snapshot_unavailable = resources.db_engine.dialect.name == "postgresql" and connect_snapshot is None
         yield ": connected\n\n"
+        if last_event_id and last_event_id.strip():
+            yield with_id(_frame("session.resync", {"reason": "last_event_id", "last_event_id": last_event_id.strip()}))
         try:
             while True:
                 now = loop.time()
@@ -391,38 +657,30 @@ async def stream_jobs(resources: ApiResources, relay: KafkaRelay) -> AsyncIterat
                             initial_poll_failed = True
                         logger.debug("SSE database poll unavailable", exc_info=True)
                     else:
-                        for frame in _reconcile_snapshot(
-                            current, previous, clip_counts, acknowledged,
+                        for raw_frame in _reconcile_snapshot(
+                            current,
+                            previous_channels,
+                            previous_sessions,
+                            acknowledged,
+                            seen_seeds,
+                            seen_cut_clips,
+                            seen_enriched_clips,
                             initialized=initialized,
                             connected_at=connected_at,
-                            seen_clip_ids=seen_clip_ids,
                         ):
-                            yield frame
+                            yield with_id(raw_frame)
                         if not initialized and not visibility_exact and (snapshot_unavailable or initial_poll_failed):
-                            yield _frame("job.resync", {"reason": "snapshot_unavailable"})
-                        previous = {job_id: entry.payload for job_id, entry in current.items()}
+                            yield with_id(_frame("session.resync", {"reason": "snapshot_unavailable"}))
+                        previous_channels = {cid: entry.payload for cid, entry in current.channels.items()}
+                        previous_sessions = {sid: entry.payload for sid, entry in current.sessions.items()}
                         initialized = True
                 if queue_task is not None and queue_task in done:
-                    event = queue_task.result()
+                    item = queue_task.result()
                     queue_task = None
-                    job_id = event.job_id
-                    if job_id in acknowledged:
-                        continue
-                    payload = event.model_dump(
-                        mode="json", include={"job_id", "status", "batch_seq", "new_clip_ids", "clip_count"},
-                    )
-                    seen = seen_clip_ids.setdefault(job_id, set())
-                    unseen_ids = [clip_id for clip_id in event.new_clip_ids if clip_id not in seen]
-                    seen.update(unseen_ids)
-                    prior_count = clip_counts.get(job_id, 0)
-                    clip_counts[job_id] = max(prior_count, event.clip_count, len(seen))
-                    if event.is_final_batch:
-                        acknowledged[job_id] = "READY"
-                        yield _frame("job.completed", payload)
-                    elif unseen_ids or event.clip_count > prior_count:
-                        if event.new_clip_ids:
-                            payload["new_clip_ids"] = unseen_ids
-                        yield _frame("job.clips_updated", payload)
+                    for raw_frame in _kafka_item_to_frames(
+                        item, acknowledged, seen_seeds, seen_cut_clips, seen_enriched_clips,
+                    ):
+                        yield with_id(raw_frame)
         finally:
             for task in (poll_task, queue_task):
                 if task is not None and not task.done():

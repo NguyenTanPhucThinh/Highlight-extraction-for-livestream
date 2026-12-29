@@ -1,5 +1,6 @@
 [tool.pytest.ini_options]
 pythonpath = ["."]
+testpaths = ["tests"]
 norecursedirs = [
     ".git",
     ".venv",

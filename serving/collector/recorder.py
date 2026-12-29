@@ -77,7 +77,7 @@ def finish_session(db_engine: Any, session_id: str, *, error: Exception | None =
                 "WHEN :failed THEN 'PARTIAL' ELSE status END, "
                 "error_message = COALESCE(:failure, error_message), "
                 "ws_status = CASE WHEN ws_status = 'CONNECTED' THEN 'DISCONNECTED' ELSE ws_status END "
-                "WHERE id = :session_id AND status IN ('RECORDING', 'STREAMING')"
+                "WHERE id = :session_id AND status IN ('RECORDING', 'STREAMING', 'FINALIZING')"
             ),
             {"session_id": session_id, "failed": error is not None, "failure": type(error).__name__ if error else None},
         )
@@ -624,11 +624,12 @@ class RollingSegmentRecorder:
             )
         connection.execute(
                 text(
-                    "UPDATE sessions SET status = :status, "
+                    "UPDATE sessions SET "
+                    "status = CASE WHEN status = 'FINALIZING' THEN 'FINALIZING' ELSE :status END, "
                     "total_segments = GREATEST(total_segments, :total_segments), "
                     "duration_sec = GREATEST(COALESCE(duration_sec, 0.0), :duration_sec), "
                     "updated_at = NOW() WHERE id = :session_id "
-                    "AND status IN ('RECORDING', 'STREAMING')"
+                    "AND status IN ('RECORDING', 'STREAMING', 'FINALIZING')"
                 ),
                 {
                     "status": SessionStatus.STREAMING.value,

@@ -8,8 +8,14 @@
   --color-muted: #475569;
   --color-accent: #2563eb;
   --color-ready: #16a34a;
+  --color-live: #ef4444;
   --color-active: #d97706;
+  --color-offline: #64748b;
   --color-failed: #dc2626;
+  --color-layer-seed: #f97316;
+  --color-layer-probe: #dbeafe;
+  --color-layer-clip: #2563eb;
+  --color-layer-activity: #0ea5e9;
 }
 
 @layer base {

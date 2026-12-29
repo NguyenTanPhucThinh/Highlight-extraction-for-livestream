@@ -11,8 +11,9 @@ services:
       args:
         MODEL_RUNTIME: onnx
     environment:
-      MODEL_INFERENCE_MODE: http
-      MODEL_ARTIFACT_URI: /models/m95/model.onnx
+      MODEL2_MODE: onnx
+      MODEL2_ARTIFACT_URI: /models/m95/model.onnx
+      MODEL2_MODEL_VERSION: m95-r1-dev
     volumes:
       - type: bind
         source: ${M95_MODEL_DIR:?Set M95_MODEL_DIR to an existing absolute host directory containing model.onnx and config.json}
@@ -24,7 +25,4 @@ services:
   spark-streaming:
     environment:
       DEPLOYMENT_MODE: served_ai
-      MODEL_INFERENCE_MODE: http
       MODEL_SERVICE_URL: http://model-service:8001
-      MODEL_WINDOW_SEGMENTS: '64'
-      MODEL_WINDOW_STRIDE: '32'

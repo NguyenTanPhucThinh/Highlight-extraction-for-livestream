@@ -46,7 +46,7 @@
 > **Deferred Large-Scale Proposals:** Production-scale ideas beyond the local 15 GiB / SE363 baseline (windowed Parquet compaction, async DB sink, isolated re-encode pool, API gateway, `720 px` Laplacian sampling, reconnect grace window, dual SLA, VLM schema cross-check/DLQ replay) are preserved separately in [`future-scale-out-proposals.md`](future-scale-out-proposals.md).
 
 ## Phase 6: FastAPI, React/Vite Dashboard, Docker Compose & SE363 Benchmarks
-- [ ] Refactor `serving/api/` (channels, sessions, replay, stop/delete, 2-phase SSE `clip_cut`/`clip_enriched`, clip range stream/download, product-image, 10-stage telemetry).
-- [ ] Refactor `serving/web/` (Watchlist + Live Replay on `/`, 5s timeline + seeds + 2-phase clip/VLM product-price cards on `/sessions/:sessionId`, 10-stage telemetry on `/telemetry`).
-- [ ] Update `serving/docker-compose.yml` (replace `ingest` with `collector` + `vlm-worker`, ~8.0-8.5 GiB laptop cap), `scripts/e2e_docker_smoke.py`, and run full verification (`pytest`, `npm run typecheck/lint/test`, `check_guardrails.py`, Docker smoke).
+- [x] Refactor `serving/api/` (channels, sessions, replay, stop/delete, 2-phase SSE `clip_cut`/`clip_enriched`, clip range stream/download, product-image, 10-stage telemetry).
+- [x] Refactor `serving/web/` (Watchlist + Live Replay on `/`, 5s timeline + seeds + 2-phase clip/VLM product-price cards on `/sessions/:sessionId`, 10-stage telemetry on `/telemetry`).
+- [x] Update `serving/docker-compose.yml` (replace `ingest` with `collector` + `vlm-worker`, ~8.0-8.5 GiB laptop cap), `scripts/e2e_docker_smoke.py`, and run full verification (`pytest`, `npm run typecheck/lint/test`, `check_guardrails.py`, Docker smoke).
 - [ ] Execute SE363 benchmarks (`B1`-`B4` + long-session `O(1)` memory check) per `docs/runbooks/se363-benchmark-runbook.md`.
