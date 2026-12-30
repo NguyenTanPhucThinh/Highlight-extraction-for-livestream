@@ -610,10 +610,10 @@ def test_ac4_spark_fanout_and_sink_persist_stt_api_and_feature_encode_traces(eng
 
 def test_ac4_spark_stateful_traces_roundtrip_encode_decode_and_persist_model2_and_expand(engine: Engine):
     sid = _seed_session(engine)
-    # Seed covering positive run (frames 0..2 -> expanded 0..100s) + overlapping run (frames 5..7 -> SKIPPED)
+    # Positive run (frames 0..2 -> 0..100s) + overlapping run (frames 6..8 -> SKIPPED; gap=3 > 2)
     models = Models(
-        {0: 0.9, 1: 0.9, 2: 0.9, 5: 0.85, 6: 0.85, 7: 0.85},
-        spans={2: (0.0, 100.0), 7: (20.0, 80.0)},
+        {0: 0.9, 1: 0.9, 2: 0.9, 6: 0.85, 7: 0.85, 8: 0.85},
+        spans={2: (0.0, 100.0), 8: (20.0, 80.0)},
     )
     stream_state = api("interval_decoder", "SessionStreamState")(sid)
     events = [
