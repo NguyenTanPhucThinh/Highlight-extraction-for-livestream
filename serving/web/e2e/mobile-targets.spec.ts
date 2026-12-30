@@ -101,6 +101,13 @@ for (const [layout, width, height, isMobile] of [
         await page.goto(routePath);
         await verifyLayout(page);
       }
+
+      for (const legacyPath of ['/downloads', '/exports']) {
+        await page.goto(legacyPath);
+        await expect(page).toHaveURL(/\/library$/);
+        await expect(page.getByTestId('library-explorer')).toBeVisible();
+        await verifyLayout(page);
+      }
     });
   });
 }

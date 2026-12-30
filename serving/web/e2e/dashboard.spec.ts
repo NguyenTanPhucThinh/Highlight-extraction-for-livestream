@@ -379,6 +379,10 @@ test('sidebar navigation, Operator Mode persistence, Live Overview, Channels, Se
   await expect(page).toHaveURL(/\/library$/);
   await expect(page.getByTestId('library-explorer')).toBeVisible();
 
+  await page.goto('/exports');
+  await expect(page).toHaveURL(/\/library$/);
+  await expect(page.getByTestId('library-explorer')).toBeVisible();
+
   // Turn Operator Mode back off for clean user screenshots
   await page.getByTestId('operator-mode-toggle').click();
   await expect(page.getByTestId('operator-mode-toggle')).toHaveAttribute('aria-checked', 'false');

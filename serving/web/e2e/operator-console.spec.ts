@@ -192,8 +192,8 @@ test('Operator Console all 7 screens, SSE pause/resume, targeted retry, split te
   // 1B. Library Preview Modal clip-level cross-link
   await page.goto('/library');
   await page.getByTestId(`channel-folder-${libraryChannels[0].channel_id}`).click();
-  await page.getByTestId('library-session-list').getByRole('button', { name: /Open Shorts/i }).click();
-  await page.getByTestId('library-clip-grid').getByRole('button', { name: 'Preview' }).click();
+  await page.getByTestId('library-session-list').getByTestId(`session-folder-${librarySessions[0].session_id}`).click();
+  await page.getByTestId('library-clip-list').getByRole('button', { name: 'Preview' }).click();
   const modalTraceLink = page.getByTestId('clip-preview-modal').getByTestId('clip-inspect-trace-link');
   await expect(modalTraceLink).toHaveAttribute(
     'href',
