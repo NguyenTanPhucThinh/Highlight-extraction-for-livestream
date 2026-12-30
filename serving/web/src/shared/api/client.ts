@@ -18,11 +18,21 @@ import type {
   LibraryClipsPage,
   LibraryClipsQuery,
   LibrarySessionSummary,
+  OperatorDataflowQuery,
+  OperatorDataflowResponse,
+  OperatorKafkaResponse,
+  OperatorLogsQuery,
+  OperatorLogsResponse,
+  OperatorRetryRequest,
+  OperatorRetryResponse,
+  OperatorServicesResponse,
+  OperatorTraceQuery,
   ReplayLaunchResponse,
   ReplayPayload,
   SessionDetail,
   SessionProgressResponse,
   SessionSummary,
+  SessionTraceResponse,
   Telemetry,
   UploadAbortResponse,
   UploadCompleteResponse,
@@ -61,7 +71,7 @@ function jsonRequest(method: 'POST' | 'PATCH', body: object): RequestInit {
   return { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
 }
 
-function buildQueryString(params: Record<string, string | number | undefined | null>): string {
+function buildQueryString(params: Record<string, string | number | boolean | undefined | null>): string {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
     if (value !== undefined && value !== null && value !== '') {
@@ -177,4 +187,38 @@ export const api = {
   telemetry: (window: number, signal?: AbortSignal) =>
     request<Telemetry>(`/telemetry/summary?window_minutes=${window}`, { signal }),
   health: (signal?: AbortSignal) => request<Health>('/health', { signal }),
+  getOperatorDataflow: (query?: OperatorDataflowQuery, signal?: AbortSignal) => {
+    const qs = buildQueryString({
+      session_id: query?.session_id,
+      window_minutes: query?.window_minutes,
+    });
+    return request<OperatorDataflowResponse>(`/operator/dataflow${qs}`, { signal });
+  },
+  getOperatorSessionTrace: (sessionId: string, query?: OperatorTraceQuery, signal?: AbortSignal) => {
+    const qs = buildQueryString({
+      entity_type: query?.entity_type,
+      entity_id: query?.entity_id,
+      stage: query?.stage,
+      status: query?.status,
+      only_slow_or_failed: query?.only_slow_or_failed,
+      q: query?.q,
+      limit: query?.limit,
+      offset: query?.offset,
+    });
+    return request<SessionTraceResponse>(`/operator/sessions/${encodeURIComponent(sessionId)}/trace${qs}`, { signal });
+  },
+  getOperatorKafka: (signal?: AbortSignal) => request<OperatorKafkaResponse>('/operator/kafka', { signal }),
+  getOperatorServices: (signal?: AbortSignal) => request<OperatorServicesResponse>('/operator/services', { signal }),
+  getOperatorLogs: (query?: OperatorLogsQuery, signal?: AbortSignal) => {
+    const qs = buildQueryString({
+      level: query?.level,
+      service: query?.service,
+      session_id: query?.session_id,
+      q: query?.q,
+      limit: query?.limit,
+    });
+    return request<OperatorLogsResponse>(`/operator/logs${qs}`, { signal });
+  },
+  retryOperatorTarget: (payload: OperatorRetryRequest) =>
+    request<OperatorRetryResponse>('/operator/retry', jsonRequest('POST', payload)),
 };

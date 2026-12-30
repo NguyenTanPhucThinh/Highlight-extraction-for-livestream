@@ -1,5 +1,6 @@
-import { Check, Download, X } from 'lucide-react';
+import { Check, Download, ExternalLink, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { apiUrl, errorMessage } from '../../shared/api/client';
 import type { ClipReviewPayload, ClipReviewStatus, ClipSummary } from '../../shared/api/types';
 import { cn } from '../../shared/lib/utils';
@@ -20,12 +21,14 @@ function reviewStatusLabel(status: ClipReviewStatus): string {
 
 export function ClipReviewControls({
   clip,
+  sessionId,
   rank,
   selectedForZip,
   onToggleSelectZip,
   onUpdateReview,
 }: {
   clip: ClipSummary;
+  sessionId?: string;
   rank: number;
   selectedForZip: boolean;
   onToggleSelectZip: (clipId: string) => void;
@@ -87,6 +90,17 @@ export function ClipReviewControls({
                 <Download size={15} aria-hidden="true" />
                 Download MP4
               </a>
+            </Button>
+          )}
+          {sessionId && (
+            <Button asChild variant="outline">
+              <Link
+                data-testid="clip-inspect-trace-link"
+                to={`/operator/sessions/${sessionId}/trace?entity_id=${encodeURIComponent(clip.clip_id)}&entity_type=clip`}
+              >
+                <ExternalLink size={15} aria-hidden="true" />
+                Inspect in Operator Trace
+              </Link>
             </Button>
           )}
         </div>

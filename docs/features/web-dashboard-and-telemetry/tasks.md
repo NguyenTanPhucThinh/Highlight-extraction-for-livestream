@@ -56,5 +56,5 @@
 
 ## Phase 6 - Frontend Operator Mode (`SYSTEM OPERATIONS`) & End-to-End Verification
 
-- [ ] Implement Operator screens: `/operator`, `/operator/dataflow`, `/operator/trace` + `/operator/sessions/:sessionId/trace`, `/operator/kafka`, `/operator/services`, `/operator/telemetry` (`/telemetry` alias), and `/operator/logs` with pause/resume SSE and targeted retry modals.
-- [ ] Run full verification suite (`typecheck`, `lint`, `vitest`, Playwright E2E across User + Operator flows, `pytest`, and `check_guardrails.py`).
+- [x] Implement Operator screens: `/operator`, `/operator/dataflow`, `/operator/trace` + `/operator/sessions/:sessionId/trace`, `/operator/kafka`, `/operator/services`, `/operator/telemetry` (`/telemetry` alias), and `/operator/logs` with pause/resume SSE and targeted retry modals.
+- [x] Run full verification suite (`typecheck`, `lint`, `vitest`, Playwright E2E across User + Operator flows, `pytest`, and `check_guardrails.py`).

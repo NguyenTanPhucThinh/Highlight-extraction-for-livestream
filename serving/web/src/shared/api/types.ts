@@ -492,6 +492,20 @@ export interface ModeStats {
   stage_latency_ms: Record<string, StageStats>;
 }
 
+export interface ThroughputScope {
+  window_minutes: number;
+  active_sessions: number;
+  completed_sessions: number;
+  live_minutes_processed: number;
+  unit: 'live_min_per_wall_min';
+  explanation: string;
+}
+
+export interface StageLatencyGroups {
+  per_stage_ms: Record<string, StageStats>;
+  end_to_end_ms: Record<string, StageStats>;
+}
+
 export interface Telemetry {
   window_minutes: number;
   active_sessions: number;
@@ -501,8 +515,11 @@ export interface Telemetry {
   live_channels: number;
   kafka_consumer_lag: number | null;
   kafka_lag_source: 'broker' | 'metrics_fallback' | 'unavailable';
+  kafka_lag_reason?: string | null;
   throughput_live_min_per_wall_min: number;
+  throughput_scope?: ThroughputScope | null;
   stage_latency_ms: Record<string, StageStats>;
+  stage_latency_groups?: StageLatencyGroups | null;
   deployment_mode_breakdown: Record<string, ModeStats>;
   generated_at: string;
 }
@@ -518,4 +535,218 @@ export interface DependencyCheck {
 export interface Health {
   status: 'ok' | 'degraded';
   dependencies: Record<string, DependencyCheck>;
+}
+
+export type OperatorHealthStatus = 'ok' | 'degraded' | 'error' | 'idle';
+export type TraceEntityType = 'segment' | 'seed' | 'clip' | 'session';
+export type TraceStatus = 'QUEUED' | 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'RETRYING' | 'SKIPPED';
+export type OperatorLogLevel = 'info' | 'warn' | 'error';
+export type OperatorRetryTargetType = 'clip_vlm' | 'clip_cut' | 'dlq_item' | 'segment_stage';
+
+export interface DurationPercentiles {
+  avg: number;
+  p50: number;
+  p95: number;
+}
+
+export interface DataflowNode {
+  node_id: string;
+  label: string;
+  stage: string;
+  status: OperatorHealthStatus;
+  in_count: number;
+  out_count: number;
+  queue_depth: number;
+  error_count: number;
+  retry_count: number;
+  wait_ms: DurationPercentiles;
+  processing_ms: DurationPercentiles;
+  p50_ms: number;
+  p95_ms: number;
+  last_item_at: string | null;
+  worker_ids: string[];
+  model_version: string | null;
+}
+
+export interface DataflowEdge {
+  from: string;
+  to: string;
+  topic: string;
+  lag: number | null;
+}
+
+export interface OperatorDataflowResponse {
+  scope: 'global' | 'session';
+  session_id: string | null;
+  window_minutes: number;
+  nodes: DataflowNode[];
+  edges: DataflowEdge[];
+  generated_at: string;
+}
+
+export interface OperatorDataflowQuery {
+  session_id?: string;
+  window_minutes?: number;
+}
+
+export interface TraceSpanItem {
+  trace_id: number;
+  session_id: string;
+  entity_type: TraceEntityType;
+  entity_id: string;
+  stage: string;
+  service_name: string;
+  worker_id: string | null;
+  status: TraceStatus;
+  queued_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  wait_ms: number | null;
+  processing_ms: number | null;
+  total_ms: number;
+  retry_count: number;
+  metadata_json: Record<string, unknown>;
+  error_message: string | null;
+}
+
+export interface SessionTraceResponse {
+  session_id: string;
+  total: number;
+  spans: TraceSpanItem[];
+}
+
+export interface OperatorTraceQuery {
+  entity_type?: TraceEntityType;
+  entity_id?: string;
+  stage?: string;
+  status?: TraceStatus;
+  only_slow_or_failed?: boolean;
+  q?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface KafkaPartitionInfo {
+  partition: number;
+  low_offset: number;
+  high_offset: number;
+  message_count: number;
+}
+
+export interface KafkaConsumerGroupInfo {
+  group_id: string;
+  committed_offset: number | null;
+  lag: number | null;
+}
+
+export interface KafkaTopicInfo {
+  topic: string;
+  status_reason: string;
+  partitions: KafkaPartitionInfo[];
+  total_messages: number;
+  consumer_groups: KafkaConsumerGroupInfo[];
+}
+
+export interface SparkCheckpointLagInfo {
+  source_topic: string;
+  latest_batch_id: number | null;
+  committed_offsets: Record<string, number>;
+  estimated_lag: number | null;
+  per_partition_lag: Record<string, number>;
+  last_batch_at: string | null;
+}
+
+export interface DlqPreviewItem {
+  topic: string;
+  partition: number;
+  offset: number;
+  timestamp: string | null;
+  source_stage: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  session_id: string | null;
+  entity_id: string | null;
+}
+
+export interface OperatorKafkaResponse {
+  probe_status: 'ok' | 'unavailable';
+  status_reason: string;
+  topics: KafkaTopicInfo[];
+  spark_checkpoint_lag: SparkCheckpointLagInfo | null;
+  dlq_count: number;
+  dlq_preview: DlqPreviewItem[];
+  generated_at: string;
+}
+
+export interface OperatorServiceStatus {
+  service_name: string;
+  status: OperatorHealthStatus;
+  latency_ms: number | null;
+  deployment_mode: string;
+  model_version: string | null;
+  queue_depth: number;
+  recent_error_count: number;
+  last_error: string | null;
+  last_activity_at: string | null;
+  config_summary: Record<string, unknown>;
+}
+
+export interface OperatorServicesResponse {
+  services: OperatorServiceStatus[];
+  generated_at: string;
+}
+
+export interface OperatorLogItem {
+  id: string;
+  timestamp: string;
+  level: OperatorLogLevel;
+  service: string;
+  stage: string | null;
+  session_id: string | null;
+  entity_type: string | null;
+  entity_id: string | null;
+  status: string | null;
+  message: string;
+}
+
+export interface OperatorLogsResponse {
+  items: OperatorLogItem[];
+  total: number;
+}
+
+export interface OperatorLogsQuery {
+  level?: OperatorLogLevel;
+  service?: string;
+  session_id?: string;
+  q?: string;
+  limit?: number;
+}
+
+export interface OperatorRetryRequest {
+  target_type: OperatorRetryTargetType;
+  target_id: string;
+  session_id?: string | null;
+}
+
+export interface OperatorRetryResponse {
+  accepted: boolean;
+  target_type: OperatorRetryTargetType;
+  target_id: string;
+  retry_queued_at: string;
+}
+
+export interface OperatorAlertSseEvent {
+  severity: OperatorLogLevel;
+  session_id?: string | null;
+  stage?: string | null;
+  service_name?: string | null;
+  entity_type?: string | null;
+  entity_id?: string | null;
+  message: string;
+  timestamp: string;
+}
+
+export interface OperatorResyncSseEvent {
+  reason?: string;
+  last_event_id?: string;
 }

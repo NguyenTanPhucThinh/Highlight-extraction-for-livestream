@@ -4,7 +4,12 @@ import { ChannelsPage } from './features/channels/ChannelsPage';
 import { SessionDetailPage } from './features/clips/SessionDetailPage';
 import { ExportsPage } from './features/exports/ExportsPage';
 import { LibraryPage } from './features/library/LibraryPage';
-import { OperatorPlaceholderPage } from './features/operator/OperatorPlaceholderPage';
+import { DataflowPage } from './features/operator/DataflowPage';
+import { KafkaBrokersPage } from './features/operator/KafkaBrokersPage';
+import { OperatorLogsPage } from './features/operator/OperatorLogsPage';
+import { OperatorOverviewPage } from './features/operator/OperatorOverviewPage';
+import { ServicesModelsPage } from './features/operator/ServicesModelsPage';
+import { SessionTracePage } from './features/operator/SessionTracePage';
 import { SessionsListPage } from './features/sessions/SessionsListPage';
 import {
   useSessionStream,
@@ -151,69 +156,13 @@ export function App() {
         <Route path="/downloads" element={<Navigate to="/exports" replace />} />
         <Route path="/telemetry" element={telemetryElement} />
         <Route path="/operator/telemetry" element={telemetryElement} />
-        <Route
-          path="/operator"
-          element={
-            <OperatorPlaceholderPage
-              title="Operator Overview"
-              scope="Global worker health, Kafka consumer lag, DLQ alerts, and fixture replay tools."
-            />
-          }
-        />
-        <Route
-          path="/operator/dataflow"
-          element={
-            <OperatorPlaceholderPage
-              title="Data Flow DAG"
-              scope="Live pipeline topology from collector through STT, encoder, Spark, cutter, and async VLM."
-            />
-          }
-        />
-        <Route
-          path="/operator/trace"
-          element={
-            <OperatorPlaceholderPage
-              title="Session Trace"
-              scope="Per-entity wait and processing latency waterfalls across pipeline stages."
-            />
-          }
-        />
-        <Route
-          path="/operator/sessions/:sessionId/trace"
-          element={
-            <OperatorPlaceholderPage
-              title="Session Trace Waterfall"
-              scope="Entity-level execution spans, retries, and failure details for the selected session."
-            />
-          }
-        />
-        <Route
-          path="/operator/kafka"
-          element={
-            <OperatorPlaceholderPage
-              title="Brokers & Queues"
-              scope="7-topic partition offsets, consumer group lag, Spark checkpoint attribution, and DLQ inspection."
-            />
-          }
-        />
-        <Route
-          path="/operator/services"
-          element={
-            <OperatorPlaceholderPage
-              title="Services & Models"
-              scope="Service readiness, loaded model versions, worker concurrency, and recent errors."
-            />
-          }
-        />
-        <Route
-          path="/operator/logs"
-          element={
-            <OperatorPlaceholderPage
-              title="Logs & Alerts"
-              scope="Structured pipeline error stream, DLQ alerts, and targeted recovery retries."
-            />
-          }
-        />
+        <Route path="/operator" element={<OperatorOverviewPage />} />
+        <Route path="/operator/dataflow" element={<DataflowPage />} />
+        <Route path="/operator/trace" element={<SessionTracePage />} />
+        <Route path="/operator/sessions/:sessionId/trace" element={<SessionTracePage />} />
+        <Route path="/operator/kafka" element={<KafkaBrokersPage />} />
+        <Route path="/operator/services" element={<ServicesModelsPage />} />
+        <Route path="/operator/logs" element={<OperatorLogsPage />} />
         <Route path="*" element={<h1>Page not found</h1>} />
       </Routes>
 

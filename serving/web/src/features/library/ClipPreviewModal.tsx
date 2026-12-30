@@ -103,12 +103,24 @@ export function ClipPreviewModal({
             </Button>
           </div>
 
-          <Button asChild variant="outline">
-            <Link to={`/sessions/${clip.session_id}`} onClick={onClose}>
-              Open Full Session
-              <ArrowUpRight size={15} aria-hidden="true" />
-            </Link>
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button asChild variant="outline">
+              <Link
+                data-testid="clip-inspect-trace-link"
+                to={`/operator/sessions/${clip.session_id}/trace?entity_id=${encodeURIComponent(clip.clip_id)}&entity_type=clip`}
+                onClick={onClose}
+              >
+                Inspect in Operator Trace
+                <ArrowUpRight size={15} aria-hidden="true" />
+              </Link>
+            </Button>
+            <Button asChild variant="outline">
+              <Link to={`/sessions/${clip.session_id}`} onClick={onClose}>
+                Open Full Session
+                <ArrowUpRight size={15} aria-hidden="true" />
+              </Link>
+            </Button>
+          </div>
         </div>
       </div>
     </Modal>

@@ -7,6 +7,7 @@ import {
   libraryChannels,
   libraryClips,
   librarySessions,
+  operatorDataflow,
   sessionDetail,
   sessionId,
   sessionProgress,
@@ -42,6 +43,8 @@ test('sidebar navigation, Operator Mode persistence, Live Overview, Channels, Se
   let uploadAborted = false;
 
   await page.route('**/api/v1/health', route => route.fulfill({ json: health }));
+  await page.route('**/api/v1/operator/stream', route => route.fulfill({ status: 204 }));
+  await page.route('**/api/v1/operator/dataflow*', route => route.fulfill({ json: operatorDataflow }));
   await page.route('**/api/v1/sessions/stream', route =>
     route.fulfill({
       contentType: 'text/event-stream',

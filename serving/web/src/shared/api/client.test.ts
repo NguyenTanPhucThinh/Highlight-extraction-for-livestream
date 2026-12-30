@@ -127,6 +127,42 @@ describe('API client', () => {
 
     await api.retryClipVlm('clip-1');
     expect(fetch).toHaveBeenLastCalledWith('https://api.example/api/v1/clips/clip-1/retry-vlm', { method: 'POST' });
+
+    await api.getOperatorDataflow({ session_id: 's1', window_minutes: 15 });
+    expect(fetch).toHaveBeenLastCalledWith(
+      'https://api.example/api/v1/operator/dataflow?session_id=s1&window_minutes=15',
+      { signal: undefined },
+    );
+
+    await api.getOperatorSessionTrace('s1', {
+      entity_type: 'clip',
+      entity_id: 'clip-1',
+      only_slow_or_failed: true,
+      q: 'timeout',
+    });
+    expect(fetch).toHaveBeenLastCalledWith(
+      'https://api.example/api/v1/operator/sessions/s1/trace?entity_type=clip&entity_id=clip-1&only_slow_or_failed=true&q=timeout',
+      { signal: undefined },
+    );
+
+    await api.getOperatorKafka();
+    expect(fetch).toHaveBeenLastCalledWith('https://api.example/api/v1/operator/kafka', { signal: undefined });
+
+    await api.getOperatorServices();
+    expect(fetch).toHaveBeenLastCalledWith('https://api.example/api/v1/operator/services', { signal: undefined });
+
+    await api.getOperatorLogs({ level: 'error', service: 'vlm-worker', session_id: 's1', limit: 50 });
+    expect(fetch).toHaveBeenLastCalledWith(
+      'https://api.example/api/v1/operator/logs?level=error&service=vlm-worker&session_id=s1&limit=50',
+      { signal: undefined },
+    );
+
+    await api.retryOperatorTarget({ target_type: 'clip_vlm', target_id: 'clip-1', session_id: 's1' });
+    expect(fetch).toHaveBeenLastCalledWith('https://api.example/api/v1/operator/retry', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target_type: 'clip_vlm', target_id: 'clip-1', session_id: 's1' }),
+    });
   });
 
   it('preserves cancellation and reports API or non-JSON errors', async () => {

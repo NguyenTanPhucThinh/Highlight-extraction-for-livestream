@@ -388,9 +388,13 @@ test('Phase 5 session detail shows stage progress, separated cards, evidence see
 
   await expect(page.getByTestId('session-stage-progress')).toContainText('Capture & Segmenting');
   await expect(page.getByTestId('session-engagement-summary')).toContainText('610');
-  await expect(page.getByRole('link', { name: /Inspect in Operator Trace/i })).toHaveAttribute(
+  await expect(page.getByRole('link', { name: /Inspect in Operator Trace/i }).first()).toHaveAttribute(
     'href',
     `/operator/sessions/${sessionDetail.session_id}/trace`,
+  );
+  await expect(page.getByTestId('clip-inspect-trace-link')).toHaveAttribute(
+    'href',
+    `/operator/sessions/${sessionDetail.session_id}/trace?entity_id=${enrichedDetail.highlights[0].clip!.clip_id}&entity_type=clip`,
   );
 
   // Separated Product vs Why This Highlight + Evidence seek + Uncertainties
