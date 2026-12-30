@@ -2,6 +2,7 @@
 
 from .ffmpeg_cut import (
     DEFAULT_CUT_POLICY,
+    DEFAULT_MAX_AV_SYNC_DRIFT_SEC,
     DEFAULT_MAX_KEYFRAME_SNAP_SEC,
     ClipProbeResult,
     CutMode,
@@ -14,8 +15,11 @@ from .ffmpeg_cut import (
     SegmentSource,
     build_concat_reencode_command,
     build_concat_stream_copy_command,
+    build_mpegts_reencode_command,
+    build_mpegts_stream_copy_command,
     clamp_interval,
     cut_clip_from_segments,
+    join_mpegts_segments,
     probe_clip,
     sweep_stale_caches,
     write_concat_manifest,
@@ -23,6 +27,7 @@ from .ffmpeg_cut import (
 
 __all__ = [
     "DEFAULT_CUT_POLICY",
+    "DEFAULT_MAX_AV_SYNC_DRIFT_SEC",
     "DEFAULT_MAX_KEYFRAME_SNAP_SEC",
     "ClipProbeResult",
     "CutMode",
@@ -35,8 +40,11 @@ __all__ = [
     "SegmentSource",
     "build_concat_reencode_command",
     "build_concat_stream_copy_command",
+    "build_mpegts_reencode_command",
+    "build_mpegts_stream_copy_command",
     "clamp_interval",
     "cut_clip_from_segments",
+    "join_mpegts_segments",
     "probe_clip",
     "sweep_stale_caches",
     "write_concat_manifest",

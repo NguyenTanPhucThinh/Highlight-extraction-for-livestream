@@ -120,6 +120,7 @@ class Settings(BaseSettings):
     clip_max_duration_sec: float = Field(default=300.0, gt=0.0)
     clip_cut_mode: Literal["stream_copy", "accurate_reencode"] = "stream_copy"
     clip_max_keyframe_snap_sec: float = Field(default=3.5, ge=0.0)
+    clip_max_av_sync_drift_sec: float = Field(default=0.05, ge=0.0)
 
     # --- Pipeline 3: async post-clip VLM enrichment ---
     vlm_provider: Literal["mock", "gemini", "openai_compatible"] = "mock"

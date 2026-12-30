@@ -90,6 +90,7 @@ def test_env_example_has_unique_keys_and_safe_defaults() -> None:
 
     for mock_key in ("STT_PROVIDER", "ENCODER_MODE", "MODEL2_MODE", "VLM_PROVIDER"):
         assert env_vars.get(mock_key) == "mock"
+    assert env_vars.get("CLIP_MAX_AV_SYNC_DRIFT_SEC") == "0.05"
     for secret_key in (
         "DEEPGRAM_API_KEY",
         "GOOGLE_APPLICATION_CREDENTIALS",

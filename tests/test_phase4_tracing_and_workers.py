@@ -450,16 +450,25 @@ class _MemoryS3:
         }
 
 
-def _build_synthetic_ts_segments(directory: Path, *, duration_sec: int = 20) -> list[tuple[int, Path, float, float]]:
+def _build_synthetic_ts_segments(
+    directory: Path,
+    *,
+    duration_sec: int = 20,
+    sample_rate_hz: int = 16000,
+    no_bframes: bool = False,
+) -> list[tuple[int, Path, float, float]]:
     directory.mkdir(parents=True, exist_ok=True)
     source = directory / "src.mp4"
+    video_args = ["-c:v", "libx264", "-g", "15", "-keyint_min", "15", "-sc_threshold", "0"]
+    if no_bframes:
+        video_args.extend(["-bf", "0"])
     subprocess.run(
         [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
             "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=15",
-            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000",
+            "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate={sample_rate_hz}",
             "-t", str(duration_sec),
-            "-c:v", "libx264", "-g", "15", "-keyint_min", "15", "-sc_threshold", "0",
+            *video_args,
             "-c:a", "aac",
             str(source),
         ],
@@ -656,7 +665,12 @@ def test_ac4_cutter_worker_writes_clip_cut_trace_events_success_and_failure(
     CutterWorker = importlib.import_module("serving.cutter.worker").CutterWorker
     SegmentInputCache = importlib.import_module("serving.cutter.ffmpeg_cut").SegmentInputCache
 
-    ts_segments = _build_synthetic_ts_segments(tmp_path / "cutter_segs", duration_sec=20)
+    ts_segments = _build_synthetic_ts_segments(
+        tmp_path / "cutter_segs",
+        duration_sec=20,
+        sample_rate_hz=48000,
+        no_bframes=True,
+    )
     sid = _seed_session(engine)
     seed_id = make_seed_id(sid, 1, 2)
     hid_ok = make_highlight_id(sid, 2.0, 16.0)
@@ -772,6 +786,7 @@ def test_ac4_cutter_worker_writes_clip_cut_trace_events_success_and_failure(
     assert ok_row["metadata_json"]["clip_id"] == clip_id
     assert ok_row["metadata_json"]["highlight_id"] == hid_ok
     assert ok_row["metadata_json"]["cut_mode"] == "stream_copy"
+    assert ok_row["metadata_json"]["av_sync_drift_sec"] <= 0.05
     assert ok_row["metadata_json"]["duration_sec"] > 0
     assert ok_row["metadata_json"]["file_size_bytes"] > 0
 

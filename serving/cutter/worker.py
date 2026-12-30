@@ -403,6 +403,7 @@ class CutterWorker:
                 highlight.end_sec,
                 mode=self.settings.clip_cut_mode,
                 max_keyframe_snap_sec=self.settings.clip_max_keyframe_snap_sec,
+                max_av_sync_drift_sec=self.settings.clip_max_av_sync_drift_sec,
                 policy=self.policy,
             )
 
@@ -476,6 +477,7 @@ class CutterWorker:
                         "duration_sec": cut.duration_sec,
                         "file_size_bytes": cut.file_size_bytes,
                         "keyframe_drift_sec": cut.keyframe_drift_sec,
+                        "av_sync_drift_sec": float(getattr(cut, "av_sync_drift_sec", 0.0) or 0.0),
                         **({"backfilled_segments": backfilled_segments} if backfilled_segments > 0 else {}),
                     },
                 )
