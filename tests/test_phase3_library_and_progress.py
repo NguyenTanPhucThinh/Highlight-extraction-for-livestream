@@ -320,20 +320,83 @@ def test_ac12_library_channels_ordering_counts_and_virtual_unassigned_bucket(lib
     c_older = _insert_channel(engine, "older_shop", priority="normal", group_name="fashion", live_status="OFFLINE")
     c_newer = _insert_channel(engine, "newer_shop", priority="high", group_name="beauty", live_status="LIVE")
     c_empty = _insert_channel(engine, "empty_shop", priority="low")
+    c_incomplete_only = _insert_channel(engine, "pending_shop", priority="normal", live_status="RECORDING")
 
     s_old = _insert_session(engine, channel_id=c_older, started_at=(now - timedelta(hours=3)).isoformat())
     s_new = _insert_session(engine, channel_id=c_newer, started_at=(now - timedelta(minutes=10)).isoformat())
+    s_new_incomplete = _insert_session(engine, channel_id=c_newer, started_at=(now - timedelta(minutes=5)).isoformat())
+    s_new_empty = _insert_session(engine, channel_id=c_newer, started_at=(now - timedelta(minutes=3)).isoformat())
+    s_incomplete_only = _insert_session(
+        engine, channel_id=c_incomplete_only, started_at=(now - timedelta(minutes=2)).isoformat()
+    )
+    s_u_incomplete = _insert_session(engine, channel_id=None, started_at=(now - timedelta(minutes=4)).isoformat())
 
     _insert_clip(engine, settings, store, s_old, review_status="APPROVED")
     _insert_clip(engine, settings, store, s_new, start_sec=10.0, end_sec=40.0, review_status="APPROVED")
     _insert_clip(engine, settings, store, s_new, start_sec=50.0, end_sec=90.0, review_status="UNREVIEWED")
+    # Incomplete clips in s_new_incomplete (including an APPROVED PENDING clip) must be excluded from all counts
+    _insert_clip(
+        engine,
+        settings,
+        store,
+        s_new_incomplete,
+        start_sec=10.0,
+        end_sec=40.0,
+        cut_status="READY",
+        vlm_status="PENDING",
+        review_status="APPROVED",
+    )
+    _insert_clip(
+        engine,
+        settings,
+        store,
+        s_new_incomplete,
+        start_sec=50.0,
+        end_sec=80.0,
+        cut_status="FAILED",
+        vlm_status="FAILED",
+    )
+    # Channel with only incomplete clips must not appear in Level 1
+    _insert_clip(
+        engine,
+        settings,
+        store,
+        s_incomplete_only,
+        start_sec=10.0,
+        end_sec=40.0,
+        cut_status="READY",
+        vlm_status="PENDING",
+        review_status="APPROVED",
+    )
+    _insert_clip(
+        engine,
+        settings,
+        store,
+        s_incomplete_only,
+        start_sec=50.0,
+        end_sec=80.0,
+        cut_status="FAILED",
+        vlm_status="PENDING",
+    )
+    # Unassigned session with only incomplete clip must not trigger unassigned bucket
+    _insert_clip(
+        engine,
+        settings,
+        store,
+        s_u_incomplete,
+        start_sec=10.0,
+        end_sec=40.0,
+        cut_status="READY",
+        vlm_status="FAILED",
+    )
+    assert s_new_empty is not None and c_empty is not None
 
     with TestClient(build_app()) as client:
-        # 1. Zero unassigned sessions -> no "unassigned" bucket
+        # 1. Zero completed unassigned sessions -> no "unassigned" bucket, empty/incomplete channels hidden
         res_no_unassigned = client.get("/api/v1/library/channels")
         assert res_no_unassigned.status_code == 200
         items = res_no_unassigned.json()
-        assert [row["channel_id"] for row in items] == [c_newer, c_older, c_empty]
+        assert [row["channel_id"] for row in items] == [c_newer, c_older]
         assert all(row["channel_id"] != "unassigned" for row in items)
 
         first = items[0]
@@ -347,11 +410,7 @@ def test_ac12_library_channels_ordering_counts_and_virtual_unassigned_bucket(lib
         assert first["latest_session_id"] == s_new
         assert first["latest_session_at"] is not None
 
-        assert items[2]["session_count"] == 0
-        assert items[2]["clip_count"] == 0
-        assert items[2]["latest_session_at"] is None
-
-    # 2. Add unassigned session -> virtual "unassigned" bucket appears
+    # 2. Add unassigned session with completed clip -> virtual "unassigned" bucket appears
     s_unassigned = _insert_session(engine, channel_id=None, started_at=(now - timedelta(minutes=1)).isoformat())
     _insert_clip(engine, settings, store, s_unassigned, review_status="APPROVED")
 
@@ -376,6 +435,7 @@ def test_ac13_library_channel_sessions_pagination_thumbnails_and_errors(library_
     now = datetime.now(UTC)
 
     chan_id = _insert_channel(engine, "alpha_shop")
+    chan_incomplete_id = _insert_channel(engine, "incomplete_shop")
     s_old = _insert_session(
         engine,
         channel_id=chan_id,
@@ -390,14 +450,53 @@ def test_ac13_library_channel_sessions_pagination_thumbnails_and_errors(library_
         started_at=(now - timedelta(minutes=20)).isoformat(),
         duration_sec=900.0,
     )
+    s_incomplete = _insert_session(
+        engine,
+        channel_id=chan_id,
+        room_title="Pending Only Live",
+        started_at=(now - timedelta(minutes=15)).isoformat(),
+        duration_sec=300.0,
+    )
+    s_empty = _insert_session(
+        engine,
+        channel_id=chan_id,
+        room_title="Empty Live",
+        started_at=(now - timedelta(minutes=10)).isoformat(),
+        duration_sec=200.0,
+    )
+    s_chan_incomplete = _insert_session(
+        engine,
+        channel_id=chan_incomplete_id,
+        room_title="Incomplete Channel Live",
+        started_at=(now - timedelta(minutes=12)).isoformat(),
+    )
     s_unassigned = _insert_session(
         engine,
         channel_id=None,
         room_title="Uploaded Replay",
         started_at=(now - timedelta(minutes=5)).isoformat(),
     )
+    s_unassigned_incomplete = _insert_session(
+        engine,
+        channel_id=None,
+        room_title="Failed Upload Replay",
+        started_at=(now - timedelta(minutes=3)).isoformat(),
+    )
 
-    # Higher-ranked clip in s_new is VLM PENDING, lower-ranked has READY thumbnail -> cover uses highest-ranked READY
+    _insert_clip(
+        engine,
+        settings,
+        store,
+        s_old,
+        start_sec=10.0,
+        end_sec=40.0,
+        confidence=0.80,
+        vlm_status="READY",
+        review_status="UNREVIEWED",
+        product_name="Old Product",
+        with_thumbnail=True,
+    )
+    # Higher-ranked clip in s_new is VLM PENDING (and APPROVED), lower-ranked is READY -> only READY counts
     _insert_clip(
         engine,
         settings,
@@ -407,6 +506,7 @@ def test_ac13_library_channel_sessions_pagination_thumbnails_and_errors(library_
         end_sec=40.0,
         confidence=0.95,
         vlm_status="PENDING",
+        review_status="APPROVED",
         with_thumbnail=False,
     )
     cid_ready = _insert_clip(
@@ -422,7 +522,38 @@ def test_ac13_library_channel_sessions_pagination_thumbnails_and_errors(library_
         product_name="Kem chong nang",
         with_thumbnail=True,
     )
+    _insert_clip(
+        engine,
+        settings,
+        store,
+        s_incomplete,
+        start_sec=10.0,
+        end_sec=40.0,
+        cut_status="READY",
+        vlm_status="PENDING",
+    )
+    _insert_clip(
+        engine,
+        settings,
+        store,
+        s_chan_incomplete,
+        start_sec=10.0,
+        end_sec=40.0,
+        cut_status="READY",
+        vlm_status="FAILED",
+    )
     _insert_clip(engine, settings, store, s_unassigned, product_name="Uploaded Product")
+    _insert_clip(
+        engine,
+        settings,
+        store,
+        s_unassigned_incomplete,
+        start_sec=10.0,
+        end_sec=40.0,
+        cut_status="FAILED",
+        vlm_status="FAILED",
+    )
+    assert s_empty is not None
 
     with TestClient(build_app()) as client:
         res = client.get(f"/api/v1/library/channels/{chan_id}/sessions")
@@ -430,7 +561,7 @@ def test_ac13_library_channel_sessions_pagination_thumbnails_and_errors(library_
         rows = res.json()
         assert [row["session_id"] for row in rows] == [s_new, s_old]
         assert rows[0]["room_title"] == "Evening Live"
-        assert rows[0]["clip_count"] == 2
+        assert rows[0]["clip_count"] == 1
         assert rows[0]["approved_count"] == 1
         assert rows[0]["cover_thumbnail_url"] == f"/api/v1/clips/{cid_ready}/product-image"
         assert rows[0]["top_product_name"] == "Kem chong nang"
@@ -439,7 +570,12 @@ def test_ac13_library_channel_sessions_pagination_thumbnails_and_errors(library_
         paged = client.get(f"/api/v1/library/channels/{chan_id}/sessions?limit=1&offset=1").json()
         assert [row["session_id"] for row in paged] == [s_old]
 
-        # Literal "unassigned"
+        # Valid channel with 0 completed clips returns 200 []
+        empty_chan_rows = client.get(f"/api/v1/library/channels/{chan_incomplete_id}/sessions")
+        assert empty_chan_rows.status_code == 200
+        assert empty_chan_rows.json() == []
+
+        # Literal "unassigned" excludes incomplete-only unassigned sessions
         unassigned_rows = client.get("/api/v1/library/channels/unassigned/sessions")
         assert unassigned_rows.status_code == 200
         assert [row["session_id"] for row in unassigned_rows.json()] == [s_unassigned]
@@ -511,8 +647,12 @@ def test_ac14_library_clips_search_filters_sorting_and_pagination(library_stack)
         end_sec=60.0,
         confidence=0.81,
         review_status="REJECTED",
-        vlm_status="FAILED",
-        with_thumbnail=False,
+        vlm_status="READY",
+        product_name="Denim Jacket",
+        promo_text="Flash voucher",
+        highlight_type="demo_proof",
+        summary="Fit showcase",
+        special_reason="High retention",
         created_at=(now - timedelta(minutes=5)).isoformat(),
     )
     clip_u1 = _insert_clip(
@@ -524,18 +664,63 @@ def test_ac14_library_clips_search_filters_sorting_and_pagination(library_stack)
         end_sec=55.0,
         confidence=0.65,
         review_status="UNREVIEWED",
+        vlm_status="READY",
+        product_name="Lip Tint",
+        promo_text="Gift included",
+        highlight_type="flash_deal",
+        summary="Shade swatch",
+        special_reason="Comment spike",
+        created_at=(now - timedelta(minutes=2)).isoformat(),
+    )
+    # Incomplete clips across cut_status / vlm_status combinations must NEVER appear in /api/v1/library/clips
+    _insert_clip(
+        engine,
+        settings,
+        store,
+        s_beta,
+        start_sec=70.0,
+        end_sec=100.0,
+        confidence=0.99,
+        cut_status="READY",
+        vlm_status="FAILED",
+        with_thumbnail=False,
+        created_at=(now - timedelta(minutes=1)).isoformat(),
+    )
+    _insert_clip(
+        engine,
+        settings,
+        store,
+        s_unassigned,
+        start_sec=70.0,
+        end_sec=100.0,
+        confidence=0.98,
+        cut_status="READY",
         vlm_status="PENDING",
         with_thumbnail=False,
-        created_at=(now - timedelta(minutes=2)).isoformat(),
+        created_at=(now - timedelta(minutes=1)).isoformat(),
+    )
+    _insert_clip(
+        engine,
+        settings,
+        store,
+        s_alpha,
+        start_sec=160.0,
+        end_sec=190.0,
+        confidence=0.97,
+        cut_status="FAILED",
+        vlm_status="READY",
+        product_name="Hidden Failed Cut",
+        created_at=(now - timedelta(minutes=1)).isoformat(),
     )
 
     with TestClient(build_app()) as client:
-        # 1. Full list sorted newest first + schema completeness
+        # 1. Full list sorted newest first + schema completeness (only READY/READY clips)
         all_res = client.get("/api/v1/library/clips?sort=newest&limit=50&offset=0")
         assert all_res.status_code == 200
         all_body = all_res.json()
         assert all_body["total"] == 4
         assert [i["clip_id"] for i in all_body["items"]] == [clip_u1, clip_b1, clip_a1, clip_a2]
+        assert all(i["cut_status"] == "READY" and i["vlm_status"] == "READY" for i in all_body["items"])
 
         sample = next(i for i in all_body["items"] if i["clip_id"] == clip_a1)
         for required_key in (
@@ -575,6 +760,7 @@ def test_ac14_library_clips_search_filters_sorting_and_pagination(library_stack)
         ):
             q_items = client.get(f"/api/v1/library/clips?q={term}").json()["items"]
             assert [i["clip_id"] for i in q_items] == expected_ids
+        assert client.get("/api/v1/library/clips?q=Hidden Failed Cut").json()["total"] == 0
 
         # 3. Faceted filters
         assert [i["clip_id"] for i in client.get(f"/api/v1/library/clips?channel_id={c_alpha}").json()["items"]] == [
@@ -590,9 +776,12 @@ def test_ac14_library_clips_search_filters_sorting_and_pagination(library_stack)
         assert [i["clip_id"] for i in client.get("/api/v1/library/clips?review_status=APPROVED").json()["items"]] == [
             clip_a1
         ]
-        assert [i["clip_id"] for i in client.get("/api/v1/library/clips?vlm_status=FAILED").json()["items"]] == [
-            clip_b1
-        ]
+        # Explicit vlm_status=PENDING / FAILED conjuncts with vlm_status='READY' and returns empty page
+        for non_ready in ("PENDING", "FAILED"):
+            non_ready_page = client.get(f"/api/v1/library/clips?vlm_status={non_ready}").json()
+            assert non_ready_page["total"] == 0
+            assert non_ready_page["items"] == []
+        assert client.get("/api/v1/library/clips?vlm_status=READY").json()["total"] == 4
         assert [
             i["clip_id"] for i in client.get("/api/v1/library/clips?highlight_type=bundle_offer").json()["items"]
         ] == [clip_a2]
