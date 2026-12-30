@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { HighlightSeed, HighlightWithClip, TimelineFrame5s } from '../../shared/api/types';
-import { timestamp } from '../../shared/lib/format';
+import { clockTime, timeRange } from '../../shared/lib/format';
 import { cn } from '../../shared/lib/utils';
 import { Card } from '../../shared/ui/card';
 
@@ -75,19 +75,19 @@ export function FiveSecondTimelineBar({
   return (
     <Card data-testid="five-second-timeline" role="region" aria-label="5-second session timeline" className="space-y-3">
       <div className="surface-heading">
-        <h2>5-second session timeline</h2>
+        <h2>Livestream Timeline</h2>
         <div className="flex flex-wrap gap-3 text-xs text-muted">
           <span className="inline-flex items-center gap-1.5">
-            <span className="size-2.5 rounded-full bg-layer-activity" /> Activity / score
+            <span className="size-2.5 rounded-full bg-layer-activity" /> Engagement & detection score
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="size-2.5 rounded-full bg-layer-seed" /> Seeds
+            <span className="size-2.5 rounded-full bg-layer-seed" /> Candidate peaks
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="size-2.5 rounded-sm bg-layer-probe border border-blue-200" /> -120s..+180s probe
+            <span className="size-2.5 rounded-sm border border-blue-200 bg-layer-probe" /> Context search window
           </span>
           <span className="inline-flex items-center gap-1.5">
-            <span className="size-2.5 rounded-sm bg-layer-clip" /> Clips (20-300s)
+            <span className="size-2.5 rounded-sm bg-layer-clip" /> Extracted shorts
           </span>
         </div>
       </div>
@@ -96,7 +96,7 @@ export function FiveSecondTimelineBar({
         {probeStart !== null && probeEnd !== null && probeEnd > probeStart && (
           <div
             data-testid="probe-window-overlay"
-            aria-label={`Probe window ${timestamp(probeStart)} to ${timestamp(probeEnd)}`}
+            aria-label={`Search window ${timeRange(probeStart, probeEnd)}`}
             className="pointer-events-none absolute inset-y-2 rounded bg-layer-probe/80"
             style={{
               left: `${(probeStart / total) * 100}%`,
@@ -134,10 +134,11 @@ export function FiveSecondTimelineBar({
                 key={seed.seed_id}
                 type="button"
                 data-testid="seed-marker"
-                aria-label={`Seed frame ${seed.seed_frame} at ${timestamp(seed.seed_sec)}`}
+                aria-label={`Peak candidate at ${clockTime(seed.seed_sec)}`}
+                title={`Seed #${seed.seed_frame} (${seed.seed_id})`}
                 aria-pressed={active}
                 className={cn(
-                  'relative col-start-1 min-h-[44px] rounded-md border text-xs font-semibold',
+                  'relative col-start-1 min-h-[44px] overflow-hidden rounded-md border px-0.5 text-[11px] font-semibold',
                   active
                     ? 'border-orange-700 bg-layer-seed text-white'
                     : 'border-orange-300 bg-orange-100 text-orange-950',
@@ -145,7 +146,7 @@ export function FiveSecondTimelineBar({
                 style={{ marginLeft: left, width: TARGET_SIZE, gridRow: lane + 1 }}
                 onClick={() => onSelectSeed(seed.seed_id)}
               >
-                S{seed.seed_frame}
+                <span className="numeric block truncate">{clockTime(seed.seed_sec)}</span>
               </button>
             );
           })}
@@ -164,7 +165,8 @@ export function FiveSecondTimelineBar({
                   key={highlight.highlight_id}
                   type="button"
                   data-testid="timeline-marker"
-                  aria-label={`Highlight #${highlight.rank} at ${timestamp(highlight.start_sec)}`}
+                  aria-label={`Highlight #${highlight.rank} at ${timeRange(highlight.start_sec, highlight.end_sec)}`}
+                  title={`Highlight #${highlight.rank} (${highlight.highlight_id})`}
                   aria-pressed={active}
                   className={cn(
                     'relative col-start-1 min-h-[44px] rounded-md border text-xs font-semibold',
@@ -184,14 +186,14 @@ export function FiveSecondTimelineBar({
               );
             })
           ) : (
-            <p className="p-2 text-sm text-muted">No expanded highlights yet.</p>
+            <p className="p-2 text-sm text-muted">No expanded shorts yet.</p>
           )}
         </div>
       </div>
 
       <div className="numeric flex justify-between text-xs text-muted">
-        <span>{timestamp(0)}</span>
-        <span>{duration !== null || highlights.length > 0 || seeds.length > 0 ? timestamp(total) : 'Streaming'}</span>
+        <span>{clockTime(0)}</span>
+        <span>{duration !== null || highlights.length > 0 || seeds.length > 0 ? clockTime(total) : 'Streaming'}</span>
       </div>
     </Card>
   );

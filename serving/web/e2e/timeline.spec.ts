@@ -1,7 +1,8 @@
 import { expect, test } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { health, sessionDetail } from '../src/test/fixtures';
+import { health, sessionDetail, sessionProgress } from '../src/test/fixtures';
+import { mockClipMedia } from './helpers';
 
 test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
 
@@ -27,6 +28,11 @@ test('mobile 5s timeline markers and seeds are independently tappable without ov
   await page.route('**/api/v1/health', route => route.fulfill({ json: health }));
   await page.route('**/api/v1/sessions/stream', route => route.fulfill({ status: 204 }));
   await page.route(`**/api/v1/sessions/${sessionDetail.session_id}`, route => route.fulfill({ json: detail }));
+  await page.route(`**/api/v1/sessions/${sessionDetail.session_id}/progress`, route =>
+    route.fulfill({ json: sessionProgress }),
+  );
+  await mockClipMedia(page, []);
+
   await page.goto(`/sessions/${sessionDetail.session_id}`);
 
   const timeline = page.getByTestId('five-second-timeline');
@@ -34,6 +40,9 @@ test('mobile 5s timeline markers and seeds are independently tappable without ov
   const seedMarkers = timeline.getByTestId('seed-marker');
   await expect(markers).toHaveCount(shortClips.length);
   await expect(seedMarkers).toHaveCount(detail.seeds.length);
+
+  // Human-readable duration / clock labels (no raw "0.0 -> 240.0s")
+  await expect(timeline).toContainText('04:00');
 
   const dimensions = (locator: typeof markers) =>
     locator.evaluateAll(elements =>
@@ -69,6 +78,7 @@ test('mobile 5s timeline markers and seeds are independently tappable without ov
   const directory = process.env.DASHBOARD_SCREENSHOT_DIR;
   if (directory) {
     await mkdir(directory, { recursive: true });
+    await page.evaluate(() => window.scrollTo(0, 0));
     await page.evaluate(() => document.fonts.ready);
     await page.screenshot({ path: join(directory, 'fix1-mobile-timeline.png'), fullPage: true, animations: 'disabled' });
   }

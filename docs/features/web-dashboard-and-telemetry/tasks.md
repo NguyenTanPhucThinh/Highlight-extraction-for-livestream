@@ -49,8 +49,8 @@
 
 ## Phase 5 - Frontend User Workspace (`LIVESTREAM EXTRACTION`)
 
-- [ ] Build two-section sidebar layout with open-workspace Operator Mode toggle and bidirectional deep links.
-- [ ] Implement User screens: `/` Live Overview, `/channels` bulk + priority + concurrency controls, `/sessions` & `/sessions/:sessionId` stage progress + separated Product Enrichment & Why This Highlight explanation cards + review actions, `/library` 3-level folder explorer + cross-library search, `/exports` queue, and secondary chunked Video Upload drawer.
+- [x] Build two-section sidebar layout with open-workspace Operator Mode toggle and bidirectional deep links.
+- [x] Implement User screens: `/` Live Overview, `/channels` bulk + priority + concurrency controls, `/sessions` & `/sessions/:sessionId` stage progress + separated Product Enrichment & Why This Highlight explanation cards + review actions, `/library` 3-level folder explorer + cross-library search, `/exports` queue, and secondary chunked Video Upload drawer.
 
 ---
 

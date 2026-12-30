@@ -1,10 +1,24 @@
-import type { ChannelSummary, Health, SessionDetail, Telemetry } from '../shared/api/types';
+import type {
+  ChannelSummary,
+  CollectorSettings,
+  ExportJobSummary,
+  Health,
+  LibraryChannelSummary,
+  LibraryClipItem,
+  LibrarySessionSummary,
+  SessionDetail,
+  SessionProgressResponse,
+  Telemetry,
+} from '../shared/api/types';
 
 export const channelId = '22222222-3333-4444-8555-666666666666';
+export const secondChannelId = '22222222-3333-4444-8555-777777777777';
 export const sessionId = '36ba57d8-c2d6-4331-8095-d070a56420b6';
 const timestamp = '2026-12-29T10:00:00Z';
-const clipPath = '/api/v1/clips/5867182b-b2ad-439f-8c73-3080fe04a188';
-const pendingClipPath = '/api/v1/clips/6867182b-b2ad-439f-8c73-3080fe04a189';
+const clipId = '5867182b-b2ad-439f-8c73-3080fe04a188';
+const pendingClipId = '6867182b-b2ad-439f-8c73-3080fe04a189';
+const clipPath = `/api/v1/clips/${clipId}`;
+const pendingClipPath = `/api/v1/clips/${pendingClipId}`;
 
 export const channels: ChannelSummary[] = [
   {
@@ -12,6 +26,9 @@ export const channels: ChannelSummary[] = [
     unique_id: 'shop_live',
     display_name: 'Main Shop Live',
     enabled: true,
+    priority: 'high',
+    group_name: 'beauty',
+    skip_reason: null,
     live_status: 'RECORDING',
     poll_interval_sec: 30,
     active_session_id: sessionId,
@@ -23,7 +40,32 @@ export const channels: ChannelSummary[] = [
     created_at: timestamp,
     updated_at: timestamp,
   },
+  {
+    channel_id: secondChannelId,
+    unique_id: 'fashion_corner',
+    display_name: 'Fashion Corner',
+    enabled: true,
+    priority: 'normal',
+    group_name: 'apparel',
+    skip_reason: 'CONCURRENCY_LIMIT_REACHED',
+    live_status: 'OFFLINE',
+    poll_interval_sec: 45,
+    active_session_id: null,
+    lease_owner: null,
+    lease_expires_at: null,
+    last_checked_at: timestamp,
+    last_live_at: null,
+    last_error: null,
+    created_at: timestamp,
+    updated_at: timestamp,
+  },
 ];
+
+export const collectorSettings: CollectorSettings = {
+  max_concurrent_recordings: 2,
+  source: 'env_default',
+  updated_at: null,
+};
 
 export const sessionDetail: SessionDetail = {
   session_id: sessionId,
@@ -127,7 +169,7 @@ export const sessionDetail: SessionDetail = {
       head_version: 'head-v1',
       batch_seq: 0,
       clip: {
-        clip_id: clipPath.split('/').at(-1)!,
+        clip_id: clipId,
         cut_status: 'READY',
         cut_error: null,
         cut_mode: 'stream_copy',
@@ -142,6 +184,9 @@ export const sessionDetail: SessionDetail = {
         vlm_model: 'mock-vlm',
         vlm_latency_ms: 350,
         vlm_error: null,
+        review_status: 'UNREVIEWED',
+        review_note: null,
+        reviewed_at: null,
         product: {
           product_name: 'Ao thun cotton form rong',
           price_text: '99.000d',
@@ -149,6 +194,32 @@ export const sessionDetail: SessionDetail = {
           product_confidence: 0.94,
           best_frame_index: 4,
           image_url: `${clipPath}/product-image`,
+        },
+        explanation: {
+          highlight_type: 'flash_deal',
+          summary: 'Host drops cotton tee price to 99.000d with live free shipping.',
+          special_reason: 'Comment and sales keyword spike coincides with pinned price update.',
+          call_to_action: 'Tap basket #1 before timer ends',
+          evidence: [
+            {
+              source_type: 'transcript',
+              timestamp_sec: 22,
+              quote: 'Giam con 99k freeship ngay trong live',
+              label: 'price_callout',
+            },
+          ],
+          boundary_reason_start: 'Host picks up shirt and begins sizing intro',
+          boundary_reason_end: 'Host wraps up offer and switches SKU',
+          uncertainties: [],
+          confidence: 0.91,
+        },
+        confidence_breakdown: {
+          seed_peak_score: 0.89,
+          seed_threshold: 0.55,
+          expansion_mode: 'learned',
+          product_confidence: 0.94,
+          rank: 1,
+          rank_reason: 'Highest combined multimodal peak score and product clarity',
         },
       },
     },
@@ -163,7 +234,7 @@ export const sessionDetail: SessionDetail = {
       head_version: 'head-v1',
       batch_seq: 1,
       clip: {
-        clip_id: pendingClipPath.split('/').at(-1)!,
+        clip_id: pendingClipId,
         cut_status: 'READY',
         cut_error: null,
         cut_mode: 'stream_copy',
@@ -178,11 +249,124 @@ export const sessionDetail: SessionDetail = {
         vlm_model: null,
         vlm_latency_ms: null,
         vlm_error: null,
+        review_status: 'UNREVIEWED',
+        review_note: null,
+        reviewed_at: null,
         product: null,
+        explanation: null,
+        confidence_breakdown: {
+          seed_peak_score: 0.82,
+          seed_threshold: 0.55,
+          expansion_mode: 'fixed',
+          product_confidence: null,
+          rank: 2,
+          rank_reason: 'Strong engagement peak awaiting VLM product confirmation',
+        },
       },
     },
   ],
 };
+
+export const sessionProgress: SessionProgressResponse = {
+  session_id: sessionId,
+  status: 'STREAMING',
+  stages: {
+    collect: { completed: 12, total: 12, failed: 0 },
+    stt: { completed: 10, total: 12, failed: 0 },
+    encode: { completed: 10, total: 12, failed: 0 },
+    model2: { completed: 8, total: 12, failed: 0 },
+    expand: { completed: 2, total: 2, failed: 0 },
+    cut: { completed: 2, total: 2, failed: 0 },
+    vlm: { completed: 1, total: 2, failed: 0 },
+  },
+  live_edge_lag_sec: 8.5,
+  throughput_live_min_per_wall_min: 4.5,
+  eta_sec: 16,
+  engagement_summary: {
+    viewer_peak: 610,
+    likes_total: 220,
+    comments_total: 36,
+    gifts_total: 20,
+    shopping_events_total: 1,
+  },
+  latest_error: null,
+  retryable_items: [],
+};
+
+export const libraryChannels: LibraryChannelSummary[] = [
+  {
+    channel_id: channelId,
+    unique_id: 'shop_live',
+    display_name: 'Main Shop Live',
+    priority: 'high',
+    group_name: 'beauty',
+    live_status: 'RECORDING',
+    session_count: 1,
+    clip_count: 2,
+    approved_count: 1,
+    latest_session_id: sessionId,
+    latest_session_at: timestamp,
+  },
+];
+
+export const librarySessions: LibrarySessionSummary[] = [
+  {
+    session_id: sessionId,
+    channel_id: channelId,
+    source_mode: 'live',
+    room_title: 'Flash sale cotton tees',
+    status: 'STREAMING',
+    started_at: timestamp,
+    duration_sec: 240,
+    clip_count: 2,
+    approved_count: 1,
+    cover_thumbnail_url: `${clipPath}/product-image`,
+    top_product_name: 'Ao thun cotton form rong',
+  },
+];
+
+export const libraryClips: LibraryClipItem[] = [
+  {
+    clip_id: clipId,
+    highlight_id: 'first',
+    session_id: sessionId,
+    channel_id: channelId,
+    unique_id: 'shop_live',
+    rank: 1,
+    start_sec: 10,
+    end_sec: 60,
+    duration_sec: 50,
+    confidence: 0.93,
+    expansion_mode: 'learned',
+    cut_status: 'READY',
+    vlm_status: 'READY',
+    review_status: 'APPROVED',
+    review_note: 'Strong flash deal hook',
+    reviewed_at: timestamp,
+    stream_url: `${clipPath}/stream`,
+    download_url: `${clipPath}/download`,
+    product: sessionDetail.highlights[0].clip!.product,
+    explanation: sessionDetail.highlights[0].clip!.explanation,
+    created_at: timestamp,
+  },
+];
+
+export const exportJobs: ExportJobSummary[] = [
+  {
+    job_id: 'e1234567-89ab-4cde-8012-112233445566',
+    scope: 'session',
+    status: 'READY',
+    total_clips: 2,
+    processed_clips: 2,
+    file_size_bytes: 560_000,
+    include_thumbnails: true,
+    include_rejected: false,
+    download_url: '/api/v1/exports/e1234567-89ab-4cde-8012-112233445566/download',
+    error_message: null,
+    expires_at: '2027-01-01T10:00:00Z',
+    created_at: timestamp,
+  },
+];
 
 const stages = {
   collect_segment: { p50: 140, p95: 220, avg: 160, count: 8 },
