@@ -1,4 +1,4 @@
-import { act, render, screen, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -240,12 +240,14 @@ describe('Operator Console screens', () => {
 
     expect(summarySpy).toHaveBeenCalledWith(sessionId, expect.any(AbortSignal));
     expect(screen.getByTestId('trace-tab-highlight')).toHaveAttribute('aria-selected', 'true');
-    expect(lineageSpy).toHaveBeenCalledWith(
-      sessionId,
-      pendingClipId,
-      { segment_offset: 0, segment_limit: 10 },
-      expect.any(AbortSignal),
-    );
+    await waitFor(() => {
+      expect(lineageSpy).toHaveBeenCalledWith(
+        sessionId,
+        pendingClipId,
+        { segment_offset: 0, segment_limit: 10 },
+        expect.any(AbortSignal),
+      );
+    });
 
     const inspector = await screen.findByTestId('trace-span-inspector');
     expect(within(inspector).getByTestId('inspector-business-card')).toBeInTheDocument();
@@ -327,11 +329,13 @@ describe('Operator Console screens', () => {
 
     await user.click(screen.getByRole('link', { name: 'External Link To Failed' }));
     expect(screen.getByTestId('trace-tab-all')).toHaveAttribute('aria-selected', 'true');
-    expect(traceSpy).toHaveBeenLastCalledWith(
-      sessionId,
-      expect.objectContaining({ status: 'FAILED', only_slow_or_failed: true, limit: 30, offset: 0 }),
-      expect.any(AbortSignal),
-    );
+    await waitFor(() => {
+      expect(traceSpy).toHaveBeenLastCalledWith(
+        sessionId,
+        expect.objectContaining({ status: 'FAILED', only_slow_or_failed: true, limit: 30, offset: 0 }),
+        expect.any(AbortSignal),
+      );
+    });
   });
 
   it('renders KafkaBrokersPage 7 topics, partition expansion, Spark checkpoint card, DLQ retry, and unavailable banner', async () => {
