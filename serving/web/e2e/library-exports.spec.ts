@@ -389,7 +389,7 @@ test('Google Drive Shorts Library, List|Grid toggle, Unassigned ZIP, Selection B
   await previewModal.getByRole('button', { name: 'Close' }).click();
 
   const filterBar = page.getByTestId('cross-library-filter-bar');
-  await filterBar.getByRole('button', { name: /Filters/i }).click();
+  await expect(filterBar.getByLabel('Review status')).toBeVisible();
   await expect(filterBar.getByLabel(/AI Details/i)).toHaveCount(0);
 
   await page.goto('/exports');
