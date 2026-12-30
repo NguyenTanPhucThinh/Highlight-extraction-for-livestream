@@ -33,11 +33,11 @@ describe('AppShell', () => {
     vi.stubGlobal('localStorage', createMemoryStorage());
   });
 
-  it('renders LIVESTREAM EXTRACTION links, hides SYSTEM OPERATIONS by default, and toggles + persists Operator Mode', async () => {
+  it('renders LiveCut branding, unique SVG gradient IDs, sticky sidebar, removes Downloads, and toggles Operator Mode', async () => {
     const user = userEvent.setup();
     const onOpenUpload = vi.fn();
 
-    render(
+    const { container } = render(
       <MemoryRouter initialEntries={['/']}>
         <AppShell connection="live" apiStatus="API healthy" onOpenUploadDrawer={onOpenUpload}>
           <div>Main Content</div>
@@ -46,12 +46,41 @@ describe('AppShell', () => {
     );
 
     const sidebar = screen.getByTestId('app-sidebar');
+    expect(sidebar.className).toContain('lg:sticky');
+    expect(sidebar.className).toContain('lg:top-0');
+    expect(sidebar.className).toContain('lg:h-screen');
+    expect(sidebar.className).toContain('lg:overflow-hidden');
+    expect(sidebar.className).toContain('h-dvh');
+
+    const nav = within(sidebar).getByRole('navigation', { name: 'Main navigation' });
+    expect(nav.className).toContain('min-h-0');
+    expect(nav.className).toContain('flex-1');
+    expect(nav.className).toContain('overflow-y-auto');
+
+    const brandLink = within(sidebar).getByTestId('sidebar-brand-link');
+    expect(within(brandLink).getByText('LiveCut')).toBeInTheDocument();
+    expect(within(brandLink).getByText('STUDIO')).toBeInTheDocument();
+
+    const gradientIds = Array.from(container.querySelectorAll('linearGradient')).map(el => el.getAttribute('id'));
+    expect(gradientIds.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(gradientIds).size).toBe(gradientIds.length);
+
+    const header = container.querySelector('header');
+    expect(header).not.toBeNull();
+    expect(header!.className).toContain('lg:hidden');
+    expect(within(header!).getByRole('button', { name: 'Open navigation menu' })).toBeInTheDocument();
+    expect(within(header!).getByTestId('mobile-upload-drawer-btn')).toHaveAttribute(
+      'aria-label',
+      'Import Existing Video',
+    );
+    expect(within(header!).queryByText('Import Existing Video')).not.toBeInTheDocument();
+
     expect(within(sidebar).getByText('LIVESTREAM EXTRACTION')).toBeInTheDocument();
     expect(within(sidebar).getByRole('link', { name: 'Live Overview' })).toHaveAttribute('href', '/');
     expect(within(sidebar).getByRole('link', { name: 'Watched Channels' })).toHaveAttribute('href', '/channels');
     expect(within(sidebar).getByRole('link', { name: 'Livestream Sessions' })).toHaveAttribute('href', '/sessions');
     expect(within(sidebar).getByRole('link', { name: 'Shorts Library' })).toHaveAttribute('href', '/library');
-    expect(within(sidebar).getByRole('link', { name: 'Downloads' })).toHaveAttribute('href', '/exports');
+    expect(within(sidebar).queryByRole('link', { name: 'Downloads' })).not.toBeInTheDocument();
 
     const toggle = screen.getByTestId('operator-mode-toggle');
     expect(toggle).toHaveAttribute('aria-checked', 'false');
@@ -74,7 +103,93 @@ describe('AppShell', () => {
     }
 
     await user.click(screen.getByTestId('open-upload-drawer-btn'));
-    expect(onOpenUpload).toHaveBeenCalledOnce();
+    expect(onOpenUpload).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByTestId('mobile-upload-drawer-btn'));
+    expect(onOpenUpload).toHaveBeenCalledTimes(2);
+  });
+
+  it('supports collapsing and expanding the sidebar with pinned footer dots', async () => {
+    const user = userEvent.setup();
+
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <AppShell connection="live" apiStatus="API healthy" onOpenUploadDrawer={vi.fn()}>
+          <div>Main Content</div>
+        </AppShell>
+      </MemoryRouter>,
+    );
+
+    const sidebar = screen.getByTestId('app-sidebar');
+    const footer = within(sidebar).getByTestId('sidebar-status-footer');
+    expect(footer).toHaveAttribute('role', 'status');
+    expect(footer.className).toContain('shrink-0');
+    expect(footer.className).toContain('border-t');
+    expect(within(footer).getByText('Live SSE')).toBeInTheDocument();
+    expect(within(footer).getByText('API healthy')).toBeInTheDocument();
+
+    await user.click(within(sidebar).getByRole('button', { name: 'Collapse sidebar' }));
+
+    expect(sidebar.className).toContain('lg:w-[76px]');
+    expect(within(sidebar).queryByText('STUDIO')).not.toBeInTheDocument();
+    expect(within(sidebar).queryByText('LIVESTREAM EXTRACTION')).not.toBeInTheDocument();
+
+    const expandButton = within(sidebar).getByRole('button', { name: 'Expand sidebar' });
+    expect(expandButton.className).toContain('h-11');
+    expect(expandButton.className).toContain('w-11');
+
+    expect(within(footer).queryByText('Live SSE')).not.toBeInTheDocument();
+    expect(within(footer).queryByText('API healthy')).not.toBeInTheDocument();
+    expect(within(footer).getByLabelText('Live SSE')).toHaveAttribute('title', 'Live SSE');
+    expect(within(footer).getByLabelText('API healthy')).toHaveAttribute('title', 'API healthy');
+
+    await user.click(expandButton);
+    expect(sidebar.className).not.toContain('lg:w-[76px]');
+    expect(within(sidebar).getByText('STUDIO')).toBeInTheDocument();
+    expect(within(footer).getByText('Live SSE')).toBeInTheDocument();
+  });
+
+  it('renders connection and API health dots across all status states', () => {
+    const { rerender } = render(
+      <MemoryRouter initialEntries={['/']}>
+        <AppShell connection="connecting" apiStatus="API degraded">
+          <div>Content</div>
+        </AppShell>
+      </MemoryRouter>,
+    );
+
+    let footer = screen.getByTestId('sidebar-status-footer');
+    expect(within(footer).getByText('Connecting SSE')).toBeInTheDocument();
+    expect(within(footer).getByText('API degraded')).toBeInTheDocument();
+    expect(footer.querySelectorAll('.bg-amber-400')).toHaveLength(2);
+
+    rerender(
+      <MemoryRouter initialEntries={['/']}>
+        <AppShell connection="polling" apiStatus="API unavailable">
+          <div>Content</div>
+        </AppShell>
+      </MemoryRouter>,
+    );
+
+    footer = screen.getByTestId('sidebar-status-footer');
+    expect(within(footer).getByText('Polling')).toBeInTheDocument();
+    expect(within(footer).getByText('API unavailable')).toBeInTheDocument();
+    expect(footer.querySelectorAll('.bg-slate-400')).toHaveLength(1);
+    expect(footer.querySelectorAll('.bg-red-400')).toHaveLength(1);
+
+    rerender(
+      <MemoryRouter initialEntries={['/']}>
+        <AppShell connection="live" apiStatus="Checking API">
+          <div>Content</div>
+        </AppShell>
+      </MemoryRouter>,
+    );
+
+    footer = screen.getByTestId('sidebar-status-footer');
+    expect(within(footer).getByText('Live SSE')).toBeInTheDocument();
+    expect(within(footer).getByText('Checking API')).toBeInTheDocument();
+    expect(footer.querySelectorAll('.bg-emerald-400')).toHaveLength(1);
+    expect(footer.querySelectorAll('.bg-amber-400')).toHaveLength(1);
   });
 
   it('auto-reveals SYSTEM OPERATIONS when navigating directly to /operator/* or /telemetry', () => {
