@@ -257,14 +257,69 @@ test('sidebar navigation, Operator Mode persistence, Live Overview, Channels, Se
 
   // 1. Live Overview (/) & Two-Section Sidebar
   await page.goto('/');
+  await expect(page).toHaveTitle('LiveCut - Livestream Highlight Studio');
+  await expect(page.locator('head meta[name="theme-color"]')).toHaveAttribute('content', '#0f172a');
+  await expect(page.locator('head link[rel="icon"]')).toHaveAttribute('href', '/favicon.svg');
+  const faviconResponse = await page.request.get('/favicon.svg');
+  expect(faviconResponse.status()).toBe(200);
+  expect(faviconResponse.headers()['content-type']).toContain('image/svg+xml');
+
   const sidebar = page.getByTestId('app-sidebar');
+  await expect(page.locator('header')).toBeHidden();
+  await expect(sidebar).toContainText('LiveCut');
+  await expect(sidebar).toContainText('STUDIO');
   await expect(sidebar).toContainText('LIVESTREAM EXTRACTION');
   await expect(sidebar.getByRole('link', { name: 'Live Overview' })).toBeVisible();
   await expect(sidebar.getByRole('link', { name: 'Watched Channels' })).toBeVisible();
   await expect(sidebar.getByRole('link', { name: 'Livestream Sessions' })).toBeVisible();
   await expect(sidebar.getByRole('link', { name: 'Shorts Library' })).toBeVisible();
-  await expect(sidebar.getByRole('link', { name: 'Downloads' })).toBeVisible();
+  await expect(sidebar.getByRole('link', { name: 'Downloads' })).toHaveCount(0);
   await expect(sidebar.getByRole('link', { name: 'Operator Overview' })).toHaveCount(0);
+
+  const statusFooter = sidebar.getByTestId('sidebar-status-footer');
+  await expect(statusFooter).toBeVisible();
+  await expect(statusFooter).toContainText(/Live SSE|Polling/);
+  await expect(statusFooter).toContainText('API degraded');
+
+  // Verify fixed sticky desktop sidebar + collapsible expand button geometry & non-overlap
+  await captureScreenshot(page, 'shell-desktop-expanded.png');
+
+  await page.evaluate(() => window.scrollTo(0, 700));
+  const scrollInfo = await page.evaluate(() => ({
+    scrollY: window.scrollY,
+    scrollHeight: document.documentElement.scrollHeight,
+    clientHeight: document.documentElement.clientHeight,
+  }));
+  expect(scrollInfo.scrollHeight).toBeGreaterThan(scrollInfo.clientHeight);
+  expect(scrollInfo.scrollY).toBeGreaterThan(0);
+  const scrolledAsideBox = await sidebar.boundingBox();
+  expect(scrolledAsideBox).not.toBeNull();
+  expect(Math.abs(scrolledAsideBox!.y)).toBeLessThanOrEqual(1);
+  await captureScreenshot(page, 'shell-desktop-scrolled.png', { fullPage: false });
+  await page.evaluate(() => window.scrollTo(0, 0));
+
+  await sidebar.getByRole('button', { name: 'Collapse sidebar' }).click();
+  await expect(sidebar).toBeVisible();
+  const expandButton = sidebar.getByRole('button', { name: 'Expand sidebar' });
+  await expect(expandButton).toBeVisible();
+  await expect.poll(async () => (await sidebar.boundingBox())?.width ?? 0).toBeLessThanOrEqual(78);
+  const collapsedAsideBox = await sidebar.boundingBox();
+  const brandLinkBox = await sidebar.getByTestId('sidebar-brand-link').boundingBox();
+  const expandButtonBox = await expandButton.boundingBox();
+  expect(collapsedAsideBox).not.toBeNull();
+  expect(brandLinkBox).not.toBeNull();
+  expect(expandButtonBox).not.toBeNull();
+  expect(collapsedAsideBox!.width).toBeGreaterThanOrEqual(74);
+  expect(collapsedAsideBox!.width).toBeLessThanOrEqual(78);
+  expect(expandButtonBox!.x).toBeGreaterThanOrEqual(collapsedAsideBox!.x);
+  expect(expandButtonBox!.x + expandButtonBox!.width).toBeLessThanOrEqual(
+    collapsedAsideBox!.x + collapsedAsideBox!.width,
+  );
+  expect(brandLinkBox!.y + brandLinkBox!.height).toBeLessThanOrEqual(expandButtonBox!.y);
+  await captureScreenshot(page, 'shell-desktop-collapsed.png');
+
+  await expandButton.click();
+  await expect.poll(async () => (await sidebar.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(250);
 
   // Live Overview sections & no legacy ReplayLauncherCard
   await expect(page.getByTestId('replay-launcher-form')).toHaveCount(0);
@@ -276,6 +331,8 @@ test('sidebar navigation, Operator Mode persistence, Live Overview, Channels, Se
 
   await captureScreenshot(page, 'overview-desktop.png');
   await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator('header')).toBeVisible();
+  await captureScreenshot(page, 'shell-mobile.png');
   await captureScreenshot(page, 'overview-mobile.png');
   await page.setViewportSize({ width: 1440, height: 900 });
 

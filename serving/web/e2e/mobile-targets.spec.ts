@@ -60,15 +60,23 @@ for (const [layout, width, height, isMobile] of [
         const menuButton = page.getByRole('button', { name: 'Open navigation menu' });
         await expect(menuButton).toBeVisible();
         await verifyTouchTarget(menuButton, 'Open navigation menu');
+
+        const mobileUploadButton = page.getByTestId('mobile-upload-drawer-btn');
+        await expect(mobileUploadButton).toBeVisible();
+        await verifyTouchTarget(mobileUploadButton, 'Mobile Import Existing Video button');
+
         await menuButton.click();
+      } else {
+        await expect(page.locator('header')).toBeHidden();
       }
 
       const sidebar = page.getByTestId('app-sidebar');
-      for (const name of ['Live Overview', 'Watched Channels', 'Livestream Sessions', 'Shorts Library', 'Downloads']) {
+      for (const name of ['Live Overview', 'Watched Channels', 'Livestream Sessions', 'Shorts Library']) {
         const link = sidebar.getByRole('link', { name, exact: true });
         await expect(link).toBeVisible();
         await verifyTouchTarget(link, `${name} link`);
       }
+      await expect(sidebar.getByRole('link', { name: 'Downloads' })).toHaveCount(0);
       await verifyTouchTarget(page.getByTestId('open-upload-drawer-btn'), 'Import Existing Video button');
 
       if (isMobile) {
