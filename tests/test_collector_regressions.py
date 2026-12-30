@@ -18,20 +18,29 @@ from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Lock, Thread
+from typing import Any
 from uuid import uuid4
 
 import pytest
 from confluent_kafka import KafkaError
 from sqlalchemy import create_engine, text
+from sqlalchemy import event as sa_event
 from sqlalchemy.engine import Engine
 from test_collector_and_replay import FakeKafkaProducer, FakeS3Client, RecordingFakeEngine
 
-from serving.collector import media_proxy, replay, worker
-from serving.collector.recorder import SegmentDeliveryError
+from serving.collector import media_proxy, replay, tiktok, worker
+from serving.collector.recorder import RollingSegmentRecorder, SegmentDeliveryError
 from serving.collector.sync import EventSynchronizer
-from serving.collector.tiktok import StreamCandidate, extract_stream_candidates
+from serving.collector.tiktok import (
+    AgeRestrictedStreamError,
+    DeviceBlockedError,
+    RateLimitBackoffError,
+    StreamCandidate,
+    extract_stream_candidates,
+)
 from serving.collector.watcher import ChannelWatcher, LeaseLost, SessionFence
 from serving.common.config import Settings
+from serving.common.db import sqlite_compat_schema_statements
 from serving.common.events import MediaSegmentEvent
 
 _STARTED_AT = datetime(2026, 12, 29, 12, tzinfo=UTC)
@@ -280,7 +289,12 @@ def test_live_proxy_validates_response_completion(response, method, failed):
 
 @contextmanager
 def _serve_stream(
-    path: Path, *, startup_delay: float = 0, stall: Event | None = None, fault: str | None = None,
+    path: Path,
+    *,
+    startup_delay: float = 0,
+    stall: Event | None = None,
+    fault: str | None = None,
+    complete_after_stall: bool = False,
 ):
     data = path.read_bytes()
     first_write = Event()
@@ -299,16 +313,21 @@ def _serve_stream(
                 self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             try:
-                payload = data if stall is None and fault is None else data[: len(data) * 4 // 5]
+                split_idx = len(data) * 4 // 5
+                payload = data if stall is None and fault is None else data[:split_idx]
                 if fault == "empty":
                     payload = b""
                 if fault == "chunked":
                     self.wfile.write(f"{len(payload):x}\r\n".encode() + payload + b"\r\n")
                 else:
                     self.wfile.write(payload)
+                    self.wfile.flush()
                 first_write.set()
                 if stall is not None:
                     stall.wait(30)
+                    if complete_after_stall and fault is None:
+                        self.wfile.write(data[split_idx:])
+                        self.wfile.flush()
                 if fault == "reset":
                     self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             except (BrokenPipeError, ConnectionResetError):
@@ -867,3 +886,523 @@ def test_start_channel_session_exception_marks_zero_segment_session_failed(tmp_p
     assert row["status"] == "FAILED"
     assert row["error_message"] == "RuntimeError"
     assert row["ended_at"] is not None
+
+
+# ---------------------------------------------------------------------------
+# Phase 1: Collector WS Reconnect & Live Capture Stability (No Postgres DSN)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def sqlite_collector_db(tmp_path: Path) -> Iterator[Engine]:
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'collector_ws.sqlite'}",
+        connect_args={"check_same_thread": False},
+    )
+
+    @sa_event.listens_for(engine, "connect")
+    def configure(dbapi_conn: Any, _record: Any) -> None:
+        dbapi_conn.execute("PRAGMA foreign_keys=ON")
+        dbapi_conn.create_function("NOW", 0, lambda: datetime.now(UTC).isoformat())
+        dbapi_conn.create_function("GREATEST", 2, max)
+
+    with engine.begin() as connection:
+        for statement in sqlite_compat_schema_statements():
+            connection.execute(text(statement))
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+
+
+def _add_sqlite_channel(db: Engine, unique_id: str = "synthetic") -> str:
+    cid = str(uuid4())
+    now_iso = datetime.now(UTC).isoformat()
+    with db.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO channels(id, unique_id, enabled, priority, live_status, poll_interval_sec, "
+                "created_at, updated_at) "
+                "VALUES (:id, :uid, 1, 'normal', 'OFFLINE', 30, :now, :now)"
+            ),
+            {"id": cid, "uid": unique_id, "now": now_iso},
+        )
+    return cid
+
+
+def _install_lifecycle_adapter(monkeypatch: pytest.MonkeyPatch, url: str, listen: Any, *, room_id: str = "123") -> None:
+    class LifecycleAdapter:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def check_is_live(self) -> tuple[bool, str, dict[str, Any]]:
+            return True, room_id, {"stream_url": {"flv_pull_url": url}}
+
+        async def run_ws_listener(
+            self,
+            *,
+            room_id: str | None = None,
+            on_event: Any,
+            on_device_blocked: Any = None,
+            on_disconnect: Any = None,
+            on_live_end: Any = None,
+            on_connect: Any = None,
+        ) -> str:
+            return await listen(
+                room_id=room_id,
+                on_event=on_event,
+                on_device_blocked=on_device_blocked,
+                on_disconnect=on_disconnect,
+                on_live_end=on_live_end,
+                on_connect=on_connect,
+            )
+
+    monkeypatch.setattr(worker, "TikTokLiveAdapter", LifecycleAdapter)
+
+
+def _spy_backoff(monkeypatch: pytest.MonkeyPatch, *, fake_delay: float = 0.005) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+    real_compute = tiktok.compute_backoff_sec
+
+    def wrapped(attempt: int, *, base_sec: float = 2.0, max_sec: float = 300.0) -> float:
+        computed = real_compute(attempt, base_sec=base_sec, max_sec=max_sec)
+        calls.append({"attempt": attempt, "base_sec": base_sec, "max_sec": max_sec, "computed": computed})
+        return fake_delay
+
+    monkeypatch.setattr(tiktok, "compute_backoff_sec", wrapped)
+    if hasattr(worker, "compute_backoff_sec"):
+        monkeypatch.setattr(worker, "compute_backoff_sec", wrapped)
+    return calls
+
+
+def _wrap_subprocesses(monkeypatch: pytest.MonkeyPatch) -> tuple[list[Any], list[str]]:
+    subprocesses: list[Any] = []
+    termination_calls: list[str] = []
+    spawn = asyncio.create_subprocess_exec
+
+    async def record_process(*args: Any, **kwargs: Any) -> Any:
+        process = await spawn(*args, **kwargs)
+        orig_terminate = process.terminate
+        orig_kill = process.kill
+
+        def spy_terminate() -> None:
+            termination_calls.append("terminate")
+            orig_terminate()
+
+        def spy_kill() -> None:
+            termination_calls.append("kill")
+            orig_kill()
+
+        process.terminate = spy_terminate  # type: ignore[method-assign]
+        process.kill = spy_kill  # type: ignore[method-assign]
+        subprocesses.append(process)
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", record_process)
+    return subprocesses, termination_calls
+
+
+def test_phase1_ac3_transient_ws_disconnect_keeps_ffmpeg_alive_and_retries_with_backoff(
+    sqlite_collector_db: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _make_media(tmp_path / "capture.ts", 10.8, duration=27)
+    _allow_early_cut(worker, monkeypatch, early=False, live=True)
+    _add_sqlite_channel(sqlite_collector_db)
+    storage, producer = FakeS3Client(), FakeKafkaProducer()
+    backoff_calls = _spy_backoff(monkeypatch)
+    subprocesses, termination_calls = _wrap_subprocesses(monkeypatch)
+    stall = Event()
+    ws_attempts: list[str | None] = []
+    ws_settled = Event()
+
+    async def listen(
+        *,
+        room_id: str | None,
+        on_event: Any,
+        on_device_blocked: Any,
+        on_disconnect: Any,
+        on_live_end: Any,
+        on_connect: Any,
+    ) -> str:
+        ws_attempts.append(room_id)
+        attempt = len(ws_attempts)
+        if attempt <= 5:
+            if attempt % 2 == 1:
+                if on_disconnect is not None:
+                    on_disconnect()
+                return "DISCONNECTED"
+            raise RuntimeError(f"transient ws drop {attempt}")
+        if on_connect is not None:
+            on_connect()
+        ws_settled.set()
+        await asyncio.Future()
+        return "DISCONNECTED"
+
+    with _serve_stream(path, stall=stall, complete_after_stall=True) as (url, _):
+        _install_lifecycle_adapter(monkeypatch, url, listen, room_id="room-ac3")
+        with _running_collector(sqlite_collector_db, storage, producer):
+            try:
+                _await_value(
+                    lambda: (
+                        bool(ws_settled.is_set() and _capture_events(producer))
+                        or ((s := _session(sqlite_collector_db)) is not None and s["ended_at"] is not None)
+                    ),
+                    timeout=15,
+                )
+            finally:
+                stall.set()
+            _await_value(lambda: (session := _session(sqlite_collector_db)) and session["ended_at"], timeout=15)
+
+    assert len(ws_attempts) >= 6
+    assert all(rid == "room-ac3" for rid in ws_attempts)
+    assert len(subprocesses) == 1
+    assert termination_calls == []
+    assert [c["computed"] for c in backoff_calls[:5]] == [2.0, 4.0, 8.0, 16.0, 30.0]
+    assert all(c["base_sec"] == 2.0 and c["max_sec"] == 30.0 for c in backoff_calls[:5])
+
+    events = _capture_events(producer)
+    assert len({e.session_id for e in events}) == 1
+    assert len(events) == 3
+    assert events[-1].is_final_segment
+
+
+def test_phase1_ac4_ws_recovers_connected_degraded_connected(
+    sqlite_collector_db: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _make_media(tmp_path / "capture.ts", 10.8, duration=27)
+    _allow_early_cut(worker, monkeypatch, early=False, live=True)
+    _add_sqlite_channel(sqlite_collector_db)
+    storage, producer = FakeS3Client(), FakeKafkaProducer()
+    _spy_backoff(monkeypatch)
+    stall = Event()
+    attempt_num = 0
+    seen_statuses: list[str] = []
+    status_before_recovery: list[str | None] = []
+    degraded_observed = Event()
+    recovered_observed = Event()
+
+    orig_degrade = RollingSegmentRecorder.mark_ws_degraded
+    orig_connect = getattr(RollingSegmentRecorder, "mark_ws_connected", None)
+
+    def spy_degrade(self: RollingSegmentRecorder, reason: str) -> None:
+        orig_degrade(self, reason)
+        seen_statuses.append(self.ws_status)
+        degraded_observed.set()
+
+    monkeypatch.setattr(RollingSegmentRecorder, "mark_ws_degraded", spy_degrade)
+    if orig_connect is not None:
+
+        def spy_connect(self: RollingSegmentRecorder) -> None:
+            row = _session(sqlite_collector_db)
+            status_before_recovery.append(row["ws_status"] if row else None)
+            orig_connect(self)
+            seen_statuses.append(self.ws_status)
+            recovered_observed.set()
+
+        monkeypatch.setattr(RollingSegmentRecorder, "mark_ws_connected", spy_connect)
+
+    async def listen(
+        *,
+        room_id: str | None,
+        on_event: Any,
+        on_device_blocked: Any,
+        on_disconnect: Any,
+        on_live_end: Any,
+        on_connect: Any,
+    ) -> str:
+        nonlocal attempt_num
+        attempt_num += 1
+        if attempt_num <= 2:
+            if on_disconnect is not None:
+                on_disconnect()
+            return "DISCONNECTED"
+        while not degraded_observed.is_set():
+            await asyncio.sleep(0.01)
+        if on_connect is not None:
+            on_connect()
+        on_event({"msg_id": "recover-msg", "type": "comment", "timestamp_iso": datetime.now(UTC).isoformat()})
+        await asyncio.Future()
+        return "DISCONNECTED"
+
+    with _serve_stream(path, stall=stall, complete_after_stall=True) as (url, _):
+        _install_lifecycle_adapter(monkeypatch, url, listen, room_id="room-ac4")
+        with _running_collector(sqlite_collector_db, storage, producer):
+            try:
+                _await_value(
+                    lambda: (
+                        recovered_observed.is_set()
+                        or ((s := _session(sqlite_collector_db)) is not None and s["ended_at"] is not None)
+                    ),
+                    timeout=10,
+                )
+            finally:
+                stall.set()
+            _await_value(lambda: (session := _session(sqlite_collector_db)) and session["ended_at"], timeout=10)
+
+    assert status_before_recovery == ["DEGRADED"]
+    assert seen_statuses == ["DEGRADED", "CONNECTED"]
+    session = _session(sqlite_collector_db)
+    assert session["ws_status"] == "CONNECTED"
+    assert session["error_message"] is None
+    events = _capture_events(producer)
+    assert events[-1].is_final_segment
+    assert events[-1].ws_status == "CONNECTED"
+    assert all(f.has_chat is True for f in events[-1].frames_5s)
+
+
+def test_phase1_ac5_rate_limit_backoff_degrades_uses_longer_delay_and_keeps_ffmpeg_alive(
+    sqlite_collector_db: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _make_media(tmp_path / "capture.ts", 10.8, duration=27)
+    _allow_early_cut(worker, monkeypatch, early=False, live=True)
+    _add_sqlite_channel(sqlite_collector_db)
+    storage, producer = FakeS3Client(), FakeKafkaProducer()
+    backoff_calls = _spy_backoff(monkeypatch)
+    subprocesses, termination_calls = _wrap_subprocesses(monkeypatch)
+    stall = Event()
+    attempt_num = 0
+    recovered = Event()
+
+    async def listen(
+        *,
+        room_id: str | None,
+        on_event: Any,
+        on_device_blocked: Any,
+        on_disconnect: Any,
+        on_live_end: Any,
+        on_connect: Any,
+    ) -> str:
+        nonlocal attempt_num
+        attempt_num += 1
+        if attempt_num == 1:
+            raise RateLimitBackoffError("429 SignatureRateLimitError")
+        session_mid = _session(sqlite_collector_db)
+        assert session_mid is not None and session_mid["ws_status"] == "DEGRADED"
+        if on_connect is not None:
+            on_connect()
+        recovered.set()
+        await asyncio.Future()
+        return "DISCONNECTED"
+
+    with _serve_stream(path, stall=stall, complete_after_stall=True) as (url, _):
+        _install_lifecycle_adapter(monkeypatch, url, listen, room_id="room-ac5")
+        with _running_collector(sqlite_collector_db, storage, producer):
+            try:
+                _await_value(
+                    lambda: (
+                        recovered.is_set()
+                        or ((s := _session(sqlite_collector_db)) is not None and s["ended_at"] is not None)
+                    ),
+                    timeout=10,
+                )
+            finally:
+                stall.set()
+            _await_value(lambda: (session := _session(sqlite_collector_db)) and session["ended_at"], timeout=10)
+
+    assert attempt_num >= 2
+    assert len(subprocesses) == 1
+    assert termination_calls == []
+    assert any(c["base_sec"] == 15.0 and c["max_sec"] == 120.0 and c["computed"] == 15.0 for c in backoff_calls)
+    session = _session(sqlite_collector_db)
+    assert session["ws_status"] == "CONNECTED"
+    events = _capture_events(producer)
+    assert events[-1].is_final_segment
+
+
+@pytest.mark.parametrize("mode", ["DEGRADED_RETURN", "DEVICE_BLOCKED_EXC", "AGE_RESTRICTED_EXC"])
+def test_phase1_ac6_terminal_ws_degradation_stops_retry_and_keeps_ffmpeg_alive(
+    sqlite_collector_db: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    path = _make_media(tmp_path / "capture.ts", 10.8, duration=27)
+    _allow_early_cut(worker, monkeypatch, early=False, live=True)
+    _add_sqlite_channel(sqlite_collector_db)
+    storage, producer = FakeS3Client(), FakeKafkaProducer()
+    subprocesses, termination_calls = _wrap_subprocesses(monkeypatch)
+    stall = Event()
+    ws_calls = 0
+
+    async def listen(
+        *,
+        room_id: str | None,
+        on_event: Any,
+        on_device_blocked: Any,
+        on_disconnect: Any,
+        on_live_end: Any,
+        on_connect: Any,
+    ) -> str:
+        nonlocal ws_calls
+        ws_calls += 1
+        if mode == "DEGRADED_RETURN":
+            return "DEGRADED"
+        if mode == "DEVICE_BLOCKED_EXC":
+            raise DeviceBlockedError("DEVICE_BLOCKED")
+        raise AgeRestrictedStreamError("18+ age restricted")
+
+    with _serve_stream(path, stall=stall, complete_after_stall=True) as (url, _):
+        _install_lifecycle_adapter(monkeypatch, url, listen, room_id="room-ac6")
+        with _running_collector(sqlite_collector_db, storage, producer):
+            try:
+                _await_value(
+                    lambda: (
+                        (
+                            bool(_capture_events(producer))
+                            and (s := _session(sqlite_collector_db)) is not None
+                            and s["ws_status"] == "DEGRADED"
+                        )
+                        or ((s := _session(sqlite_collector_db)) is not None and s["ended_at"] is not None)
+                    ),
+                    timeout=10,
+                )
+            finally:
+                stall.set()
+            _await_value(lambda: (session := _session(sqlite_collector_db)) and session["ended_at"], timeout=10)
+
+    assert ws_calls == 1
+    assert len(subprocesses) == 1
+    assert termination_calls == []
+    events = _capture_events(producer)
+    assert len(events) == 3
+    assert events[-1].is_final_segment
+    assert all(e.ws_status == "DEGRADED" for e in events)
+    assert all(not f.has_chat for e in events for f in e.frames_5s)
+
+
+def test_phase1_ac7_live_ended_stops_ws_retry_without_degrading_or_killing_ffmpeg(
+    sqlite_collector_db: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _make_media(tmp_path / "capture.ts", 10.8, duration=27)
+    _allow_early_cut(worker, monkeypatch, early=False, live=True)
+    _add_sqlite_channel(sqlite_collector_db)
+    storage, producer = FakeS3Client(), FakeKafkaProducer()
+    subprocesses, termination_calls = _wrap_subprocesses(monkeypatch)
+    stall = Event()
+    ws_calls = 0
+
+    async def listen(
+        *,
+        room_id: str | None,
+        on_event: Any,
+        on_device_blocked: Any,
+        on_disconnect: Any,
+        on_live_end: Any,
+        on_connect: Any,
+    ) -> str:
+        nonlocal ws_calls
+        ws_calls += 1
+        if on_live_end is not None:
+            on_live_end()
+        return "LIVE_ENDED"
+
+    with _serve_stream(path, stall=stall, complete_after_stall=True) as (url, _):
+        _install_lifecycle_adapter(monkeypatch, url, listen, room_id="room-ac7")
+        with _running_collector(sqlite_collector_db, storage, producer):
+            try:
+                _await_value(
+                    lambda: (
+                        bool(_capture_events(producer))
+                        or ((s := _session(sqlite_collector_db)) is not None and s["ended_at"] is not None)
+                    ),
+                    timeout=10,
+                )
+                time.sleep(0.1)
+                session_mid = _session(sqlite_collector_db)
+                assert session_mid is not None and session_mid["ended_at"] is None
+                assert session_mid["ws_status"] == "CONNECTED"
+            finally:
+                stall.set()
+            _await_value(lambda: (session := _session(sqlite_collector_db)) and session["ended_at"], timeout=10)
+
+    assert ws_calls == 1
+    assert len(subprocesses) == 1
+    assert termination_calls == []
+    session = _session(sqlite_collector_db)
+    assert session["ws_status"] == "CONNECTED"
+    events = _capture_events(producer)
+    assert len(events) == 3
+    assert events[-1].is_final_segment
+
+
+def test_phase1_ac8_ws_supervisor_cancelled_and_awaited_on_ffmpeg_exit(
+    sqlite_collector_db: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _make_media(tmp_path / "capture.ts", 10.8)
+    _allow_early_cut(worker, monkeypatch, early=False, live=True)
+    _add_sqlite_channel(sqlite_collector_db, unique_id="ch-ac8-cancel")
+    storage, producer = FakeS3Client(), FakeKafkaProducer()
+    ws_cancelled = Event()
+    ws_cleaned_up = Event()
+    drain_finished = Event()
+
+    orig_drain = worker.CollectorWorker._drain_capture
+
+    async def spy_drain(self: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return await orig_drain(self, *args, **kwargs)
+        finally:
+            drain_finished.set()
+
+    monkeypatch.setattr(worker.CollectorWorker, "_drain_capture", spy_drain)
+
+    async def long_listen(**_kwargs: Any) -> str:
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            ws_cancelled.set()
+            raise
+        finally:
+            ws_cleaned_up.set()
+
+    with _serve_stream(path) as (url, _):
+        _install_lifecycle_adapter(monkeypatch, url, long_listen, room_id="room-ac8-cancel")
+        with _running_collector(sqlite_collector_db, storage, producer):
+            _await_value(lambda: drain_finished.is_set(), timeout=10)
+            _await_value(lambda: ws_cleaned_up.is_set(), timeout=10)
+
+    assert ws_cancelled.is_set()
+    assert ws_cleaned_up.is_set()
+
+
+def test_phase1_ac8_lease_lost_propagates_from_ws_status_update(
+    sqlite_collector_db: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _make_media(tmp_path / "capture.ts", 10.8, duration=27)
+    _allow_early_cut(worker, monkeypatch, early=False, live=True)
+    _spy_backoff(monkeypatch)
+    _add_sqlite_channel(sqlite_collector_db, unique_id="ch-ac8-lease")
+    storage, producer = FakeS3Client(), FakeKafkaProducer()
+    stall = Event()
+    drain_errors: list[BaseException] = []
+    drain_done = Event()
+
+    orig_drain = worker.CollectorWorker._drain_capture
+
+    async def spy_drain_lease(self: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return await orig_drain(self, *args, **kwargs)
+        except BaseException as exc:
+            drain_errors.append(exc)
+            raise
+        finally:
+            drain_done.set()
+
+    monkeypatch.setattr(worker.CollectorWorker, "_drain_capture", spy_drain_lease)
+    monkeypatch.setattr(
+        RollingSegmentRecorder,
+        "mark_ws_degraded",
+        lambda self, reason: (_ for _ in ()).throw(LeaseLost("lease lost on ws status update")),
+    )
+
+    async def disconnect_twice(**kwargs: Any) -> str:
+        if kwargs.get("on_disconnect") is not None:
+            kwargs["on_disconnect"]()
+        return "DISCONNECTED"
+
+    with _serve_stream(path, stall=stall) as (url, _):
+        _install_lifecycle_adapter(monkeypatch, url, disconnect_twice, room_id="room-ac8-lease")
+        with _running_collector(sqlite_collector_db, storage, producer):
+            try:
+                _await_value(lambda: drain_done.is_set(), timeout=10)
+            finally:
+                stall.set()
+
+    assert any(isinstance(exc, LeaseLost) for exc in drain_errors)
