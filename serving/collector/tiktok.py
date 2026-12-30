@@ -15,13 +15,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from serving.common.events import WsStatusLiteral
-
 from .media_proxy import validate_live_url
 
 logger = logging.getLogger(__name__)
 
 StreamSource = Literal["live_core_sdk_data", "flv", "hls"]
+WsListenerResult = Literal["CONNECTED", "DEGRADED", "REPLAY", "DISCONNECTED", "LIVE_ENDED"]
 
 _EVENT_CLASS_NAMES: dict[str, tuple[str, ...]] = {
     "comment": ("CommentEvent",),
@@ -32,6 +31,12 @@ _EVENT_CLASS_NAMES: dict[str, tuple[str, ...]] = {
     "join": ("JoinEvent",),
     "viewer": ("ViewerCountUpdateEvent", "RoomUserSeqEvent"),
     "shopping": ("LiveShoppingEvent", "OecLiveShoppingEvent"),
+}
+
+_LIFECYCLE_EVENT_CLASS_NAMES: dict[str, tuple[str, ...]] = {
+    "live_end": ("LiveEndEvent",),
+    "control": ("ControlEvent",),
+    "connect": ("ConnectEvent",),
 }
 
 
@@ -307,6 +312,42 @@ def _to_plain_dict(value: Any) -> dict[str, Any]:
     return {"value": converted}
 
 
+def _is_live_end_control_event(event: Any) -> bool:
+    """Return True when a TikTokLive ControlEvent indicates the stream ended."""
+    action = getattr(event, "action", None)
+    if action is None:
+        action = getattr(event, "control_action", None)
+    if action is None:
+        return False
+    if isinstance(action, enum.Enum):
+        if action.value == 3:
+            return True
+        text = str(action.name).strip().upper()
+    else:
+        enum_value = getattr(action, "value", None)
+        if isinstance(enum_value, int) and not isinstance(enum_value, bool) and enum_value == 3:
+            return True
+        enum_name = getattr(action, "name", None)
+        if isinstance(enum_name, str) and enum_name.strip():
+            text = enum_name.strip().upper()
+        elif isinstance(action, int) and not isinstance(action, bool):
+            return action == 3
+        else:
+            text = str(action).strip().upper()
+            if text == "3":
+                return True
+    if "PAUSE" in text or "RESUME" in text or "SUSPEND" in text:
+        return False
+    return (
+        "FINISH" in text
+        or "STREAM_ENDED" in text
+        or "LIVE_END" in text
+        or text in {"END", "ENDED"}
+        or text.endswith("_END")
+        or text.endswith("_ENDED")
+    )
+
+
 def _event_kind_from_name(name: str) -> str:
     lowered = name.lower()
     if "shopping" in lowered or "oec" in lowered:
@@ -382,7 +423,7 @@ class TikTokLiveAdapter:
         except ImportError:
             self._event_classes = resolved
             return resolved
-        for kind, candidate_names in _EVENT_CLASS_NAMES.items():
+        for kind, candidate_names in (*_EVENT_CLASS_NAMES.items(), *_LIFECYCLE_EVENT_CLASS_NAMES.items()):
             for candidate_name in candidate_names:
                 event_cls = getattr(events_module, candidate_name, None)
                 if isinstance(event_cls, type):
@@ -565,15 +606,68 @@ class TikTokLiveAdapter:
         on_event: Callable[[dict[str, Any]], Any],
         on_device_blocked: Callable[[str], Any] | None = None,
         on_disconnect: Callable[[], Any] | None = None,
-    ) -> WsStatusLiteral:
-        """Run the WebSocket listener, degrading cleanly on ``DEVICE_BLOCKED``."""
+        on_live_end: Callable[[], Any] | None = None,
+        on_connect: Callable[[], Any] | None = None,
+    ) -> WsListenerResult:
+        """Run the WebSocket listener, distinguishing host live-end from transient disconnects."""
         client = self._create_client()
+        connected_notified = False
+        live_ended = False
+        live_end_notified = False
+        disconnected = False
+        ws_task: Any = None
+
+        async def _notify_connect() -> None:
+            nonlocal connected_notified
+            if connected_notified or on_connect is None:
+                return
+            connected_notified = True
+            try:
+                await _maybe_await(on_connect())
+            except Exception:
+                pass
+
+        async def _disconnect_client() -> None:
+            nonlocal disconnected
+            if disconnected:
+                return
+            disconnected = True
+            disconnect = getattr(client, "disconnect", None)
+            if callable(disconnect):
+                try:
+                    result = disconnect(close_client=False)
+                except TypeError:
+                    try:
+                        result = disconnect()
+                    except Exception:
+                        result = None
+                except Exception:
+                    result = None
+                try:
+                    await _maybe_await(result)
+                except Exception:
+                    pass
+
+        async def _handle_live_end() -> None:
+            nonlocal live_ended, live_end_notified
+            live_ended = True
+            if not live_end_notified:
+                live_end_notified = True
+                if on_live_end is not None:
+                    try:
+                        await _maybe_await(on_live_end())
+                    except Exception:
+                        pass
+            if ws_task is not None:
+                await _disconnect_client()
+
         try:
             handlers: dict[str, Callable[..., Any]] = {}
             for kind in _EVENT_CLASS_NAMES:
 
                 async def _handler(event: Any, _kind: str = kind) -> None:
                     try:
+                        await _notify_connect()
                         payload = self._event_to_dict(event, default_kind=_kind)
                         result = on_event(payload)
                         await _maybe_await(result)
@@ -581,6 +675,20 @@ class TikTokLiveAdapter:
                         logger.warning("TikTokLive event handler failed for %s", _kind)
 
                 handlers[kind] = _handler
+
+            async def _on_connect_event(_event: Any) -> None:
+                await _notify_connect()
+
+            async def _on_live_end_event(_event: Any) -> None:
+                await _handle_live_end()
+
+            async def _on_control_event(event: Any) -> None:
+                if _is_live_end_control_event(event):
+                    await _handle_live_end()
+
+            handlers["connect"] = _on_connect_event
+            handlers["live_end"] = _on_live_end_event
+            handlers["control"] = _on_control_event
             self.register_listeners(client, handlers)
             connect = getattr(client, "connect", None)
             start = getattr(client, "start", None)
@@ -602,10 +710,20 @@ class TikTokLiveAdapter:
                             pass
                     task = await _maybe_await(start(**start_options))
                     if inspect.isawaitable(task):
-                        await asyncio.shield(task)
+                        ws_task = task
+                        await _notify_connect()
+                        try:
+                            await asyncio.shield(task)
+                        except asyncio.CancelledError:
+                            current = asyncio.current_task()
+                            if live_ended and (current is None or not current.cancelling()):
+                                return "LIVE_ENDED"
+                            raise
                 elif callable(connect):
                     await _maybe_await(connect(**options))
             except Exception as exc:
+                if live_ended:
+                    return "LIVE_ENDED"
                 if is_device_blocked_error(exc):
                     reason = self._redact(str(exc) or "DEVICE_BLOCKED")
                     logger.warning("TikTokLive WebSocket degraded: %s", reason)
@@ -620,6 +738,8 @@ class TikTokLiveAdapter:
                 if is_age_restricted_error(exc):
                     raise AgeRestrictedStreamError(self._redact(str(exc) or "age restricted")) from exc
                 logger.warning("TikTokLive WebSocket disconnected: %s", self._redact(str(exc)))
+            if live_ended:
+                return "LIVE_ENDED"
             if on_disconnect is not None:
                 try:
                     await _maybe_await(on_disconnect())
@@ -627,4 +747,13 @@ class TikTokLiveAdapter:
                     pass
             return "DISCONNECTED"
         finally:
-            await safe_teardown_client(client)
+            if disconnected:
+                web = getattr(client, "web", None)
+                close = getattr(web, "close", None)
+                if callable(close):
+                    try:
+                        await _maybe_await(close())
+                    except Exception:
+                        pass
+            else:
+                await safe_teardown_client(client)
