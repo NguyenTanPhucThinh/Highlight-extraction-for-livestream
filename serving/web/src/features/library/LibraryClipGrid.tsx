@@ -112,19 +112,19 @@ export function LibraryClipGrid({
 
         <div
           data-testid="library-clip-list"
-          className="overflow-hidden rounded-xl border border-line bg-surface shadow-xs"
+          className="overflow-x-auto rounded-xl border border-line bg-surface shadow-xs"
         >
-          <table className="w-full text-left text-sm">
+          <table className="w-full text-left text-sm md:table-fixed">
             <thead className="hidden border-b border-line bg-canvas/80 text-xs font-semibold uppercase tracking-wide text-muted md:table-header-group">
               <tr>
-                <th className="w-12 px-2 py-3 text-center">
+                <th className="w-14 px-2 py-3 text-center">
                   <span className="sr-only">Select</span>
                 </th>
                 <th className="px-3 py-3">Name</th>
-                <th className="px-3 py-3">Duration</th>
-                <th className="px-3 py-3">Confidence</th>
-                <th className="px-3 py-3">Status</th>
-                <th className="px-4 py-3 text-right">Actions</th>
+                <th className="w-24 px-3 py-3">Duration</th>
+                <th className="w-32 px-3 py-3">Confidence</th>
+                <th className="w-36 px-3 py-3">Status</th>
+                <th className="w-56 px-4 py-3 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="block divide-y divide-line md:table-row-group">

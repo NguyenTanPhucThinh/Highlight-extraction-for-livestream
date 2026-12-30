@@ -561,3 +561,181 @@ def test_live_worker_handles_ffmpeg_termination_and_fences_takeover(postgres, tm
         assert [event["error_code"] for event in dlq] == ["MEDIA_ERROR"]
     else:
         assert not dlq
+
+
+def test_tiktok_adapter_resolves_room_id_before_fetch_room_info():
+    from serving.collector.tiktok import TikTokLiveAdapter
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeWeb:
+        async def fetch_room_id_from_api(self, unique_id: str) -> str:
+            calls.append(("fetch_room_id_from_api", {"unique_id": unique_id}))
+            return "7725016284618361607"
+
+        async def fetch_room_info(self, room_id: int | None = None, unique_id: str | None = None) -> dict[str, Any]:
+            calls.append(("fetch_room_info", {"room_id": room_id, "unique_id": unique_id}))
+            if unique_id is not None:
+                raise RuntimeError("info_by_user returns false 4003182 age restriction")
+            return {"id_str": str(room_id), "title": "Live Demo"}
+
+        async def close(self) -> None:
+            calls.append(("web.close", {}))
+
+    class _FakeClient:
+        room_id = None
+        room_info = None
+
+        def __init__(self) -> None:
+            self.web = _FakeWeb()
+
+        async def is_live(self) -> bool:
+            return True
+
+        async def disconnect(self, *, close_client: bool = True) -> None:
+            calls.append(("disconnect", {"close_client": close_client}))
+
+    adapter = TikTokLiveAdapter("@sample_creator", client_factory=lambda **_: _FakeClient())
+    is_live, room_id, room_info = asyncio.run(adapter.check_is_live())
+
+    assert is_live is True
+    assert room_id == "7725016284618361607"
+    assert room_info == {"id_str": "7725016284618361607", "title": "Live Demo"}
+    assert ("fetch_room_id_from_api", {"unique_id": "sample_creator"}) in calls
+    assert ("fetch_room_info", {"room_id": 7725016284618361607, "unique_id": None}) in calls
+
+
+def test_is_device_blocked_classifies_webcast_blocked_error():
+    from serving.collector.tiktok import is_device_blocked_error
+
+    class WebcastBlockedError(RuntimeError):
+        pass
+
+    assert is_device_blocked_error(WebcastBlockedError("blocked")) is True
+
+
+def test_run_ws_listener_skips_redundant_room_info_and_live_check_when_supported():
+    from serving.collector.tiktok import TikTokLiveAdapter
+
+    captured_kwargs: dict[str, Any] = {}
+
+    class _FakeWeb:
+        async def close(self) -> None:
+            pass
+
+    class _FakeClient:
+        def __init__(self) -> None:
+            self.web = _FakeWeb()
+
+        def add_listener(self, event_cls: type[Any], handler: Any) -> None:
+            pass
+
+        async def start(
+            self,
+            *,
+            room_id: int | None = None,
+            fetch_room_info: bool = True,
+            fetch_live_check: bool = True,
+        ) -> None:
+            captured_kwargs["room_id"] = room_id
+            captured_kwargs["fetch_room_info"] = fetch_room_info
+            captured_kwargs["fetch_live_check"] = fetch_live_check
+
+        async def disconnect(self, *, close_client: bool = True) -> None:
+            pass
+
+    adapter = TikTokLiveAdapter("sample_creator", client_factory=lambda **_: _FakeClient(), event_classes={})
+    status = asyncio.run(adapter.run_ws_listener(room_id="7725016284618361607", on_event=lambda ev: None))
+
+    assert status == "DISCONNECTED"
+    assert captured_kwargs == {
+        "room_id": 7725016284618361607,
+        "fetch_room_info": False,
+        "fetch_live_check": False,
+    }
+
+
+def test_event_to_dict_survives_betterproto_to_dict_name_error():
+    from serving.collector.tiktok import TikTokLiveAdapter
+
+    class _BrokenCommon:
+        msg_id = 987654321
+        create_time = 1798630000
+
+        def to_dict(self) -> dict[str, Any]:
+            raise NameError("name 'typing' is not defined")
+
+    class _BrokenCommentEvent:
+        def __init__(self) -> None:
+            self.common = _BrokenCommon()
+            self.comment = "Giá bao nhiêu vậy shop?"
+
+        def to_dict(self) -> dict[str, Any]:
+            raise NameError("name 'typing' is not defined")
+
+    class _BrokenLikeEvent:
+        def __init__(self) -> None:
+            self.common = _BrokenCommon()
+            self.count = 15
+
+        def to_dict(self) -> dict[str, Any]:
+            raise NameError("name 'typing' is not defined")
+
+    adapter = TikTokLiveAdapter("sample_creator")
+    c_payload = adapter._event_to_dict(_BrokenCommentEvent(), default_kind="comment")
+    l_payload = adapter._event_to_dict(_BrokenLikeEvent(), default_kind="like")
+
+    assert c_payload["type"] == "comment"
+    assert c_payload["comment"] == "Giá bao nhiêu vậy shop?"
+    assert c_payload["msg_id"] == "987654321"
+    assert c_payload["timestamp_iso"].endswith("Z")
+
+    assert l_payload["type"] == "like"
+    assert l_payload["count"] == 15
+    assert l_payload["msg_id"] == "987654321"
+    assert l_payload["timestamp_iso"].endswith("Z")
+
+
+def test_connect_tunnel_survives_idle_client_write_direction(monkeypatch):
+    from serving.collector import media_proxy
+
+    monkeypatch.setattr(media_proxy, "_NETWORK_TIMEOUT", 0.15)
+
+    async def _run() -> tuple[bytes, str | None]:
+        chunks = [b"chunk-1|", b"chunk-2|", b"chunk-3|", b"chunk-4|"]
+
+        async def _upstream_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                for chunk in chunks:
+                    await asyncio.sleep(0.1)
+                    writer.write(chunk)
+                    await writer.drain()
+                writer.close()
+                await writer.wait_closed()
+            finally:
+                _ = reader
+
+        upstream_server = await asyncio.start_server(_upstream_handler, host="127.0.0.1", port=0)
+        port = upstream_server.sockets[0].getsockname()[1]
+        state = media_proxy.ProxyTransportState()
+        try:
+            async with media_proxy.live_media_proxy(allow_loopback=True, state=state) as proxy_url:
+                proxy_port = int(proxy_url.rsplit(":", 1)[1])
+                reader, writer = await asyncio.open_connection("127.0.0.1", proxy_port)
+                try:
+                    writer.write(f"CONNECT localhost:{port} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n".encode("ascii"))
+                    await writer.drain()
+                    header = await reader.readuntil(b"\r\n\r\n")
+                    assert b"200 Connection Established" in header
+                    received = await reader.read()
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+        finally:
+            upstream_server.close()
+            await upstream_server.wait_closed()
+        return received, state.error
+
+    received, error = asyncio.run(_run())
+    assert received == b"chunk-1|chunk-2|chunk-3|chunk-4|"
+    assert error is None

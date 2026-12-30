@@ -149,8 +149,7 @@ async def _relay_chunked(reader: asyncio.StreamReader, writer: asyncio.StreamWri
 
 
 async def _relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, upstream: bool = False) -> None:
-    while data := await (_read_upstream(reader) if upstream else
-                         asyncio.wait_for(reader.read(65_536), _NETWORK_TIMEOUT)):
+    while data := await (_read_upstream(reader) if upstream else reader.read(65_536)):
         writer.write(data)
         await asyncio.wait_for(writer.drain(), _NETWORK_TIMEOUT)
     if writer.can_write_eof():
@@ -229,9 +228,14 @@ async def _forward(
             writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             await writer.drain()
             response_started = True
-            async with asyncio.TaskGroup() as relay:
-                relay.create_task(_relay(reader, upstream))
-                relay.create_task(_relay(upstream_reader, writer, upstream=True))
+            c2u = asyncio.create_task(_relay(reader, upstream, upstream=False))
+            u2c = asyncio.create_task(_relay(upstream_reader, writer, upstream=True))
+            try:
+                await u2c
+            finally:
+                if not c2u.done():
+                    c2u.cancel()
+                await asyncio.gather(c2u, return_exceptions=True)
         else:
             path = url.path or "/"
             if url.query:

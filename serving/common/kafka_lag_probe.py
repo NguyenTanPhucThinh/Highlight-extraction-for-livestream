@@ -240,12 +240,14 @@ def probe_broker_topology(
 
         partition_rows: list[dict[str, Any]] = []
         high_by_part: dict[int, int] = {}
+        msg_count_by_part: dict[int, int] = {}
         bounds_for_topic: list[tuple[int, int, int]] = []
         for tp in tps:
             low = int(earliest_futures[tp].result().offset)
             high = int(latest_futures[tp].result().offset)
             msg_count = max(0, high - low)
             high_by_part[tp.partition] = high
+            msg_count_by_part[tp.partition] = msg_count
             bounds_for_topic.append((tp.partition, low, high))
             partition_rows.append(
                 {
@@ -268,10 +270,16 @@ def probe_broker_topology(
                 committed_parts = consumer.committed(tps, timeout=timeout_sec)
             finally:
                 consumer.close()
+            has_uncommitted_nonempty = any(
+                part.offset < 0 and msg_count_by_part.get(part.partition, 0) > 0
+                for part in committed_parts
+            )
+            all_uncommitted = bool(committed_parts) and all(part.offset < 0 for part in committed_parts)
             if (
                 len(committed_parts) != len(tps)
                 or any(part.error is not None for part in committed_parts)
-                or any(part.offset < 0 for part in committed_parts)
+                or has_uncommitted_nonempty
+                or (total_messages > 0 and all_uncommitted)
             ):
                 any_uncommitted = True
                 valid_offsets = [part.offset for part in committed_parts if part.error is None and part.offset >= 0]
@@ -283,10 +291,11 @@ def probe_broker_topology(
                     }
                 )
             else:
-                committed_sum = sum(part.offset for part in committed_parts)
+                committed_sum = sum(part.offset for part in committed_parts if part.offset >= 0)
                 lag_sum = sum(
                     max(0, high_by_part.get(part.partition, 0) - part.offset)
                     for part in committed_parts
+                    if part.offset >= 0
                 )
                 group_rows.append(
                     {

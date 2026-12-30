@@ -3,6 +3,7 @@ WORKDIR /web
 COPY serving/web/package*.json ./
 RUN npm ci
 COPY serving/web/index.html serving/web/vite.config.ts ./
+COPY serving/web/public/ ./public/
 COPY serving/web/src/ ./src/
 ARG VITE_API_BASE_URL
 RUN npm run build

@@ -826,3 +826,45 @@ def test_ac11_vlm_worker_exports_and_lightweight_dockerfile() -> None:
     assert "serving/vlm_worker/" in dockerfile
     assert "serving/collector/" not in dockerfile
     assert "serving.vlm_worker.worker" in dockerfile
+
+
+def test_mock_vlm_caps_fallback_product_name_on_long_transcript() -> None:
+    from serving.vlm_worker.providers.mock import MockVLMProvider
+
+    VLMExtractRequest = _api("", "VLMExtractRequest")
+    VLMKeyframeInput = _api("", "VLMKeyframeInput")
+    sid = str(uuid4())
+    kf = [VLMKeyframeInput(frame_index=0, image_bytes=b"\xff\xd8\xff\xd9", mime_type="image/jpeg")]
+    long_transcript = (
+        "Mình đọc bình luận của mọi người một chút nhé. "
+        "Xin chào mọi người, hôm nay mình lên sóng sớm. "
+        * 12
+    )
+    provider = MockVLMProvider()
+    res = provider.extract_product(
+        VLMExtractRequest(
+            clip_id=str(uuid4()),
+            session_id=sid,
+            highlight_id=make_highlight_id(sid, 0.0, 30.0),
+            start_sec=0.0,
+            end_sec=30.0,
+            transcript=long_transcript,
+            keyframes=kf,
+        )
+    )
+    assert res.product_name == "Mình đọc bình luận của mọi người một chút nhé"
+
+    runon_transcript = " ".join(["sản phẩm rất đẹp cho mẹ bỉm sữa"] * 8)
+    res2 = provider.extract_product(
+        VLMExtractRequest(
+            clip_id=str(uuid4()),
+            session_id=sid,
+            highlight_id=make_highlight_id(sid, 0.0, 30.0),
+            start_sec=0.0,
+            end_sec=30.0,
+            transcript=runon_transcript,
+            keyframes=kf,
+        )
+    )
+    assert res2.product_name is not None
+    assert len(res2.product_name) <= 80

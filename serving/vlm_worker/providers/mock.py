@@ -74,11 +74,15 @@ class MockVLMProvider:
                     pinned_at_sec = float(candidate_pin)
         snapshot_title = title is not None
         if title is None:
-            title = (
+            raw_title = (
                 re.split(r"\b(?:giá|gia|chỉ|chi)\b|\d+\s*[kK₫]", request.transcript, maxsplit=1)[0]
                 .strip(" .,!?\n")
-                or None
             )
+            first_sentence = re.split(r"[.!?]", raw_title, maxsplit=1)[0].strip(" .,!?\n")
+            if len(first_sentence) > 80:
+                clipped = first_sentence[:80].rsplit(" ", 1)[0].strip(" .,!?\n")
+                first_sentence = clipped or first_sentence[:80].strip(" .,!?\n")
+            title = first_sentence or None
         if price is None:
             match = re.search(r"\d[\d.,]*\s*(?:k|nghìn|ngàn|đồng|₫|vnd)\b", request.transcript, re.IGNORECASE)
             price = match[0] if match else None
