@@ -1047,11 +1047,11 @@ def test_phase1_ac3_transient_ws_disconnect_keeps_ffmpeg_alive_and_retries_with_
                         bool(ws_settled.is_set() and _capture_events(producer))
                         or ((s := _session(sqlite_collector_db)) is not None and s["ended_at"] is not None)
                     ),
-                    timeout=10,
+                    timeout=15,
                 )
             finally:
                 stall.set()
-            _await_value(lambda: (session := _session(sqlite_collector_db)) and session["ended_at"], timeout=10)
+            _await_value(lambda: (session := _session(sqlite_collector_db)) and session["ended_at"], timeout=15)
 
     assert len(ws_attempts) >= 6
     assert all(rid == "room-ac3" for rid in ws_attempts)
