@@ -7,6 +7,7 @@ import logging
 import os
 import random
 import signal
+import socket
 import time
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -39,8 +40,14 @@ from serving.common.events import (
 from serving.common.kafka import create_consumer, create_producer, publish_event
 from serving.common.storage import build_s3_uri, clip_product_image_key, create_s3_client, validate_uuid_str
 from serving.common.stt import VLMExtractRequest, VLMExtractResponse, VLMProvider
+from serving.common.tracing import record_trace_event
 
-from .context import load_clip_shopping_snapshots, load_clip_transcript
+from .context import (
+    load_clip_boundary_context,
+    load_clip_interaction_stats,
+    load_clip_shopping_snapshots,
+    load_clip_transcript_segments,
+)
 from .contracts import VLMConfigurationError, VLMError, VLMRetryableError
 from .keyframes import select_keyframes
 from .providers import create_vlm_provider
@@ -72,6 +79,7 @@ _UPDATE_CLIP_VLM_SQLITE = text(
         vlm_model = :vlm_model,
         vlm_latency_ms = :vlm_latency_ms,
         vlm_error = :vlm_error,
+        explanation_json = :explanation_json,
         updated_at = :updated_at
     WHERE id = :id AND highlight_id = :highlight_id
     """
@@ -117,6 +125,7 @@ class VLMWorker:
         max_throttle_waits: int = 12,
         min_keyframes: int = 4,
         max_keyframes: int = 6,
+        worker_id: str | None = None,
     ) -> None:
         self.settings = settings
         self.engine = engine
@@ -140,6 +149,7 @@ class VLMWorker:
         self.max_throttle_waits = max_throttle_waits
         self.min_keyframes = min_keyframes
         self.max_keyframes = max_keyframes
+        self.worker_id = worker_id or os.getenv("WORKER_ID") or f"vlm-worker-{socket.gethostname()}-{os.getpid()}"
         self._stopping = Event()
 
     def _get_producer(self) -> Any:
@@ -174,6 +184,7 @@ class VLMWorker:
         pause_cb: Callable[[], None] | None,
         resume_cb: Callable[[], None] | None,
         heartbeat_cb: Callable[[], None] | None,
+        attempt_stats: dict[str, int] | None = None,
     ) -> VLMExtractResponse:
         paused = False
         throttle_waits = 0
@@ -226,6 +237,8 @@ class VLMWorker:
                     )
                     self._sleep_with_heartbeat(delay, heartbeat_cb)
         finally:
+            if attempt_stats is not None:
+                attempt_stats["retry_count"] = non_429_retries + throttle_waits
             if paused and resume_cb is not None:
                 resume_cb()
 
@@ -233,7 +246,12 @@ class VLMWorker:
         if conn.dialect.name == "postgresql":
             update_clip_vlm(conn, payload)
         else:
-            conn.execute(_UPDATE_CLIP_VLM_SQLITE, {**payload, "updated_at": now.isoformat()})
+            expl = payload.get("explanation_json")
+            expl_text = json.dumps(expl, ensure_ascii=False) if expl is not None and not isinstance(expl, str) else expl
+            conn.execute(
+                _UPDATE_CLIP_VLM_SQLITE,
+                {**payload, "explanation_json": expl_text, "updated_at": now.isoformat()},
+            )
 
     def _resolve_end_to_end_anchor(self, conn: Connection, event: ClipCutEvent) -> datetime:
         anchor = conn.execute(_SEED_ANCHOR_SQL, {"highlight_id": event.highlight_id}).scalar_one_or_none()
@@ -256,6 +274,10 @@ class VLMWorker:
     ) -> ClipsReadyEvent:
         """Assemble clip context, invoke VLM with rate limiting, persist, and publish ``clips.ready``."""
         batch_status = "READY" if event.is_final_batch else "STREAMING"
+        started_at = _as_utc(self._clock())
+        queued_at = _as_utc(event.emitted_at) if event.emitted_at is not None else started_at
+        attempt_stats: dict[str, int] = {"retry_count": 0}
+        keyframe_count = 0
         try:
             keyframes = select_keyframes(
                 self.s3_client,
@@ -268,16 +290,18 @@ class VLMWorker:
                 min_keyframes=self.min_keyframes,
                 max_keyframes=self.max_keyframes,
             )
+            keyframe_count = len(keyframes)
             if not keyframes:
                 raise VLMError("no keyframes available for clip enrichment")
 
-            transcript = load_clip_transcript(
+            transcript_segments = load_clip_transcript_segments(
                 self.s3_client,
                 event.features_uri,
                 event.start_sec,
                 event.end_sec,
                 session_id=event.session_id,
             )
+            transcript = " ".join(seg["text"] for seg in transcript_segments)
             shopping_snapshots = load_clip_shopping_snapshots(
                 self.s3_client,
                 active_shopping_snapshot_at_start=event.active_shopping_snapshot_at_start,
@@ -285,14 +309,29 @@ class VLMWorker:
                 start_sec=event.start_sec,
                 end_sec=event.end_sec,
             )
+            interaction_stats = load_clip_interaction_stats(
+                self.engine,
+                session_id=event.session_id,
+                start_sec=event.start_sec,
+                end_sec=event.end_sec,
+            )
+            boundary_context = load_clip_boundary_context(
+                self.engine,
+                highlight_id=event.highlight_id,
+            )
             request = VLMExtractRequest(
                 session_id=event.session_id,
                 clip_id=event.clip_id,
                 highlight_id=event.highlight_id,
                 start_sec=event.start_sec,
                 end_sec=event.end_sec,
+                clip_start_sec=event.start_sec,
+                clip_end_sec=event.end_sec,
                 transcript=transcript,
+                transcript_segments=transcript_segments,
                 shopping_snapshots=shopping_snapshots,
+                interaction_stats=interaction_stats,
+                boundary_context=boundary_context,
                 keyframes=keyframes,
             )
             response = self._extract_with_throttling(
@@ -300,6 +339,7 @@ class VLMWorker:
                 pause_cb=pause_cb,
                 resume_cb=resume_cb,
                 heartbeat_cb=heartbeat_cb,
+                attempt_stats=attempt_stats,
             )
 
             frame_map = {kf.frame_index: kf.image_bytes for kf in keyframes}
@@ -313,6 +353,9 @@ class VLMWorker:
             )
             product_image_uri = build_s3_uri(self.settings.minio_bucket, product_key)
             now = _as_utc(self._clock())
+            explanation_payload = (
+                response.explanation.model_dump(mode="json") if response.explanation is not None else None
+            )
 
             with self.engine.begin() as conn:
                 self._update_clip_vlm(
@@ -330,6 +373,7 @@ class VLMWorker:
                         "vlm_model": response.model,
                         "vlm_latency_ms": response.latency_ms,
                         "vlm_error": None,
+                        "explanation_json": explanation_payload,
                     },
                     now,
                 )
@@ -355,6 +399,29 @@ class VLMWorker:
                         "duration_ms": e2e_ms,
                         "kafka_lag": kafka_lag,
                         "items_processed": 1,
+                    },
+                )
+                record_trace_event(
+                    conn,
+                    session_id=event.session_id,
+                    entity_type="clip",
+                    entity_id=event.clip_id,
+                    stage=PipelineMetricStage.vlm_enrich.value,
+                    service_name="vlm-worker",
+                    worker_id=self.worker_id,
+                    status="SUCCEEDED",
+                    queued_at=queued_at,
+                    started_at=started_at,
+                    finished_at=now,
+                    processing_ms=response.latency_ms,
+                    retry_count=attempt_stats["retry_count"],
+                    metadata_json={
+                        "clip_id": event.clip_id,
+                        "highlight_id": event.highlight_id,
+                        "provider": response.provider,
+                        "model": response.model,
+                        "keyframe_count": keyframe_count,
+                        "confidence": response.product_confidence,
                     },
                 )
                 clip_count = self._resolve_clip_count(conn, event.session_id)
@@ -393,8 +460,31 @@ class VLMWorker:
                         "vlm_model": None,
                         "vlm_latency_ms": None,
                         "vlm_error": error_message,
+                        "explanation_json": None,
                     },
                     now,
+                )
+                record_trace_event(
+                    conn,
+                    session_id=event.session_id,
+                    entity_type="clip",
+                    entity_id=event.clip_id,
+                    stage=PipelineMetricStage.vlm_enrich.value,
+                    service_name="vlm-worker",
+                    worker_id=self.worker_id,
+                    status="FAILED",
+                    queued_at=queued_at,
+                    started_at=started_at,
+                    finished_at=now,
+                    retry_count=attempt_stats["retry_count"],
+                    metadata_json={
+                        "clip_id": event.clip_id,
+                        "highlight_id": event.highlight_id,
+                        "provider": getattr(self.provider, "name", self.settings.vlm_provider),
+                        "model": self.settings.vlm_model,
+                        "keyframe_count": keyframe_count,
+                    },
+                    error_message=exc,
                 )
                 clip_count = self._resolve_clip_count(conn, event.session_id)
 

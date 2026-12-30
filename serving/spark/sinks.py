@@ -18,11 +18,13 @@ from sqlalchemy import Connection, Engine, create_engine, text
 
 from serving.common.config import Settings
 from serving.common.db import (
+    SPARK_CHECKPOINT_LAG_SETTING_KEY,
     create_db_engine,
     insert_pipeline_metric,
     upsert_highlight,
     upsert_highlight_seed,
     upsert_media_segment,
+    upsert_system_setting,
     upsert_timeline_frame_5s,
 )
 from serving.common.events import (
@@ -42,6 +44,7 @@ from serving.common.storage import (
     features_prefix,
     session_transcript_jsonl_key,
 )
+from serving.common.tracing import record_trace_event
 from serving.model_service.encoders import read_object
 
 from .interval_decoder import ResolvedSeedDecision, StatefulStepOutput
@@ -50,6 +53,16 @@ if TYPE_CHECKING:
     from .feature_fanout import FanoutBatchResult
 
 _LOCK_SESSION = text("SELECT id FROM sessions WHERE id = :session_id FOR UPDATE")
+_LOCK_SESSION_SQLITE = text("SELECT id FROM sessions WHERE id = :session_id")
+
+
+def _is_sqlite(conn: Connection) -> bool:
+    dialect_obj = getattr(conn, "dialect", None)
+    return getattr(dialect_obj, "name", None) == "sqlite"
+
+
+def _lock_session_sql(conn: Connection):
+    return _LOCK_SESSION_SQLITE if _is_sqlite(conn) else _LOCK_SESSION
 _PROGRESS = text("""
 UPDATE sessions SET
     processed_segments = GREATEST(processed_segments, (
@@ -223,8 +236,24 @@ class SparkSinkWriter:
     def _consolidate_transcript(self, session_id: str) -> None:
         bucket = self.settings.minio_bucket
         prefix = features_prefix(session_id) + "segments_"
-        keys = []
-        for page in self.s3_client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
+        keys: list[str] = []
+        if callable(getattr(self.s3_client, "get_paginator", None)):
+            pages = self.s3_client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix)
+        else:
+            pages = []
+            token: str | None = None
+            while True:
+                kwargs: dict[str, Any] = {"Bucket": bucket, "Prefix": prefix}
+                if token is not None:
+                    kwargs["ContinuationToken"] = token
+                page = self.s3_client.list_objects_v2(**kwargs)
+                pages.append(page)
+                if not page.get("IsTruncated"):
+                    break
+                token = page.get("NextContinuationToken")
+                if not token:
+                    break
+        for page in pages:
             keys.extend(item["Key"] for item in page.get("Contents", []) if item["Key"].endswith(".jsonl"))
         transcript = b"".join(read_object(self.s3_client, bucket, key) for key in sorted(keys))
         try:
@@ -245,7 +274,10 @@ class SparkSinkWriter:
         metrics = [self._metric_payload(metric, output.session_id) for metric in output.metrics]
         events_to_publish: list[HighlightsReadyEvent] = []
         with self.engine.begin() as conn:
-            conn.execute(_LOCK_SESSION, {"session_id": output.session_id})
+            conn.execute(
+                _lock_session_sql(conn),
+                {"session_id": output.session_id},
+            )
             for frame in output.timeline_frames:
                 upsert_timeline_frame_5s(conn, asdict(frame))
             existing_decisions = (
@@ -299,6 +331,8 @@ class SparkSinkWriter:
                                          "duration_sec": output.duration_sec, "status": "FINALIZING"})
             for metric in metrics:
                 insert_pipeline_metric(conn, metric)
+            for trace in getattr(output, "trace_events", ()):
+                record_trace_event(conn, **trace)
         self._archive_metrics(metrics)
         if output.is_finalized:
             self._consolidate_transcript(output.session_id)
@@ -319,7 +353,10 @@ class SparkSinkWriter:
                    for metric in result.metrics]
         by_modality = {item.modality: item for item in result.frames_ready_events}
         with self.engine.begin() as conn:
-            conn.execute(_LOCK_SESSION, {"session_id": event.session_id})
+            conn.execute(
+                _lock_session_sql(conn),
+                {"session_id": event.session_id},
+            )
             previous = conn.execute(text(
                 "SELECT status FROM media_segments WHERE session_id = :session_id AND segment_index = :segment_index"
             ), {"session_id": event.session_id, "segment_index": event.segment_index}).scalar_one_or_none()
@@ -335,6 +372,8 @@ class SparkSinkWriter:
             })
             for metric in metrics:
                 insert_pipeline_metric(conn, metric)
+            for trace in getattr(result, "trace_events", ()):
+                record_trace_event(conn, **trace)
         self._archive_metrics(metrics)
         for dead in result.dlq_events:
             self.publish_dlq(dead)
@@ -343,13 +382,21 @@ class SparkSinkWriter:
                           ready, flush=True)
 
     def record_microbatch_metric(
-        self, *, duration_ms: int, kafka_lag: int | None, items_processed: int, session_id: str | None = None,
+        self,
+        *,
+        duration_ms: int,
+        kafka_lag: int | None,
+        items_processed: int,
+        session_id: str | None = None,
+        checkpoint_lag_payload: Mapping[str, Any] | None = None,
     ) -> None:
         """Persist the Spark stage using the same ten-stage metric contract."""
         metric = self._metric_payload({"stage": "spark_microbatch", "duration_ms": duration_ms,
                                        "kafka_lag": kafka_lag, "items_processed": items_processed}, session_id)
         with self.engine.begin() as conn:
             insert_pipeline_metric(conn, metric)
+            if checkpoint_lag_payload is not None:
+                upsert_system_setting(conn, SPARK_CHECKPOINT_LAG_SETTING_KEY, dict(checkpoint_lag_payload))
         self._archive_metrics([metric])
 
     def publish_dlq(self, event: PipelineDlqEvent) -> None:
@@ -358,13 +405,23 @@ class SparkSinkWriter:
 
 
 def process_stateful_microbatch(
-    outputs: Sequence[StatefulStepOutput], *, sink: SparkSinkWriter, batch_id: int = 0,
-    duration_ms: int | None = None, kafka_lag: int | None = None,
+    outputs: Sequence[StatefulStepOutput],
+    *,
+    sink: SparkSinkWriter,
+    batch_id: int = 0,
+    duration_ms: int | None = None,
+    kafka_lag: int | None = None,
+    checkpoint_lag_payload: Mapping[str, Any] | None = None,
 ) -> int:
     """Write every state output and exactly one aggregate metric for the micro-batch."""
     count = 0
     for output in outputs:
         sink.write_step_output(output)
         count += len(output.timeline_frames) + len(output.seed_events) + len(output.highlights_ready_events)
-    sink.record_microbatch_metric(duration_ms=duration_ms or 0, kafka_lag=kafka_lag, items_processed=count)
+    sink.record_microbatch_metric(
+        duration_ms=duration_ms or 0,
+        kafka_lag=kafka_lag,
+        items_processed=count,
+        checkpoint_lag_payload=checkpoint_lag_payload,
+    )
     return count

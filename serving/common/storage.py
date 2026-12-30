@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from datetime import date
+from pathlib import Path
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -17,6 +18,8 @@ from .config import Settings
 logger = logging.getLogger(__name__)
 
 MODEL_ACTIVE_COMPONENTS = ("encoder", "model2", "expansion", "text_encoder")
+UPLOAD_FILE_ROLES = ("video", "events", "transcript", "metadata")
+_STREAM_CHUNK_BYTES = 64 * 1024
 
 
 def validate_uuid_str(value: str | UUID, field_name: str = "id") -> str:
@@ -145,6 +148,53 @@ def clip_product_image_key(session_id: str | UUID, highlight_id: str | UUID) -> 
     return f"clips/{session_key}/{highlight_key}_product.jpg"
 
 
+def upload_prefix(upload_id: str | UUID) -> str:
+    """Return the MinIO staging prefix for a resumable chunked upload."""
+    return f"uploads/{validate_uuid_str(upload_id, 'upload_id')}/"
+
+
+def upload_parts_prefix(upload_id: str | UUID, file_role: str | None = None) -> str:
+    """Return the MinIO staged parts prefix for an upload session or role."""
+    upload_key = validate_uuid_str(upload_id, "upload_id")
+    if file_role is None:
+        return f"uploads/{upload_key}/parts/"
+    if file_role not in UPLOAD_FILE_ROLES:
+        raise ValueError(f"file_role must be one of {UPLOAD_FILE_ROLES}")
+    return f"uploads/{upload_key}/parts/{file_role}/"
+
+
+def upload_part_key(upload_id: str | UUID, file_role: str, part_number: int) -> str:
+    """Return the MinIO key for one staged upload chunk."""
+    if isinstance(part_number, bool) or not isinstance(part_number, int) or part_number < 1:
+        raise ValueError("part_number must be a positive integer")
+    return f"{upload_parts_prefix(upload_id, file_role)}{part_number:05d}"
+
+
+def upload_video_key(upload_id: str | UUID) -> str:
+    """Return the assembled video object key for a completed upload."""
+    return f"{upload_prefix(upload_id)}video.mp4"
+
+
+def upload_events_key(upload_id: str | UUID) -> str:
+    """Return the assembled events sidecar key for a completed upload."""
+    return f"{upload_prefix(upload_id)}events.jsonl"
+
+
+def upload_transcript_key(upload_id: str | UUID) -> str:
+    """Return the assembled transcript sidecar key for a completed upload."""
+    return f"{upload_prefix(upload_id)}transcript.jsonl"
+
+
+def upload_metadata_key(upload_id: str | UUID) -> str:
+    """Return the assembled metadata sidecar key for a completed upload."""
+    return f"{upload_prefix(upload_id)}session.json"
+
+
+def export_zip_key(job_id: str | UUID) -> str:
+    """Return the MinIO object key for an async zip export archive."""
+    return f"exports/{validate_uuid_str(job_id, 'job_id')}.zip"
+
+
 def _path_part(value: str) -> str:
     if not value or value in {".", ".."} or any(char in value for char in "/\\?#"):
         raise ValueError("expected a single non-empty object path component")
@@ -262,21 +312,80 @@ def ensure_bucket_and_cors(settings: Settings, s3_client: Any | None = None) -> 
         logger.info("Bucket CORS is unsupported; configure MinIO via MINIO_API_CORS_ALLOW_ORIGIN")
 
 
+def delete_prefix_objects(s3_client: Any, bucket: str, prefix: str) -> int:
+    """Delete every object under a prefix, failing on any partial S3 error."""
+    paginator = s3_client.get_paginator("list_objects_v2")
+    deleted = 0
+    for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+        objects = [{"Key": entry["Key"]} for entry in page.get("Contents", [])]
+        if objects:
+            result = s3_client.delete_objects(Bucket=bucket, Delete={"Objects": objects, "Quiet": True})
+            if result.get("Errors"):
+                raise OSError(f"Object deletion under prefix {prefix!r} was incomplete")
+            deleted += len(objects)
+    return deleted
+
+
 def delete_session_objects(s3_client: Any, bucket: str, session_id: str | UUID) -> int:
     """Delete every object owned by a session, failing on any partial S3 error."""
     session_key = validate_uuid_str(session_id, "session_id")
-    paginator = s3_client.get_paginator("list_objects_v2")
     deleted = 0
     for prefix in (
         f"sessions/{session_key}/",
         f"features/{session_key}/",
         f"clips/{session_key}/",
     ):
-        for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
-            objects = [{"Key": entry["Key"]} for entry in page.get("Contents", [])]
-            if objects:
-                result = s3_client.delete_objects(Bucket=bucket, Delete={"Objects": objects, "Quiet": True})
-                if result.get("Errors"):
-                    raise OSError("Session object deletion was incomplete")
-                deleted += len(objects)
+        deleted += delete_prefix_objects(s3_client, bucket, prefix)
     return deleted
+
+
+def upload_file_object(
+    s3_client: Any,
+    bucket: str,
+    key: str,
+    file_path: Path | str,
+    *,
+    content_type: str | None = None,
+) -> int:
+    """Upload a local file to S3/MinIO without loading the full payload into memory."""
+    path = Path(file_path)
+    size = path.stat().st_size
+    if callable(getattr(s3_client, "upload_file", None)):
+        extra_args = {"ContentType": content_type} if content_type else None
+        if extra_args is not None:
+            s3_client.upload_file(str(path), bucket, key, ExtraArgs=extra_args)
+        else:
+            s3_client.upload_file(str(path), bucket, key)
+        return size
+
+    with path.open("rb") as handle:
+        kwargs: dict[str, Any] = {"Bucket": bucket, "Key": key, "Body": handle}
+        if content_type is not None:
+            kwargs["ContentType"] = content_type
+        s3_client.put_object(**kwargs)
+    return size
+
+
+def download_object_to_file(
+    s3_client: Any,
+    bucket: str,
+    key: str,
+    dest_path: Path | str,
+    *,
+    chunk_size: int = _STREAM_CHUNK_BYTES,
+) -> int:
+    """Stream an S3/MinIO object to a local file in bounded chunks (<= 64 KiB)."""
+    if chunk_size <= 0 or chunk_size > _STREAM_CHUNK_BYTES:
+        raise ValueError(f"chunk_size must be between 1 and {_STREAM_CHUNK_BYTES}")
+    response = s3_client.get_object(Bucket=bucket, Key=key)
+    body = response["Body"]
+    total = 0
+    try:
+        with Path(dest_path).open("wb") as handle:
+            while chunk := body.read(chunk_size):
+                handle.write(chunk)
+                total += len(chunk)
+    finally:
+        if hasattr(body, "close"):
+            body.close()
+    return total

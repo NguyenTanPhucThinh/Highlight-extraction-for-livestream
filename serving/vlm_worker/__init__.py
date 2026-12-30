@@ -3,6 +3,8 @@
 from serving.common.stt import VLMKeyframeInput
 
 from .contracts import (
+    HighlightEvidenceItem,
+    HighlightExplanation,
     VLMConfigurationError,
     VLMError,
     VLMExtractRequest,
@@ -17,6 +19,8 @@ from .worker import VLMWorker
 
 __all__ = [
     "GeminiVLMProvider",
+    "HighlightEvidenceItem",
+    "HighlightExplanation",
     "MockVLMProvider",
     "OpenAICompatibleVLMProvider",
     "TokenBucket",

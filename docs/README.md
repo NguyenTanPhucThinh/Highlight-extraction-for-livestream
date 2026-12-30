@@ -22,11 +22,11 @@ docs/
 ├── contracts/                                 # [Layer 2] Data & service contracts (Single Source of Truth - SSoT)
 │   ├── README.md
 │   ├── kafka-events-contract.md               # 7 Kafka topics (v2.0), partition keys & anonymous chat counts
-│   ├── storage-layout-contract.md             # MinIO sessions/, features/ (SigLIP Parquet), clips/ & models/
-│   ├── database-schema-contract.md            # PostgreSQL DDL for 8 tables + 10-stage pipeline_metrics
-│   ├── stt-provider-contract.md               # STTProvider + hallucination filter & VLMProvider contracts
+│   ├── storage-layout-contract.md             # MinIO sessions/, features/, clips/, uploads/, exports/ & models/
+│   ├── database-schema-contract.md            # PostgreSQL DDL for 12 tables + 10-stage metrics, traces, uploads & exports
+│   ├── stt-provider-contract.md               # STTProvider + hallucination filter & single-call VLMProvider contracts
 │   ├── model-inference-contract.md            # /v1/encode, /v1/model2/predict & /v1/expand (expansion_head.json)
-│   └── api-contract.md                        # FastAPI REST + 2-phase SSE routes & ProblemDetails errors
+│   └── api-contract.md                        # FastAPI REST + SSE routes, uploads, exports, library & operator APIs
 │
 ├── specs/                                     # [Master Specs] System requirements, SE363 rubric & math
 │   ├── README.md
@@ -62,7 +62,8 @@ docs/
 │   ├── 008-presigned-s3-direct-upload-control-plane.md          # Superseded by ADR-009
 │   ├── 009-auto-monitored-tiktok-live-and-replay-ingestion.md   # Accepted
 │   ├── 010-multi-scale-nucleus-expansion-and-product-extraction.md # Accepted
-│   └── 011-spark-state-and-minio-feature-store-over-redis.md    # Accepted
+│   ├── 011-spark-state-and-minio-feature-store-over-redis.md    # Accepted
+│   └── 012-product-workspace-observability-and-exports.md       # Accepted
 │
 ├── runbooks/                                  # [Layer 5] Local operations, Docker sizing & benchmarking
 │   ├── README.md

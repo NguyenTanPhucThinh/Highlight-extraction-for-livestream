@@ -7,9 +7,12 @@ import logging
 import math
 import re
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 from botocore.exceptions import ClientError
+from sqlalchemy import Connection, Engine, text
+from sqlalchemy.exc import SQLAlchemyError
 
 from serving.common.events import ActiveShoppingSnapshot
 from serving.common.storage import parse_s3_uri
@@ -49,18 +52,18 @@ def _list_segment_jsonl_keys(s3_client: Any, bucket: str, prefix: str) -> list[s
     return [key for _, key in matched]
 
 
-def load_clip_transcript(
+def load_clip_transcript_segments(
     s3_client: Any,
     features_uri: str,
     start_sec: float,
     end_sec: float,
     *,
     session_id: str | None = None,
-) -> str:
-    """Load and deduplicate filtered STT transcript lines overlapping ``[start_sec, end_sec)``."""
+) -> list[dict[str, Any]]:
+    """Load, deduplicate, and sort filtered STT segments overlapping ``[start_sec, end_sec)``."""
     del session_id
     if end_sec <= start_sec:
-        return ""
+        return []
     bucket, raw_prefix = parse_s3_uri(features_uri)
     prefix = raw_prefix.rstrip("/") + "/"
     keys = _list_segment_jsonl_keys(s3_client, bucket, prefix)
@@ -105,7 +108,137 @@ def load_clip_transcript(
             order += 1
 
     entries.sort(key=lambda item: (item[0], item[1], item[2]))
-    return " ".join(item[3] for item in entries)
+    return [
+        {"start_sec": float(seg_start), "end_sec": float(seg_end), "text": text_val}
+        for seg_start, seg_end, _order, text_val in entries
+    ]
+
+
+def load_clip_transcript(
+    s3_client: Any,
+    features_uri: str,
+    start_sec: float,
+    end_sec: float,
+    *,
+    session_id: str | None = None,
+) -> str:
+    """Load and join deduplicated STT transcript lines overlapping ``[start_sec, end_sec)``."""
+    segments = load_clip_transcript_segments(
+        s3_client,
+        features_uri,
+        start_sec,
+        end_sec,
+        session_id=session_id,
+    )
+    return " ".join(seg["text"] for seg in segments)
+
+
+@contextmanager
+def _db_connection(db: Engine | Connection):
+    if isinstance(db, Connection):
+        yield db
+    else:
+        with db.connect() as conn:
+            yield conn
+
+
+def load_clip_interaction_stats(
+    db: Engine | Connection,
+    *,
+    session_id: str,
+    start_sec: float,
+    end_sec: float,
+) -> dict[str, Any] | None:
+    """Aggregate 5-second engagement metrics overlapping ``[start_sec, end_sec)``."""
+    if end_sec <= start_sec:
+        return None
+    query = text("""
+        SELECT frame_index, start_sec, end_sec,
+               comments_count, sales_keywords_count, likes_count, gift_diamonds,
+               shares_count, follows_count, joins_count, viewer_count,
+               shopping_events_count, model2_score
+        FROM timeline_frames_5s
+        WHERE session_id = :session_id
+          AND end_sec > :start_sec
+          AND start_sec < :end_sec
+        ORDER BY frame_index ASC
+    """)
+    try:
+        with _db_connection(db) as conn:
+            rows = conn.execute(
+                query,
+                {"session_id": session_id, "start_sec": float(start_sec), "end_sec": float(end_sec)},
+            ).mappings().all()
+    except SQLAlchemyError:
+        return None
+    if not rows:
+        return None
+
+    sum_fields = (
+        "comments_count",
+        "sales_keywords_count",
+        "likes_count",
+        "gift_diamonds",
+        "shares_count",
+        "follows_count",
+        "joins_count",
+        "shopping_events_count",
+    )
+    totals = {field: sum(int(row[field] or 0) for row in rows) for field in sum_fields}
+    peak_viewer_count = max(int(row["viewer_count"] or 0) for row in rows)
+    scored_rows = [row for row in rows if row["model2_score"] is not None]
+    peak_model2_score = max((float(row["model2_score"]) for row in scored_rows), default=None)
+
+    def _peak_rank(row: Mapping[str, Any]) -> tuple[float, int, int, int]:
+        score = float(row["model2_score"]) if row["model2_score"] is not None else float("-inf")
+        activity = int(row["comments_count"] or 0) + int(row["sales_keywords_count"] or 0)
+        viewers = int(row["viewer_count"] or 0)
+        return (score, activity, viewers, -int(row["frame_index"]))
+
+    peak_row = max(rows, key=_peak_rank)
+    peak_start = float(peak_row["start_sec"])
+    peak_end = float(peak_row["end_sec"])
+    return {
+        "frame_count": len(rows),
+        **totals,
+        "peak_viewer_count": peak_viewer_count,
+        "peak_model2_score": peak_model2_score,
+        "peak_frame_index": int(peak_row["frame_index"]),
+        "peak_timestamp_sec": (peak_start + peak_end) / 2.0,
+    }
+
+
+def load_clip_boundary_context(
+    db: Engine | Connection,
+    *,
+    highlight_id: str,
+) -> dict[str, Any] | None:
+    """Load seed and expansion boundary metadata for ``highlight_id``."""
+    query = text("""
+        SELECT h.start_sec, h.end_sec, h.confidence, h.expansion_mode, h.head_version,
+               hs.seed_frame, hs.seed_sec, hs.run_start_frame, hs.run_end_frame
+        FROM highlights h
+        LEFT JOIN highlight_seeds hs ON hs.id = h.source_seed_id
+        WHERE h.id = :highlight_id
+    """)
+    try:
+        with _db_connection(db) as conn:
+            row = conn.execute(query, {"highlight_id": highlight_id}).mappings().one_or_none()
+    except SQLAlchemyError:
+        return None
+    if row is None:
+        return None
+    return {
+        "seed_frame": int(row["seed_frame"]) if row["seed_frame"] is not None else None,
+        "seed_sec": float(row["seed_sec"]) if row["seed_sec"] is not None else None,
+        "run_start_frame": int(row["run_start_frame"]) if row["run_start_frame"] is not None else None,
+        "run_end_frame": int(row["run_end_frame"]) if row["run_end_frame"] is not None else None,
+        "confidence": float(row["confidence"]),
+        "expansion_mode": str(row["expansion_mode"]),
+        "head_version": str(row["head_version"]),
+        "start_sec": float(row["start_sec"]),
+        "end_sec": float(row["end_sec"]),
+    }
 
 
 def _as_mapping(value: Any) -> Mapping[str, Any]:

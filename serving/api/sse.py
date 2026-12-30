@@ -7,7 +7,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from types import TracebackType
 from typing import Any
@@ -82,7 +82,8 @@ _CLIP_COLUMNS = """
     SELECT clips.id AS clip_id, clips.session_id, clips.highlight_id, clips.cut_status,
            clips.cut_mode, clips.actual_start_sec, clips.actual_end_sec, clips.duration_sec,
            clips.vlm_status, clips.product_name, clips.price_text, clips.promo_text,
-           clips.product_image_uri, clips.created_at, clips.updated_at, highlights.batch_seq
+           clips.product_image_uri, clips.review_status, clips.review_note, clips.reviewed_at,
+           clips.created_at, clips.updated_at, highlights.batch_seq
 """
 _CLIPS = text(
     _CLIP_COLUMNS
@@ -100,6 +101,40 @@ _PG_COMMIT_TS_CLIPS = text(
     + ", COALESCE(pg_xact_commit_timestamp(clips.xmin) >= :connected_at, FALSE) AS committed_after_connect "
     + "FROM clips JOIN highlights ON highlights.id = clips.highlight_id "
     + "ORDER BY highlights.batch_seq ASC, clips.created_at ASC, clips.id ASC",
+)
+
+_UPLOAD_COLUMNS = """
+    SELECT id AS upload_id, channel_id, status, bytes_received, total_bytes,
+           session_id, error_message, updated_at
+"""
+_UPLOADS = text(_UPLOAD_COLUMNS + "FROM upload_sessions")
+_PG_UPLOADS = text(
+    _UPLOAD_COLUMNS
+    + ", NOT pg_visible_in_snapshot("
+    + "upload_sessions.xmin::text::xid8, CAST(:snap AS pg_snapshot)) AS committed_after_connect "
+    + "FROM upload_sessions",
+)
+_PG_COMMIT_TS_UPLOADS = text(
+    _UPLOAD_COLUMNS
+    + ", COALESCE(pg_xact_commit_timestamp(upload_sessions.xmin) >= :connected_at, FALSE) AS committed_after_connect "
+    + "FROM upload_sessions",
+)
+
+_EXPORT_COLUMNS = """
+    SELECT id AS job_id, scope, status, total_clips, processed_clips,
+           file_size_bytes, expires_at, error_message, updated_at
+"""
+_EXPORTS = text(_EXPORT_COLUMNS + "FROM export_jobs")
+_PG_EXPORTS = text(
+    _EXPORT_COLUMNS
+    + ", NOT pg_visible_in_snapshot("
+    + "export_jobs.xmin::text::xid8, CAST(:snap AS pg_snapshot)) AS committed_after_connect "
+    + "FROM export_jobs",
+)
+_PG_COMMIT_TS_EXPORTS = text(
+    _EXPORT_COLUMNS
+    + ", COALESCE(pg_xact_commit_timestamp(export_jobs.xmin) >= :connected_at, FALSE) AS committed_after_connect "
+    + "FROM export_jobs",
 )
 
 RelayEvent = HighlightSeedEvent | ClipCutEvent | ClipsReadyEvent
@@ -137,6 +172,7 @@ class _SeedSnapshot:
 @dataclass(frozen=True)
 class _ClipSnapshot:
     payload: dict[str, Any]
+    review_payload: dict[str, Any]
     session_id: str
     clip_id: str
     cut_status: str
@@ -147,11 +183,28 @@ class _ClipSnapshot:
 
 
 @dataclass(frozen=True)
+class _UploadSnapshot:
+    payload: dict[str, Any]
+    updated_at: datetime
+    committed_after_connect: bool | None = None
+
+
+@dataclass(frozen=True)
+class _ExportSnapshot:
+    payload: dict[str, Any]
+    status: str
+    updated_at: datetime
+    committed_after_connect: bool | None = None
+
+
+@dataclass(frozen=True)
 class _FullSnapshot:
     channels: dict[str, _ChannelSnapshot]
     sessions: dict[str, _SessionSnapshot]
     seeds: tuple[_SeedSnapshot, ...]
     clips: tuple[_ClipSnapshot, ...]
+    uploads: dict[str, _UploadSnapshot] = field(default_factory=dict)
+    exports: dict[str, _ExportSnapshot] = field(default_factory=dict)
 
 
 def _timestamp(value: Any) -> datetime:
@@ -347,6 +400,10 @@ def _build_clips(rows: Iterable[Any]) -> tuple[_ClipSnapshot, ...]:
         updated_at = _timestamp(record.pop("updated_at"))
         committed = record.pop("committed_after_connect", None)
         product_image_uri = record.pop("product_image_uri", None)
+        review_status = str(record.pop("review_status", None) or "UNREVIEWED")
+        review_note = record.pop("review_note", None)
+        raw_reviewed_at = record.pop("reviewed_at", None)
+        reviewed_at = _timestamp(raw_reviewed_at).isoformat() if raw_reviewed_at is not None else None
         clip_id = str(record["clip_id"])
         session_id = str(record["session_id"])
         highlight_id = str(record["highlight_id"])
@@ -362,9 +419,17 @@ def _build_clips(rows: Iterable[Any]) -> tuple[_ClipSnapshot, ...]:
             if vlm_status == "READY" and product_image_uri
             else None
         )
+        review_payload = {
+            "clip_id": clip_id,
+            "session_id": session_id,
+            "review_status": review_status,
+            "review_note": review_note,
+            "reviewed_at": reviewed_at,
+        }
         items.append(
             _ClipSnapshot(
                 payload=record,
+                review_payload=review_payload,
                 session_id=session_id,
                 clip_id=clip_id,
                 cut_status=cut_status,
@@ -375,6 +440,55 @@ def _build_clips(rows: Iterable[Any]) -> tuple[_ClipSnapshot, ...]:
             ),
         )
     return tuple(items)
+
+
+def _build_uploads(rows: Iterable[Any]) -> dict[str, _UploadSnapshot]:
+    uploads: dict[str, _UploadSnapshot] = {}
+    for row in rows:
+        record = dict(row)
+        updated_at = _timestamp(record.pop("updated_at"))
+        committed = record.pop("committed_after_connect", None)
+        upload_id = str(record["upload_id"])
+        record["upload_id"] = upload_id
+        if record["channel_id"] is not None:
+            record["channel_id"] = str(record["channel_id"])
+        if record["session_id"] is not None:
+            record["session_id"] = str(record["session_id"])
+        record["bytes_received"] = int(record["bytes_received"] or 0)
+        record["total_bytes"] = int(record["total_bytes"] or 0)
+        uploads[upload_id] = _UploadSnapshot(
+            payload=record,
+            updated_at=updated_at,
+            committed_after_connect=None if committed is None else bool(committed),
+        )
+    return uploads
+
+
+def _build_exports(rows: Iterable[Any]) -> dict[str, _ExportSnapshot]:
+    exports: dict[str, _ExportSnapshot] = {}
+    for row in rows:
+        record = dict(row)
+        updated_at = _timestamp(record.pop("updated_at"))
+        committed = record.pop("committed_after_connect", None)
+        job_id = str(record["job_id"])
+        status = str(record["status"])
+        raw_expires = record.pop("expires_at", None)
+        expires_at = _timestamp(raw_expires).isoformat() if raw_expires is not None else None
+        record["job_id"] = job_id
+        record["total_clips"] = int(record["total_clips"] or 0)
+        record["processed_clips"] = int(record["processed_clips"] or 0)
+        record["file_size_bytes"] = (
+            int(record["file_size_bytes"]) if record["file_size_bytes"] is not None else None
+        )
+        record["expires_at"] = expires_at
+        record["download_url"] = f"/api/v1/exports/{job_id}/download" if status == "READY" else None
+        exports[job_id] = _ExportSnapshot(
+            payload=record,
+            status=status,
+            updated_at=updated_at,
+            committed_after_connect=None if committed is None else bool(committed),
+        )
+    return exports
 
 
 def _poll_snapshot(
@@ -393,6 +507,8 @@ def _poll_snapshot(
                     sessions=_build_sessions(connection.execute(_PG_SESSIONS, params).mappings()),
                     seeds=_build_seeds(connection.execute(_PG_SEEDS, params).mappings()),
                     clips=_build_clips(connection.execute(_PG_CLIPS, params).mappings()),
+                    uploads=_build_uploads(connection.execute(_PG_UPLOADS, params).mappings()),
+                    exports=_build_exports(connection.execute(_PG_EXPORTS, params).mappings()),
                 ), True
             if connected_at is not None and connection.execute(_PG_COMMIT_TS_ENABLED).scalar_one() == "on":
                 params = {"connected_at": connected_at}
@@ -401,12 +517,16 @@ def _poll_snapshot(
                     sessions=_build_sessions(connection.execute(_PG_COMMIT_TS_SESSIONS, params).mappings()),
                     seeds=_build_seeds(connection.execute(_PG_COMMIT_TS_SEEDS, params).mappings()),
                     clips=_build_clips(connection.execute(_PG_COMMIT_TS_CLIPS, params).mappings()),
+                    uploads=_build_uploads(connection.execute(_PG_COMMIT_TS_UPLOADS, params).mappings()),
+                    exports=_build_exports(connection.execute(_PG_COMMIT_TS_EXPORTS, params).mappings()),
                 ), True
             return _FullSnapshot(
                 channels=_build_channels(connection.execute(_CHANNELS).mappings()),
                 sessions=_build_sessions(connection.execute(_SESSIONS).mappings()),
                 seeds=_build_seeds(connection.execute(_SEEDS).mappings()),
                 clips=_build_clips(connection.execute(_CLIPS).mappings()),
+                uploads=_build_uploads(connection.execute(_UPLOADS).mappings()),
+                exports=_build_exports(connection.execute(_EXPORTS).mappings()),
             ), False
     with resources.db_engine.connect() as connection:
         return _FullSnapshot(
@@ -414,6 +534,8 @@ def _poll_snapshot(
             sessions=_build_sessions(connection.execute(_SESSIONS).mappings()),
             seeds=_build_seeds(connection.execute(_SEEDS).mappings()),
             clips=_build_clips(connection.execute(_CLIPS).mappings()),
+            uploads=_build_uploads(connection.execute(_UPLOADS).mappings()),
+            exports=_build_exports(connection.execute(_EXPORTS).mappings()),
         ), False
 
 
@@ -438,8 +560,14 @@ def _reconcile_snapshot(
     *,
     initialized: bool,
     connected_at: datetime,
+    previous_uploads: dict[str, dict[str, Any]] | None = None,
+    previous_exports: dict[str, dict[str, Any]] | None = None,
+    previous_reviews: dict[str, dict[str, Any]] | None = None,
 ) -> list[str]:
     frames: list[str] = []
+    prev_uploads = previous_uploads or {}
+    prev_exports = previous_exports or {}
+    prev_reviews = previous_reviews or {}
 
     for channel_id, entry in current.channels.items():
         if not initialized:
@@ -469,6 +597,10 @@ def _reconcile_snapshot(
                 enriched_seen.add(clip.clip_id)
                 if _is_new(clip.committed_after_connect, clip.updated_at, connected_at=connected_at):
                     frames.append(_frame("session.clip_enriched", clip.payload))
+            if clip.review_payload["review_status"] != "UNREVIEWED" and _is_new(
+                clip.committed_after_connect, clip.updated_at, connected_at=connected_at
+            ):
+                frames.append(_frame("clip.reviewed", clip.review_payload))
         else:
             if clip.clip_id not in cut_seen:
                 cut_seen.add(clip.clip_id)
@@ -476,6 +608,35 @@ def _reconcile_snapshot(
             if clip.vlm_status in {"READY", "FAILED"} and clip.clip_id not in enriched_seen:
                 enriched_seen.add(clip.clip_id)
                 frames.append(_frame("session.clip_enriched", clip.payload))
+            if clip.clip_id in prev_reviews and clip.review_payload != prev_reviews[clip.clip_id]:
+                frames.append(_frame("clip.reviewed", clip.review_payload))
+            elif clip.clip_id not in prev_reviews and clip.review_payload["review_status"] != "UNREVIEWED":
+                frames.append(_frame("clip.reviewed", clip.review_payload))
+
+    for upload_id, entry in current.uploads.items():
+        if not initialized:
+            is_new = (
+                entry.committed_after_connect
+                if entry.committed_after_connect is not None
+                else entry.updated_at > connected_at
+            )
+            if is_new:
+                frames.append(_frame("upload.progress", entry.payload))
+        elif entry.payload != prev_uploads.get(upload_id):
+            frames.append(_frame("upload.progress", entry.payload))
+
+    for job_id, entry in current.exports.items():
+        event_name = "export.ready" if entry.status in {"READY", "FAILED"} else "export.progress"
+        if not initialized:
+            is_new = (
+                entry.committed_after_connect
+                if entry.committed_after_connect is not None
+                else entry.updated_at > connected_at
+            )
+            if is_new:
+                frames.append(_frame(event_name, entry.payload))
+        elif entry.payload != prev_exports.get(job_id):
+            frames.append(_frame(event_name, entry.payload))
 
     for session_id, entry in current.sessions.items():
         state = entry.payload
@@ -588,6 +749,9 @@ async def stream_sessions(
 
     previous_channels: dict[str, dict[str, Any]] = {}
     previous_sessions: dict[str, dict[str, Any]] = {}
+    previous_uploads: dict[str, dict[str, Any]] = {}
+    previous_exports: dict[str, dict[str, Any]] = {}
+    previous_reviews: dict[str, dict[str, Any]] = {}
     acknowledged: dict[str, str] = {}
     seen_seeds: dict[str, set[str]] = {}
     seen_cut_clips: dict[str, set[str]] = {}
@@ -667,12 +831,18 @@ async def stream_sessions(
                             seen_enriched_clips,
                             initialized=initialized,
                             connected_at=connected_at,
+                            previous_uploads=previous_uploads,
+                            previous_exports=previous_exports,
+                            previous_reviews=previous_reviews,
                         ):
                             yield with_id(raw_frame)
                         if not initialized and not visibility_exact and (snapshot_unavailable or initial_poll_failed):
                             yield with_id(_frame("session.resync", {"reason": "snapshot_unavailable"}))
                         previous_channels = {cid: entry.payload for cid, entry in current.channels.items()}
                         previous_sessions = {sid: entry.payload for sid, entry in current.sessions.items()}
+                        previous_uploads = {uid: entry.payload for uid, entry in current.uploads.items()}
+                        previous_exports = {jid: entry.payload for jid, entry in current.exports.items()}
+                        previous_reviews = {clip.clip_id: clip.review_payload for clip in current.clips}
                         initialized = True
                 if queue_task is not None and queue_task in done:
                     item = queue_task.result()

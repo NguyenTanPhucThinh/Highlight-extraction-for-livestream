@@ -2,8 +2,10 @@
 
 import logging
 import os
+import socket
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from time import monotonic
 from typing import Any
 
@@ -46,6 +48,7 @@ class FanoutBatchResult:
     frames_ready_events: list[FramesReadyEvent]
     dlq_events: list[PipelineDlqEvent]
     metrics: list[FanoutMetricRecord]
+    trace_events: list[dict[str, Any]] = field(default_factory=list)
 
 
 def build_segment_metadata(event: MediaSegmentEvent) -> SegmentMetadata:
@@ -88,15 +91,24 @@ def process_media_segment(
         segment_metadata=build_segment_metadata(event),
     )
 
-    def extract(modality: str) -> tuple[FramesReadyEvent, PipelineDlqEvent | None, FanoutMetricRecord]:
+    worker_id = os.getenv("WORKER_ID") or f"feature-fanout-{socket.gethostname()}-{os.getpid()}"
+    queued_at_iso = event.emitted_at.isoformat() if event.emitted_at is not None else None
+
+    def extract(modality: str) -> tuple[FramesReadyEvent, PipelineDlqEvent | None, FanoutMetricRecord, dict[str, Any]]:
         started = monotonic()
+        started_at = datetime.now(UTC)
         stage = "stt_api" if modality == "stt" else "feature_encode"
+        service_name = "stt" if modality == "stt" else "model-service"
         dead = None
+        trace_meta: dict[str, Any]
+        retry_count = 0
+        trace_error: Exception | None = None
         try:
             if modality == "stt":
                 speech = transcribe_media_segment(
                     event, settings=settings, stt_provider=stt_provider, s3_client=s3_client,
                 )
+                retry_count = int(getattr(stt_provider, "last_retry_count", 0) or 0)
                 speech_artifact_uri: str | None = None
                 if settings.enable_speech_embedding:
                     frame_texts = _midpoint_frame_texts(
@@ -122,6 +134,14 @@ def process_media_segment(
                     artifact_uri=speech.artifact_uri, speech_artifact_uri=speech_artifact_uri,
                     latency_ms=speech.latency_ms,
                 )
+                trace_meta = {
+                    "segment_index": event.segment_index,
+                    "provider": getattr(stt_provider, "name", settings.stt_provider),
+                    "segment_count": len(speech.segments),
+                    "transcript_length": sum(len(seg.text) for seg in speech.segments),
+                    "retry_count": retry_count,
+                    "speech_embedding": speech_artifact_uri is not None,
+                }
             else:
                 encoded = model_client.encode(EncodeRequest(
                     session_id=event.session_id, segment_index=event.segment_index,
@@ -133,12 +153,21 @@ def process_media_segment(
                     events_jsonl_uri=event.events_jsonl_uri,
                     enable_comment_embedding=settings.enable_comment_embedding,
                 ))
+                retry_count = int(getattr(model_client, "last_retry_count", 0) or 0)
                 result = FramesReadyEvent(
                     **common, modality="encode", status="OK", has_image_flags=encoded.has_image_flags,
                     artifact_uri=encoded.artifact_uri, latency_ms=encoded.inference_latency_ms,
                 )
+                trace_meta = {
+                    "segment_index": event.segment_index,
+                    "encoder_mode": settings.encoder_mode,
+                    "model_version": settings.encoder_model_version,
+                    "frame_count": len(frames),
+                    "retry_count": retry_count,
+                }
         except Exception as error:
             duration = max(0, int((monotonic() - started) * 1000))
+            trace_error = error
             result = FramesReadyEvent(
                 **common, modality=modality, status="DEGRADED", artifact_uri=None, latency_ms=duration,
                 has_text=False if modality == "stt" else None,
@@ -153,17 +182,55 @@ def process_media_segment(
                     features_uri=common["features_uri"],
                 ),
             )
+            if modality == "stt":
+                retry_count = int(getattr(stt_provider, "last_retry_count", 0) or 0)
+                trace_meta = {
+                    "segment_index": event.segment_index,
+                    "provider": getattr(stt_provider, "name", settings.stt_provider),
+                    "segment_count": 0,
+                    "transcript_length": 0,
+                    "retry_count": retry_count,
+                }
+            else:
+                retry_count = int(getattr(model_client, "last_retry_count", 0) or 0)
+                trace_meta = {
+                    "segment_index": event.segment_index,
+                    "encoder_mode": settings.encoder_mode,
+                    "model_version": settings.encoder_model_version,
+                    "frame_count": len(frames),
+                    "retry_count": retry_count,
+                }
+        duration_ms = max(0, int((monotonic() - started) * 1000))
+        finished_at = datetime.now(UTC)
         metric = FanoutMetricRecord(
-            event.session_id, event.segment_index, stage, max(0, int((monotonic() - started) * 1000)),
+            event.session_id, event.segment_index, stage, duration_ms,
             len(frames), result.status,
         )
-        return result, dead, metric
+        trace_event = {
+            "session_id": event.session_id,
+            "entity_type": "segment",
+            "entity_id": str(event.segment_index),
+            "stage": stage,
+            "service_name": service_name,
+            "worker_id": worker_id,
+            "status": "FAILED" if trace_error is not None else "SUCCEEDED",
+            "queued_at": queued_at_iso,
+            "started_at": started_at.isoformat(),
+            "finished_at": finished_at.isoformat(),
+            "processing_ms": duration_ms,
+            "retry_count": retry_count,
+            "metadata_json": trace_meta,
+            "error_message": trace_error,
+        }
+        return result, dead, metric, trace_event
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         results = list(executor.map(extract, ("stt", "encode")))
     output = FanoutBatchResult(
-        [result for result, _, _ in results], [dead for _, dead, _ in results if dead is not None],
-        [metric for _, _, metric in results],
+        [result for result, _, _, _ in results],
+        [dead for _, dead, _, _ in results if dead is not None],
+        [metric for _, _, metric, _ in results],
+        [trace_ev for _, _, _, trace_ev in results],
     )
     if sink is not None:
         sink.write_fanout_result(output, segment_event=event)

@@ -2,28 +2,39 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from threading import Event
 from time import monotonic
 from typing import Any, Protocol
 from uuid import uuid4
 
 from sqlalchemy import Connection, text
+from sqlalchemy.exc import SQLAlchemyError
 
 from serving.common.config import Settings
 from serving.common.storage import normalize_uuid_str
 
-from .tiktok import compute_backoff_sec
+from .tiktok import RateLimitBackoffError, compute_backoff_sec
 
 logger = logging.getLogger(__name__)
 
+COLLECTOR_MAX_CONCURRENT_SETTING_KEY = "collector.max_concurrent_recordings"
+SKIP_REASON_CONCURRENCY_LIMIT = "CONCURRENCY_LIMIT_REACHED"
+SKIP_REASON_OFFLINE = "OFFLINE"
+SKIP_REASON_DISABLED = "DISABLED"
+SKIP_REASON_BACKOFF = "BACKOFF"
+SKIP_REASON_POLL_ERROR = "POLL_ERROR"
+
+_PRIORITY_RANK = {"high": 1, "normal": 2, "low": 3}
+
 CLAIM_CHANNELS_SQL = """
-SELECT id, unique_id, display_name, poll_interval_sec, lease_owner, lease_expires_at
+SELECT id, unique_id, display_name, priority, group_name, poll_interval_sec, lease_owner, lease_expires_at
 FROM channels
 WHERE enabled = TRUE
   AND (
@@ -32,7 +43,11 @@ WHERE enabled = TRUE
       OR lease_owner = :lease_owner
   )
   AND (last_checked_at IS NULL OR last_checked_at + make_interval(secs => poll_interval_sec) <= NOW())
-ORDER BY (lease_owner = :lease_owner) NULLS FIRST, last_checked_at NULLS FIRST, id
+ORDER BY
+    CASE priority WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END ASC,
+    (lease_owner = :lease_owner) NULLS FIRST,
+    last_checked_at NULLS FIRST,
+    id
 LIMIT :limit
 FOR UPDATE SKIP LOCKED
 """
@@ -53,8 +68,9 @@ SET lease_owner = NULL,
     active_session_id = NULL,
     live_status = :live_status,
     last_error = :last_error,
+    skip_reason = :skip_reason,
     updated_at = NOW()
-WHERE id = :channel_id AND lease_owner = :lease_owner
+WHERE id = :channel_id AND (lease_owner = :lease_owner OR lease_owner IS NULL)
 """
 
 _MARK_LEASED_SQL = """
@@ -62,6 +78,7 @@ UPDATE channels
 SET lease_owner = :lease_owner,
     lease_expires_at = NOW() + make_interval(secs => :lease_ttl_sec),
     last_checked_at = NOW(),
+    skip_reason = NULL,
     updated_at = NOW()
 WHERE id = :channel_id
 """
@@ -78,6 +95,7 @@ SET active_session_id = :session_id,
     live_status = 'RECORDING',
     last_live_at = NOW(),
     last_error = NULL,
+    skip_reason = NULL,
     updated_at = NOW()
 WHERE id = :channel_id
 """
@@ -87,6 +105,7 @@ UPDATE channels
 SET active_session_id = NULL,
     live_status = :live_status,
     last_error = :last_error,
+    skip_reason = :skip_reason,
     updated_at = NOW()
 WHERE id = :channel_id
 """
@@ -99,6 +118,35 @@ FOR UPDATE
 """
 
 _LOCK_SESSION_SQL = _LOCK_LEASE_SQL.replace("FOR UPDATE", "  AND active_session_id = :session_id\nFOR UPDATE")
+
+
+def _is_sqlite(target: Any) -> bool:
+    dialect = getattr(target, "dialect", None)
+    return getattr(dialect, "name", None) == "sqlite"
+
+
+def _parse_utc(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        parsed = datetime.fromisoformat(stripped.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    return None
+
+
+def _default_skip_reason(live_status: str, skip_reason: str | None) -> str | None:
+    if skip_reason is not None:
+        return skip_reason
+    if live_status == "ERROR":
+        return SKIP_REASON_POLL_ERROR
+    if live_status == "OFFLINE":
+        return SKIP_REASON_OFFLINE
+    return None
 
 
 class LeaseLost(RuntimeError):
@@ -131,6 +179,8 @@ class ChannelLease:
     poll_interval_sec: int = 30
     lease_owner: str = ""
     lease_expires_at: datetime | None = None
+    priority: str = "normal"
+    group_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -193,9 +243,26 @@ class PostgresChannelStore:
         """Lock and recheck the lease using the database's current wall clock."""
         params = {"channel_id": channel_id, "lease_owner": lease_owner, "session_id": session_id}
         with self._engine.begin() as connection:
-            statement = text(_LOCK_LEASE_SQL if session_id is None else _LOCK_SESSION_SQL)
-            if connection.execute(statement, params).first() is None:
-                raise LeaseLost("Live channel lease is no longer current.")
+            if _is_sqlite(connection):
+                row = connection.execute(
+                    text(
+                        "SELECT id, lease_expires_at, active_session_id FROM channels "
+                        "WHERE id = :channel_id AND enabled = 1 AND lease_owner = :lease_owner"
+                    ),
+                    {"channel_id": channel_id, "lease_owner": lease_owner},
+                ).mappings().first()
+                expires = _parse_utc(row["lease_expires_at"]) if row is not None else None
+                if (
+                    row is None
+                    or expires is None
+                    or expires <= datetime.now(UTC)
+                    or (session_id is not None and str(row["active_session_id"] or "") != session_id)
+                ):
+                    raise LeaseLost("Live channel lease is no longer current.")
+            else:
+                statement = text(_LOCK_LEASE_SQL if session_id is None else _LOCK_SESSION_SQL)
+                if connection.execute(statement, params).first() is None:
+                    raise LeaseLost("Live channel lease is no longer current.")
             yield connection
 
     def bind_live_session(
@@ -210,9 +277,83 @@ class PostgresChannelStore:
             })
             if inserted.rowcount != 1:
                 raise ValueError("Live session ID must be new.")
-            connection.execute(text(_MARK_CHANNEL_RECORDING_SQL), {
-                "channel_id": lease.channel_id, "session_id": session_id,
-            })
+            if _is_sqlite(connection):
+                now_iso = datetime.now(UTC).isoformat()
+                connection.execute(
+                    text(
+                        "UPDATE channels SET active_session_id = :session_id, live_status = 'RECORDING', "
+                        "last_live_at = :now, last_error = NULL, skip_reason = NULL, updated_at = :now "
+                        "WHERE id = :channel_id"
+                    ),
+                    {"channel_id": lease.channel_id, "session_id": session_id, "now": now_iso},
+                )
+            else:
+                connection.execute(text(_MARK_CHANNEL_RECORDING_SQL), {
+                    "channel_id": lease.channel_id, "session_id": session_id,
+                })
+
+    def get_max_concurrent_recordings(self, *, default: int) -> int:
+        """Read runtime concurrency limit from ``system_settings``, falling back to ``default``."""
+        try:
+            with self._engine.connect() as connection:
+                raw = connection.execute(
+                    text("SELECT value_json FROM system_settings WHERE key = :key"),
+                    {"key": COLLECTOR_MAX_CONCURRENT_SETTING_KEY},
+                ).scalar_one_or_none()
+        except SQLAlchemyError:
+            return default
+        if raw is None:
+            return default
+        parsed: Any = raw
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                return default
+        if isinstance(parsed, dict):
+            parsed = parsed.get("max_concurrent_recordings")
+        if isinstance(parsed, bool) or not isinstance(parsed, int) or not (1 <= parsed <= 64):
+            return default
+        return parsed
+
+    def sync_skip_reasons(
+        self,
+        *,
+        active_channel_ids: set[str],
+        backed_off_ids: set[str],
+        at_capacity: bool,
+    ) -> None:
+        """Synchronize ``channels.skip_reason`` for disabled, active, backed-off, and deferred rows."""
+        now_utc = datetime.now(UTC)
+        with self._engine.begin() as connection:
+            sqlite_mode = _is_sqlite(connection)
+            now_param: Any = now_utc.isoformat() if sqlite_mode else now_utc
+            rows = connection.execute(
+                text("SELECT id, enabled, lease_owner, lease_expires_at, skip_reason FROM channels")
+            ).mappings().all()
+            for row in rows:
+                cid = str(row["id"])
+                enabled = bool(row["enabled"])
+                current_skip = row["skip_reason"]
+                desired: str | None = current_skip
+                if not enabled:
+                    desired = SKIP_REASON_DISABLED
+                elif cid in active_channel_ids:
+                    desired = None
+                elif cid in backed_off_ids:
+                    desired = SKIP_REASON_BACKOFF
+                elif at_capacity:
+                    lease_exp = _parse_utc(row["lease_expires_at"])
+                    other_active = row["lease_owner"] is not None and lease_exp is not None and lease_exp >= now_utc
+                    if not other_active:
+                        desired = SKIP_REASON_CONCURRENCY_LIMIT
+                elif current_skip == SKIP_REASON_CONCURRENCY_LIMIT:
+                    desired = None
+                if desired != current_skip:
+                    connection.execute(
+                        text("UPDATE channels SET skip_reason = :skip_reason, updated_at = :now WHERE id = :id"),
+                        {"id": cid, "skip_reason": desired, "now": now_param},
+                    )
 
     def claim_channels(self, *, lease_owner: str, limit: int, lease_ttl_sec: int) -> list[ChannelLease]:
         if limit <= 0:
@@ -222,6 +363,68 @@ class PostgresChannelStore:
         if isinstance(lease_ttl_sec, bool) or not isinstance(lease_ttl_sec, int) or lease_ttl_sec <= 0:
             raise ValueError("lease_ttl_sec must be a positive integer")
         with self._engine.begin() as connection:
+            if _is_sqlite(connection):
+                now_utc = datetime.now(UTC)
+                expires_utc = now_utc + timedelta(seconds=lease_ttl_sec)
+                candidates = connection.execute(
+                    text(
+                        "SELECT id, unique_id, display_name, priority, group_name, poll_interval_sec, "
+                        "lease_owner, lease_expires_at, last_checked_at "
+                        "FROM channels WHERE enabled = 1"
+                    )
+                ).mappings().all()
+                eligible: list[Any] = []
+                for row in candidates:
+                    lease_exp = _parse_utc(row["lease_expires_at"])
+                    owner = row["lease_owner"]
+                    if lease_exp is not None and lease_exp >= now_utc and owner != lease_owner:
+                        continue
+                    last_chk = _parse_utc(row["last_checked_at"])
+                    poll_sec = int(row["poll_interval_sec"] or 30)
+                    if last_chk is not None and last_chk + timedelta(seconds=poll_sec) > now_utc:
+                        continue
+                    eligible.append(row)
+                eligible.sort(
+                    key=lambda row: (
+                        _PRIORITY_RANK.get(str(row["priority"] or "normal"), 3),
+                        0 if row["lease_owner"] is None else (1 if row["lease_owner"] == lease_owner else 2),
+                        0 if row["last_checked_at"] is None else 1,
+                        _parse_utc(row["last_checked_at"]) or datetime.min.replace(tzinfo=UTC),
+                        str(row["id"]),
+                    )
+                )
+                selected = eligible[:limit]
+                leases: list[ChannelLease] = []
+                now_iso = now_utc.isoformat()
+                expires_iso = expires_utc.isoformat()
+                for row in selected:
+                    channel_id = str(row["id"])
+                    connection.execute(
+                        text(
+                            "UPDATE channels SET lease_owner = :lease_owner, lease_expires_at = :expires_at, "
+                            "last_checked_at = :now, skip_reason = NULL, updated_at = :now WHERE id = :channel_id"
+                        ),
+                        {
+                            "channel_id": channel_id,
+                            "lease_owner": lease_owner,
+                            "expires_at": expires_iso,
+                            "now": now_iso,
+                        },
+                    )
+                    leases.append(
+                        ChannelLease(
+                            channel_id=channel_id,
+                            unique_id=str(row["unique_id"]),
+                            display_name=row.get("display_name"),
+                            poll_interval_sec=int(row.get("poll_interval_sec") or 30),
+                            lease_owner=lease_owner,
+                            lease_expires_at=expires_utc,
+                            priority=str(row.get("priority") or "normal"),
+                            group_name=row.get("group_name"),
+                        )
+                    )
+                return leases
+
             rows = (
                 connection.execute(
                     text(CLAIM_CHANNELS_SQL),
@@ -230,7 +433,7 @@ class PostgresChannelStore:
                 .mappings()
                 .all()
             )
-            leases: list[ChannelLease] = []
+            leases = []
             for row in rows:
                 channel_id = str(row.get("channel_id") or row["id"])
                 connection.execute(
@@ -249,12 +452,32 @@ class PostgresChannelStore:
                         poll_interval_sec=int(row.get("poll_interval_sec") or 30),
                         lease_owner=str(row.get("lease_owner") or lease_owner),
                         lease_expires_at=row.get("lease_expires_at"),
+                        priority=str(row.get("priority") or "normal"),
+                        group_name=row.get("group_name"),
                     )
                 )
         return leases
 
     def renew_lease(self, *, channel_id: str, lease_owner: str, lease_ttl_sec: int) -> bool:
         with self._engine.begin() as connection:
+            if _is_sqlite(connection):
+                now_utc = datetime.now(UTC)
+                row = connection.execute(
+                    text(
+                        "SELECT lease_expires_at FROM channels "
+                        "WHERE id = :channel_id AND lease_owner = :lease_owner AND enabled = 1"
+                    ),
+                    {"channel_id": channel_id, "lease_owner": lease_owner},
+                ).mappings().first()
+                expires = _parse_utc(row["lease_expires_at"]) if row is not None else None
+                if row is None or expires is None or expires <= now_utc:
+                    return False
+                new_exp = (now_utc + timedelta(seconds=lease_ttl_sec)).isoformat()
+                connection.execute(
+                    text("UPDATE channels SET lease_expires_at = :exp, updated_at = :now WHERE id = :channel_id"),
+                    {"exp": new_exp, "now": now_utc.isoformat(), "channel_id": channel_id},
+                )
+                return True
             result = connection.execute(
                 text(RENEW_LEASE_SQL),
                 {"channel_id": channel_id, "lease_owner": lease_owner, "lease_ttl_sec": lease_ttl_sec},
@@ -268,17 +491,38 @@ class PostgresChannelStore:
         lease_owner: str,
         live_status: str = "OFFLINE",
         last_error: str | None = None,
+        skip_reason: str | None = None,
     ) -> None:
+        resolved_skip = _default_skip_reason(live_status, skip_reason)
         with self._engine.begin() as connection:
-            connection.execute(
-                text(RELEASE_LEASE_SQL),
-                {
-                    "channel_id": channel_id,
-                    "lease_owner": lease_owner,
-                    "live_status": live_status,
-                    "last_error": last_error,
-                },
-            )
+            if _is_sqlite(connection):
+                connection.execute(
+                    text(
+                        "UPDATE channels SET lease_owner = NULL, lease_expires_at = NULL, "
+                        "active_session_id = NULL, live_status = :live_status, last_error = :last_error, "
+                        "skip_reason = :skip_reason, updated_at = :now "
+                        "WHERE id = :channel_id AND (lease_owner = :lease_owner OR lease_owner IS NULL)"
+                    ),
+                    {
+                        "channel_id": channel_id,
+                        "lease_owner": lease_owner,
+                        "live_status": live_status,
+                        "last_error": last_error,
+                        "skip_reason": resolved_skip,
+                        "now": datetime.now(UTC).isoformat(),
+                    },
+                )
+            else:
+                connection.execute(
+                    text(RELEASE_LEASE_SQL),
+                    {
+                        "channel_id": channel_id,
+                        "lease_owner": lease_owner,
+                        "live_status": live_status,
+                        "last_error": last_error,
+                        "skip_reason": resolved_skip,
+                    },
+                )
 
     def create_session(
         self,
@@ -309,10 +553,21 @@ class PostgresChannelStore:
 
     def mark_channel_recording(self, *, channel_id: str, session_id: str) -> None:
         with self._engine.begin() as connection:
-            connection.execute(
-                text(_MARK_CHANNEL_RECORDING_SQL),
-                {"channel_id": channel_id, "session_id": session_id},
-            )
+            if _is_sqlite(connection):
+                now_iso = datetime.now(UTC).isoformat()
+                connection.execute(
+                    text(
+                        "UPDATE channels SET active_session_id = :session_id, live_status = 'RECORDING', "
+                        "last_live_at = :now, last_error = NULL, skip_reason = NULL, updated_at = :now "
+                        "WHERE id = :channel_id"
+                    ),
+                    {"channel_id": channel_id, "session_id": session_id, "now": now_iso},
+                )
+            else:
+                connection.execute(
+                    text(_MARK_CHANNEL_RECORDING_SQL),
+                    {"channel_id": channel_id, "session_id": session_id},
+                )
 
     def clear_channel_session(
         self,
@@ -320,12 +575,35 @@ class PostgresChannelStore:
         channel_id: str,
         live_status: str = "OFFLINE",
         last_error: str | None = None,
+        skip_reason: str | None = None,
     ) -> None:
+        resolved_skip = _default_skip_reason(live_status, skip_reason)
         with self._engine.begin() as connection:
-            connection.execute(
-                text(_CLEAR_CHANNEL_SESSION_SQL),
-                {"channel_id": channel_id, "live_status": live_status, "last_error": last_error},
-            )
+            if _is_sqlite(connection):
+                connection.execute(
+                    text(
+                        "UPDATE channels SET active_session_id = NULL, live_status = :live_status, "
+                        "last_error = :last_error, skip_reason = :skip_reason, updated_at = :now "
+                        "WHERE id = :channel_id"
+                    ),
+                    {
+                        "channel_id": channel_id,
+                        "live_status": live_status,
+                        "last_error": last_error,
+                        "skip_reason": resolved_skip,
+                        "now": datetime.now(UTC).isoformat(),
+                    },
+                )
+            else:
+                connection.execute(
+                    text(_CLEAR_CHANNEL_SESSION_SQL),
+                    {
+                        "channel_id": channel_id,
+                        "live_status": live_status,
+                        "last_error": last_error,
+                        "skip_reason": resolved_skip,
+                    },
+                )
 
 
 class ChannelWatcher:
@@ -403,8 +681,30 @@ class ChannelWatcher:
             raise
         return session_id
 
+    def _reload_max_concurrent(self) -> int:
+        default_cap = max(1, int(self.settings.collector_max_concurrent_channels))
+        getter = getattr(self.store, "get_max_concurrent_recordings", None)
+        if callable(getter):
+            try:
+                self._max_concurrent = max(1, int(getter(default=default_cap)))
+            except Exception:
+                self._max_concurrent = default_cap
+        return self._max_concurrent
+
+    def _sync_skip_reasons(self, now: float) -> None:
+        sync_fn = getattr(self.store, "sync_skip_reasons", None)
+        if not callable(sync_fn):
+            return
+        backed_off_ids = {cid for cid in list(self._backoff_until) if self._is_backed_off(cid, now)}
+        sync_fn(
+            active_channel_ids=set(self._active_leases),
+            backed_off_ids=backed_off_ids,
+            at_capacity=len(self._active_leases) >= self._max_concurrent,
+        )
+
     def poll_once(self) -> list[tuple[ChannelLease, str]]:
-        """Claim available channels up to the concurrency cap and start sessions."""
+        """Reload concurrency cap, claim available channels by priority, and sync skip reasons."""
+        self._reload_max_concurrent()
         claimed: list[tuple[ChannelLease, str]] = []
         for channel_id, future in list(self._pending_probes.items()):
             if not future.done():
@@ -420,45 +720,58 @@ class ChannelWatcher:
             except Exception as exc:
                 self.handle_channel_disconnect(channel_id, error=exc)
 
-        available = max(0, self._max_concurrent - len(self._active_leases))
-        if available <= 0:
-            return claimed
-        leases = self.store.claim_channels(
-            lease_owner=self._lease_owner,
-            limit=available,
-            lease_ttl_sec=self._lease_ttl_sec,
-        )
         now = self._clock()
-        for lease in leases:
-            if lease.channel_id in self._active_leases:
-                continue
-            if self._is_backed_off(lease.channel_id, now):
-                self._release_claimed_lease(lease.channel_id, "channel in backoff")
-                continue
-            try:
-                if self._probe_channel is None:
-                    claimed.append((lease, self.start_channel_session(lease)))
-                else:
-                    self._pending_probes[lease.channel_id] = self._probe_channel(lease)
-                    self._active_leases[lease.channel_id] = lease
-            except Exception as exc:
-                logger.warning("Failed to start channel session: %s", type(exc).__name__)
-                self.handle_channel_disconnect(lease.channel_id, error=exc)
-                continue
+        available = max(0, self._max_concurrent - len(self._active_leases))
+        if available > 0:
+            leases = self.store.claim_channels(
+                lease_owner=self._lease_owner,
+                limit=available,
+                lease_ttl_sec=self._lease_ttl_sec,
+            )
+            for lease in leases:
+                if lease.channel_id in self._active_leases:
+                    continue
+                if self._is_backed_off(lease.channel_id, now):
+                    self._release_claimed_lease(
+                        lease.channel_id,
+                        "channel in backoff",
+                        skip_reason=SKIP_REASON_BACKOFF,
+                    )
+                    continue
+                try:
+                    if self._probe_channel is None:
+                        claimed.append((lease, self.start_channel_session(lease)))
+                    else:
+                        self._pending_probes[lease.channel_id] = self._probe_channel(lease)
+                        self._active_leases[lease.channel_id] = lease
+                except Exception as exc:
+                    logger.warning("Failed to start channel session: %s", type(exc).__name__)
+                    self.handle_channel_disconnect(lease.channel_id, error=exc)
+                    continue
+        self._sync_skip_reasons(now)
         return claimed
 
     def _is_backed_off(self, channel_id: str, now: float) -> bool:
         until = self._backoff_until.get(channel_id)
         return until is not None and now < until
 
-    def _release_claimed_lease(self, channel_id: str, reason: str) -> None:
+    def _release_claimed_lease(
+        self,
+        channel_id: str,
+        reason: str,
+        *,
+        skip_reason: str | None = None,
+    ) -> None:
         try:
-            self.store.release_lease(
-                channel_id=channel_id,
-                lease_owner=self._lease_owner,
-                live_status="OFFLINE",
-                last_error=reason,
-            )
+            kwargs: dict[str, Any] = {
+                "channel_id": channel_id,
+                "lease_owner": self._lease_owner,
+                "live_status": "OFFLINE",
+                "last_error": reason,
+            }
+            if isinstance(self.store, PostgresChannelStore) and skip_reason is not None:
+                kwargs["skip_reason"] = skip_reason
+            self.store.release_lease(**kwargs)
         except Exception:
             logger.warning("Failed to release channel lease")
 
@@ -477,20 +790,27 @@ class ChannelWatcher:
             future.cancel()
         live_status = "ERROR" if error is not None else "OFFLINE"
         last_error = type(error).__name__ if error is not None else None
+        skip_reason = SKIP_REASON_OFFLINE
         if error is not None:
             self._backoff_attempts[channel_id] = self._backoff_attempts.get(channel_id, 0) + 1
             backoff = self.compute_channel_backoff_sec(channel_id, error)
             self._backoff_until[channel_id] = self._clock() + backoff
+            skip_reason = (
+                SKIP_REASON_BACKOFF if isinstance(error, RateLimitBackoffError) else SKIP_REASON_POLL_ERROR
+            )
         else:
             self._backoff_attempts.pop(channel_id, None)
             self._backoff_until.pop(channel_id, None)
         try:
-            self.store.release_lease(
-                channel_id=channel_id,
-                lease_owner=self._lease_owner,
-                live_status=live_status,
-                last_error=last_error,
-            )
+            kwargs: dict[str, Any] = {
+                "channel_id": channel_id,
+                "lease_owner": self._lease_owner,
+                "live_status": live_status,
+                "last_error": last_error,
+            }
+            if isinstance(self.store, PostgresChannelStore):
+                kwargs["skip_reason"] = skip_reason
+            self.store.release_lease(**kwargs)
         except Exception:
             logger.warning("Failed to release channel lease")
 

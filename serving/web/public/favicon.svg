@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" fill="none">
+  <defs>
+    <linearGradient id="livecut-favicon-grad" x1="6" y1="26" x2="26" y2="6" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB" />
+      <stop offset="50%" stop-color="#4F46E5" />
+      <stop offset="100%" stop-color="#38BDF8" />
+    </linearGradient>
+    <linearGradient id="livecut-favicon-accent" x1="15" y1="20" x2="27" y2="6" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4F46E5" />
+      <stop offset="100%" stop-color="#38BDF8" />
+    </linearGradient>
+  </defs>
+  <rect x="1.5" y="1.5" width="29" height="29" rx="7.5" fill="#0f172a" stroke="#334155" stroke-width="1.25" />
+  <path d="M9 8.5L17.5 13.2L11.65 22L9 23.5V8.5Z" fill="url(#livecut-favicon-grad)" />
+  <path d="M19.2 14.15L22.5 16L15.3 20L19.2 14.15Z" fill="url(#livecut-favicon-accent)" />
+  <path d="M19.4 9.7A5.5 5.5 0 0 1 23 12.7" stroke="#38BDF8" stroke-width="2.1" stroke-linecap="round" />
+  <path d="M20.4 6.1A9.2 9.2 0 0 1 26.6 11.9" stroke="url(#livecut-favicon-accent)" stroke-width="2.1" stroke-linecap="round" />
+</svg>

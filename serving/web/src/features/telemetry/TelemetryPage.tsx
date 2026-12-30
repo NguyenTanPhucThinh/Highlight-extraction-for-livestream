@@ -3,8 +3,9 @@ import { useState } from 'react';
 import { dateLabel } from '../../shared/lib/format';
 import { Button } from '../../shared/ui/button';
 import { Card } from '../../shared/ui/card';
+import { CardGridSkeleton } from '../../shared/ui/skeleton';
 import { KafkaLagGauge } from './KafkaLagGauge';
-import { LatencyPercentileChart } from './LatencyPercentileChart';
+import { EndToEndLatencyChart, PerStageLatencyChart } from './LatencyPercentileChart';
 import { ServiceHealthGrid } from './ServiceHealthGrid';
 import { ThroughputBarChart } from './ThroughputBarChart';
 import { useTelemetry } from './useTelemetry';
@@ -15,15 +16,31 @@ export function TelemetryPage() {
   const [revision, setRevision] = useState(0);
   const { summary, health, summaryError, healthError } = useTelemetry(minutes, auto, revision);
 
+  const perStageStats =
+    summary?.stage_latency_groups?.per_stage_ms ??
+    Object.fromEntries(
+      Object.entries(summary?.stage_latency_ms ?? {}).filter(
+        ([stage]) => stage !== 'end_to_end_cut' && stage !== 'end_to_end_vlm',
+      ),
+    );
+  const e2eStats =
+    summary?.stage_latency_groups?.end_to_end_ms ??
+    Object.fromEntries(
+      Object.entries(summary?.stage_latency_ms ?? {}).filter(
+        ([stage]) => stage === 'end_to_end_cut' || stage === 'end_to_end_vlm',
+      ),
+    );
+
   return (
-    <div className="page-stack">
-      <div className="page-heading">
-        <p className="eyebrow">SE363 observability</p>
+    <div className="page-stack" data-testid="operator-telemetry-page">
+      <div className="page-heading border-l-operator">
+        <p className="eyebrow text-operator">SE363 observability</p>
         <h1>System telemetry</h1>
         <p className="mt-1 text-sm text-muted">
-          Monitor 10-stage pipeline performance, throughput, and model component readiness.
+          Split-scale 10-stage pipeline latency, throughput scope, deployment mode comparison, and component readiness.
         </p>
       </div>
+
       <div className="flex flex-wrap items-center gap-3">
         <label className="flex items-center gap-2 text-sm font-medium">
           Window
@@ -35,7 +52,7 @@ export function TelemetryPage() {
           </select>
         </label>
         <Button variant="outline" onClick={() => setRevision(value => value + 1)}>
-          <RefreshCw size={16} />
+          <RefreshCw size={16} aria-hidden="true" />
           Refresh
         </Button>
         <label className="flex min-h-11 cursor-pointer items-center gap-2 text-sm text-muted">
@@ -49,7 +66,8 @@ export function TelemetryPage() {
         </label>
         {summary && (
           <span className="text-xs text-muted sm:ml-auto">
-            Updated <time dateTime={summary.generated_at}>{dateLabel(summary.generated_at)}</time>
+            Window: <span className="numeric font-medium text-ink">{summary.window_minutes}m</span> - Updated{' '}
+            <time dateTime={summary.generated_at}>{dateLabel(summary.generated_at)}</time>
           </span>
         )}
       </div>
@@ -61,33 +79,50 @@ export function TelemetryPage() {
           {summaryError}
         </p>
       )}
+
       {summary ? (
         <>
           <div className="grid min-w-0 gap-3 sm:grid-cols-2">
             <KafkaLagGauge summary={summary} />
-            <Card className="flex items-start justify-between gap-2">
-              <div>
-                <h2>Live throughput</h2>
-                <p className="numeric mt-1 text-2xl font-semibold">
-                  {summary.throughput_live_min_per_wall_min.toFixed(2)}×
+            <Card
+              data-testid="throughput-explanation-card"
+              className="flex items-start justify-between gap-3"
+              role="region"
+              aria-label="Live throughput scope"
+            >
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2>Live throughput</h2>
+                  <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-muted">
+                    {summary.window_minutes}m window
+                  </span>
+                </div>
+                <p className="numeric text-2xl font-semibold text-ink">
+                  {summary.throughput_live_min_per_wall_min.toFixed(2)} live min / wall min
+                </p>
+                <p className="numeric text-xs text-muted">
+                  {summary.active_sessions} active / {summary.completed_sessions} completed sessions -{' '}
+                  {summary.live_channels}/{summary.watched_channels} channels live
                 </p>
                 <p className="text-xs text-muted">
-                  Live minutes per wall-clock minute · {summary.live_channels}/{summary.watched_channels} channels live
+                  {summary.throughput_scope?.explanation ??
+                    `Processed across ${summary.active_sessions} active and ${summary.completed_sessions} completed sessions in ${summary.window_minutes}m.`}
                 </p>
               </div>
-              <Gauge size={20} aria-hidden="true" className="text-accent" />
+              <Gauge size={20} aria-hidden="true" className="shrink-0 text-accent" />
             </Card>
           </div>
+
           <div className="grid min-w-0 gap-4 lg:grid-cols-2">
-            <LatencyPercentileChart stages={summary.stage_latency_ms} />
-            <ThroughputBarChart summary={summary} />
+            <PerStageLatencyChart stages={perStageStats} />
+            <EndToEndLatencyChart stages={e2eStats} />
           </div>
+
+          <ThroughputBarChart summary={summary} />
         </>
       ) : (
         !summaryError && (
-          <p role="status" className="text-sm text-muted">
-            Loading metrics…
-          </p>
+          <CardGridSkeleton cards={4} columnsClassName="sm:grid-cols-2" label="Loading metrics..." />
         )
       )}
     </div>

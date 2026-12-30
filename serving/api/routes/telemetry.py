@@ -8,21 +8,46 @@ from fastapi import APIRouter, Query
 from sqlalchemy import text
 
 from serving.api.deps import Resources
-from serving.api.schemas import DeploymentModeStats, StageLatencyStats, TelemetrySummaryResponse
-from serving.common.db import PIPELINE_METRIC_STAGES
+from serving.api.schemas import (
+    DeploymentModeStats,
+    StageLatencyGroups,
+    StageLatencyStats,
+    TelemetrySummaryResponse,
+    ThroughputScope,
+)
+from serving.common.db import (
+    PIPELINE_METRIC_STAGES,
+    SPARK_CHECKPOINT_LAG_SETTING_KEY,
+    read_system_setting,
+)
 
 router = APIRouter(prefix="/api/v1/telemetry", tags=["telemetry"])
 
 LagSource = Literal["broker", "metrics_fallback", "unavailable"]
+_E2E_STAGES = frozenset({"end_to_end_cut", "end_to_end_vlm"})
 
 
-def _attribute_lag(broker_lag: int | None, metrics_lag: int | None) -> tuple[int | None, LagSource]:
-    """Prefer a live broker offset lag sample, then Spark's timestamped microbatch lag."""
+def _attribute_lag(
+    broker_lag: int | None,
+    metrics_lag: int | None,
+    spark_checkpoint_lag: int | None = None,
+) -> tuple[int | None, LagSource, str]:
+    """Prefer a live broker offset lag sample, then Spark metrics or checkpoint lag."""
     if broker_lag is not None:
-        return broker_lag, "broker"
+        return broker_lag, "broker", "Live consumer group lag across deployed Kafka consumer groups."
     if metrics_lag is not None:
-        return metrics_lag, "metrics_fallback"
-    return None, "unavailable"
+        return metrics_lag, "metrics_fallback", "Broker lag unavailable; using latest Spark microbatch metric lag."
+    if spark_checkpoint_lag is not None:
+        return (
+            spark_checkpoint_lag,
+            "metrics_fallback",
+            "Broker lag unavailable; using Spark checkpoint lag from system_settings.",
+        )
+    return (
+        None,
+        "unavailable",
+        "Broker probe unavailable and no recent Spark checkpoint or microbatch lag recorded.",
+    )
 
 
 def _metrics_sql(within: str) -> str:
@@ -96,22 +121,48 @@ def telemetry_summary(
             SELECT kafka_lag FROM pipeline_metrics WHERE kafka_lag IS NOT NULL AND {within('recorded_at')}
             ORDER BY CASE WHEN stage = 'spark_microbatch' THEN 0 ELSE 1 END, recorded_at DESC, id DESC LIMIT 1
         """), params).scalar_one_or_none()
+        spark_setting = read_system_setting(connection, SPARK_CHECKPOINT_LAG_SETTING_KEY)
+        spark_checkpoint_lag: int | None = None
+        if isinstance(spark_setting, dict) and spark_setting.get("estimated_lag") is not None:
+            spark_checkpoint_lag = int(spark_setting["estimated_lag"])
     try:
         broker_lag = resources.kafka_lag_provider(resources.settings)
     except (KafkaException, OSError):
         broker_lag = None
-    lag, source = _attribute_lag(broker_lag, fallback_lag)
+    lag, source, lag_reason = _attribute_lag(broker_lag, fallback_lag, spark_checkpoint_lag)
+    active_sessions = sum(count for status, count in counts.items() if status not in {"READY", "PARTIAL", "FAILED"})
+    completed_sessions = counts.get("READY", 0) + counts.get("PARTIAL", 0)
+    live_minutes_processed = round(float(throughput_seconds) / 60.0, 3)
+    per_stage_ms = {k: v for k, v in stages.items() if k not in _E2E_STAGES}
+    end_to_end_ms = {k: v for k, v in stages.items() if k in _E2E_STAGES}
     return TelemetrySummaryResponse(
         window_minutes=window_minutes,
-        active_sessions=sum(count for status, count in counts.items() if status not in {"READY", "PARTIAL", "FAILED"}),
-        completed_sessions=counts.get("READY", 0) + counts.get("PARTIAL", 0),
+        active_sessions=active_sessions,
+        completed_sessions=completed_sessions,
         failed_sessions=counts.get("FAILED", 0),
         watched_channels=int(channel_row["watched_channels"] or 0),
         live_channels=int(channel_row["live_channels"] or 0),
         kafka_consumer_lag=lag,
         kafka_lag_source=source,
+        kafka_lag_reason=lag_reason,
         throughput_live_min_per_wall_min=float(throughput_seconds) / (60 * window_minutes),
+        throughput_scope=ThroughputScope(
+            window_minutes=window_minutes,
+            active_sessions=active_sessions,
+            completed_sessions=completed_sessions,
+            live_minutes_processed=live_minutes_processed,
+            unit="live_min_per_wall_min",
+            explanation=(
+                f"Processed {live_minutes_processed:.2f} live minutes across "
+                f"{active_sessions} active and {completed_sessions} completed sessions "
+                f"within the {window_minutes}-minute window."
+            ),
+        ),
         stage_latency_ms=stages,
+        stage_latency_groups=StageLatencyGroups(
+            per_stage_ms=per_stage_ms,
+            end_to_end_ms=end_to_end_ms,
+        ),
         deployment_mode_breakdown=modes,
         generated_at=now,
     )

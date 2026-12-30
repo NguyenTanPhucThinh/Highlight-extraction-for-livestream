@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import shutil
+import socket
 import subprocess
 import tarfile
 import tempfile
@@ -13,7 +15,7 @@ import time
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Literal
@@ -46,6 +48,7 @@ from serving.common.storage import (
     session_segment_ts_key,
     validate_uuid_str,
 )
+from serving.common.tracing import record_trace_event
 
 from .sync import EventSynchronizer, TimedEvent, parse_iso_utc
 from .watcher import LeaseLost, SessionFence
@@ -86,6 +89,7 @@ def finish_session(db_engine: Any, session_id: str, *, error: Exception | None =
 def record_collection_failure(
     *, settings: Settings, db_engine: Any, kafka_producer: Any, session_id: str,
     segment_index: int, error: Exception, fence: SessionFence | None = None,
+    worker_id: str | None = None, started_at: datetime | None = None, source_mode: str | None = None,
 ) -> None:
     """Persist failed collection and attempt a fenced, privacy-safe DLQ delivery."""
     if isinstance(error, LeaseLost):
@@ -99,6 +103,25 @@ def record_collection_failure(
         finish_session(db_engine, session_id, error=error)
     except Exception:
         logger.warning("Failed to persist collection failure")
+    finished_at = datetime.now(UTC)
+    trace_meta: dict[str, Any] = {"segment_index": segment_index, "error_code": error_code}
+    if source_mode is not None:
+        trace_meta["source_mode"] = source_mode
+    record_trace_event(
+        db_engine,
+        session_id=session_id,
+        entity_type="segment",
+        entity_id=str(segment_index),
+        stage=PipelineMetricStage.collect_segment.value,
+        service_name="collector",
+        worker_id=worker_id,
+        status="FAILED",
+        queued_at=started_at,
+        started_at=started_at,
+        finished_at=finished_at,
+        metadata_json=trace_meta,
+        error_message=error,
+    )
     if kafka_producer is None:
         return
     try:
@@ -519,6 +542,7 @@ class RollingSegmentRecorder:
         work_dir: Path | None = None,
         policy: MediaSubprocessPolicy = DEFAULT_MEDIA_POLICY,
         fence: SessionFence | None = None,
+        worker_id: str | None = None,
     ) -> None:
         self.session_id = validate_uuid_str(session_id, "session_id")
         if source_mode not in {"live", "replay"}:
@@ -533,6 +557,7 @@ class RollingSegmentRecorder:
         self.db_engine = db_engine
         self.policy = policy
         self._fence = fence
+        self.worker_id = worker_id or os.getenv("WORKER_ID") or f"collector-{socket.gethostname()}-{os.getpid()}"
         self._ws_status: WsStatusLiteral = ws_status
         self._has_chat_enabled = bool(has_chat_enabled)
         self._synchronizer = EventSynchronizer(recording_started_at, frame_sec=settings.frame_sec)
@@ -660,11 +685,18 @@ class RollingSegmentRecorder:
                 },
             )
 
-    def record_failure(self, segment_index: int, exc: Exception) -> None:
+    def record_failure(
+        self,
+        segment_index: int,
+        exc: Exception,
+        *,
+        started_at: datetime | None = None,
+    ) -> None:
         """Mark failed collection explicitly and attempt one privacy-safe DLQ delivery."""
         record_collection_failure(
             settings=self.settings, db_engine=self.db_engine, kafka_producer=self.kafka_producer,
             session_id=self.session_id, segment_index=segment_index, error=exc, fence=self._fence,
+            worker_id=self.worker_id, started_at=started_at, source_mode=self.source_mode,
         )
 
     def process_closed_segment(
@@ -678,6 +710,7 @@ class RollingSegmentRecorder:
         probed: ProbeResult | None = None,
     ) -> SegmentArtifact:
         """Probe, bundle, upload, persist, and publish one closed rolling segment."""
+        started_at = datetime.now(UTC)
         started = perf_counter()
         if isinstance(segment_index, bool) or not isinstance(segment_index, int) or segment_index < 0:
             raise ValueError("segment_index must be a non-negative integer")
@@ -689,7 +722,7 @@ class RollingSegmentRecorder:
             if probed is None:
                 probed = probe_media(segment_path, policy=self.policy)
         except MediaError as exc:
-            self.record_failure(segment_index, exc)
+            self.record_failure(segment_index, exc, started_at=started_at)
             raise
 
         if segment_index == 0:
@@ -704,7 +737,7 @@ class RollingSegmentRecorder:
         actual_end_sec = round(actual_start_sec + probed.duration_sec, 3)
         if actual_end_sec <= actual_start_sec:
             exc = MediaError("segment duration must be positive")
-            self.record_failure(segment_index, exc)
+            self.record_failure(segment_index, exc, started_at=started_at)
             raise exc
 
         segment_dir = self._work_dir / f"seg_{segment_index:05d}"
@@ -786,6 +819,7 @@ class RollingSegmentRecorder:
                 frames_5s=frames,
             )
             collect_latency_ms = max(0, round((perf_counter() - started) * 1000))
+            file_size_bytes = segment_path.stat().st_size if segment_path.is_file() else 0
             with self._transaction() as connection:
                 try:
                     publish_event(
@@ -811,9 +845,33 @@ class RollingSegmentRecorder:
                         events_jsonl_uri=events_jsonl_uri,
                         collect_latency_ms=collect_latency_ms,
                     )
+                    record_trace_event(
+                        connection,
+                        session_id=self.session_id,
+                        entity_type="segment",
+                        entity_id=str(segment_index),
+                        stage=PipelineMetricStage.collect_segment.value,
+                        service_name="collector",
+                        worker_id=self.worker_id,
+                        status="SUCCEEDED",
+                        queued_at=started_at,
+                        started_at=started_at,
+                        finished_at=datetime.now(UTC),
+                        processing_ms=collect_latency_ms,
+                        retry_count=0,
+                        metadata_json={
+                            "segment_index": segment_index,
+                            "actual_start_sec": actual_start_sec,
+                            "actual_end_sec": actual_end_sec,
+                            "duration_sec": round(actual_end_sec - actual_start_sec, 3),
+                            "frame_count": len(frames),
+                            "file_size_bytes": file_size_bytes,
+                            "source_mode": self.source_mode,
+                        },
+                    )
         except Exception as exc:
             shutil.rmtree(segment_dir, ignore_errors=True)
-            self.record_failure(segment_index, exc)
+            self.record_failure(segment_index, exc, started_at=started_at)
             raise
 
         self._segment_bounds[segment_index] = (actual_start_sec, actual_end_sec)
