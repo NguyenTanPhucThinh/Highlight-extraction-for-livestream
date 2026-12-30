@@ -126,4 +126,41 @@ describe('ChannelsPage', () => {
     expect(results).toHaveTextContent('Invalid: 1');
     expect(results).toHaveTextContent('URL must belong to tiktok.com');
   });
+
+  it('rejects out-of-range concurrency limits and supports channel toggle and delete', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, 'channels').mockResolvedValue(channels);
+    vi.spyOn(api, 'getCollectorSettings').mockResolvedValue(collectorSettings);
+    const updateSettings = vi.spyOn(api, 'updateCollectorSettings');
+    const updateChannel = vi.spyOn(api, 'updateChannel').mockResolvedValue({
+      ...channels[0],
+      enabled: false,
+    });
+    const deleteChannel = vi.spyOn(api, 'deleteChannel').mockResolvedValue({
+      channel_id: channels[1].channel_id,
+      deleted: true,
+    });
+
+    render(
+      <MemoryRouter>
+        <ChannelsPage />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText('@shop_live')).toBeInTheDocument();
+
+    // Isolated negative boundary test: 65 exceeds max 64
+    const capInput = screen.getByTestId('collector-concurrency-control');
+    await user.clear(capInput);
+    await user.type(capInput, '65');
+    await user.click(screen.getByRole('button', { name: 'Save Limit' }));
+    expect(updateSettings).not.toHaveBeenCalled();
+
+    // Toggle channel enabled/paused and delete channel
+    await user.click(screen.getByRole('button', { name: 'Pause @shop_live' }));
+    expect(updateChannel).toHaveBeenCalledWith(channels[0].channel_id, { enabled: false });
+
+    await user.click(screen.getByRole('button', { name: 'Remove @fashion_corner' }));
+    expect(deleteChannel).toHaveBeenCalledWith(channels[1].channel_id);
+  });
 });

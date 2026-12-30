@@ -28,6 +28,11 @@ describe('ChunkedUploadDrawer', () => {
     Object.defineProperty(oversized, 'size', { value: MAX_UPLOAD_BYTES + 1 });
     await user.upload(videoInput, oversized);
     expect(await screen.findByRole('alert')).toHaveTextContent('exceeds the 2 GiB maximum upload size');
+
+    // Isolated negative sidecar validation: events file must be .jsonl or .json
+    const badSidecar = new File(['bad'], 'events.txt', { type: 'text/plain' });
+    await user.upload(screen.getByLabelText('Chat Events (events.jsonl)'), badSidecar);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/jsonl|json/i);
   });
 
   it('uploads video chunks and optional sidecars sequentially and redirects to the new session', async () => {

@@ -1,11 +1,7 @@
 import { expect, test } from '@playwright/test';
 import type { Page } from '@playwright/test';
-import { health, sessionDetail } from '../src/test/fixtures';
-
-const ONE_PIXEL_PNG = Buffer.from(
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
-  'base64',
-);
+import { health, sessionDetail, sessionProgress } from '../src/test/fixtures';
+import { captureScreenshot, mockClipMedia } from './helpers';
 
 const clip = sessionDetail.highlights[0].clip!;
 const withoutClip = {
@@ -48,20 +44,17 @@ async function installFakeEventSource(page: Page) {
   });
 }
 
+async function mockProgressAndMedia(page: Page, customProgress = sessionProgress) {
+  await page.route(`**/api/v1/sessions/${sessionDetail.session_id}/progress`, route =>
+    route.fulfill({ json: customProgress }),
+  );
+  await mockClipMedia(page, [clip.stream_url!, sessionDetail.highlights[1].clip!.stream_url!]);
+}
+
 test('selected session keeps refreshing when unrelated SSE events outpace the detail request', async ({ page }) => {
   await installFakeEventSource(page);
   await page.route('**/api/v1/health', route => route.fulfill({ json: health }));
-  await page.route(`**${clip.stream_url}`, route =>
-    route.fulfill({
-      status: 206,
-      contentType: 'video/mp4',
-      headers: { 'Content-Range': 'bytes 0-0/1', 'Accept-Ranges': 'bytes' },
-      body: Buffer.from([0]),
-    }),
-  );
-  await page.route('**/api/v1/clips/*/product-image', route =>
-    route.fulfill({ status: 200, contentType: 'image/png', body: ONE_PIXEL_PNG }),
-  );
+  await mockProgressAndMedia(page);
 
   let releaseClip = false;
   let detailRequests = 0;
@@ -122,17 +115,7 @@ test('selected session keeps refreshing when unrelated SSE events outpace the de
 test('selected session refreshes on SSE reconnect even when batched with an unrelated session event', async ({ page }) => {
   await installFakeEventSource(page);
   await page.route('**/api/v1/health', route => route.fulfill({ json: health }));
-  await page.route(`**${clip.stream_url}`, route =>
-    route.fulfill({
-      status: 206,
-      contentType: 'video/mp4',
-      headers: { 'Content-Range': 'bytes 0-0/1', 'Accept-Ranges': 'bytes' },
-      body: Buffer.from([0]),
-    }),
-  );
-  await page.route('**/api/v1/clips/*/product-image', route =>
-    route.fulfill({ status: 200, contentType: 'image/png', body: ONE_PIXEL_PNG }),
-  );
+  await mockProgressAndMedia(page);
 
   let releaseClip = false;
   await page.route(`**/api/v1/sessions/${sessionDetail.session_id}`, route =>
@@ -169,17 +152,7 @@ test('selected session refreshes on SSE reconnect even when batched with an unre
 test('selected session drains queued invalidation after an in-flight detail failure', async ({ page }) => {
   await installFakeEventSource(page);
   await page.route('**/api/v1/health', route => route.fulfill({ json: health }));
-  await page.route(`**${clip.stream_url}`, route =>
-    route.fulfill({
-      status: 206,
-      contentType: 'video/mp4',
-      headers: { 'Content-Range': 'bytes 0-0/1', 'Accept-Ranges': 'bytes' },
-      body: Buffer.from([0]),
-    }),
-  );
-  await page.route('**/api/v1/clips/*/product-image', route =>
-    route.fulfill({ status: 200, contentType: 'image/png', body: ONE_PIXEL_PNG }),
-  );
+  await mockProgressAndMedia(page);
 
   let phase: 'init' | 'fail_slow' | 'succeed' = 'init';
   let slowAttemptCount = 0;
@@ -259,18 +232,7 @@ test('2-phase clip_cut -> clip_enriched updates VLM card in place without reload
 }) => {
   await installFakeEventSource(page);
   await page.route('**/api/v1/health', route => route.fulfill({ json: health }));
-  const pendingClip = sessionDetail.highlights[1].clip!;
-  await page.route(`**${pendingClip.stream_url}`, route =>
-    route.fulfill({
-      status: 206,
-      contentType: 'video/mp4',
-      headers: { 'Content-Range': 'bytes 0-0/1', 'Accept-Ranges': 'bytes' },
-      body: Buffer.from([0]),
-    }),
-  );
-  await page.route('**/api/v1/clips/*/product-image', route =>
-    route.fulfill({ status: 200, contentType: 'image/png', body: ONE_PIXEL_PNG }),
-  );
+  await mockProgressAndMedia(page);
 
   const twoPhaseSession = {
     ...sessionDetail,
@@ -289,6 +251,7 @@ test('2-phase clip_cut -> clip_enriched updates VLM card in place without reload
           download_url: null,
           vlm_status: 'FAILED' as const,
           product: null,
+          explanation: null,
         },
       },
     ],
@@ -319,7 +282,7 @@ test('2-phase clip_cut -> clip_enriched updates VLM card in place without reload
         image_url: `/api/v1/clips/${targetClipId}/product-image`,
       });
     },
-    [sessionDetail.session_id, pendingClip.clip_id],
+    [sessionDetail.session_id, sessionDetail.highlights[1].clip!.clip_id],
   );
 
   await expect(page.getByTestId('clip-vlm-card')).toContainText('Serum vitamin C 30ml');
@@ -334,4 +297,137 @@ test('2-phase clip_cut -> clip_enriched updates VLM card in place without reload
   await expect(page.getByTestId('clip-cut-failed')).toContainText('Clip cutting failed');
   await expect(page.getByTestId('short-clip-video')).toHaveCount(0);
   await expect(page.getByTestId('clip-download-link')).toHaveCount(0);
+});
+
+test('Phase 5 session detail shows stage progress, separated cards, evidence seek, confidence popover, review, retry VLM, and session ZIP', async ({
+  page,
+}) => {
+  await installFakeEventSource(page);
+  await page.route('**/api/v1/health', route => route.fulfill({ json: health }));
+
+  const enrichedDetail = {
+    ...sessionDetail,
+    highlights: [
+      {
+        ...sessionDetail.highlights[0],
+        clip: {
+          ...clip,
+          explanation: {
+            ...clip.explanation!,
+            uncertainties: ['Background music overlaps speaker briefly'],
+          },
+        },
+      },
+      {
+        ...sessionDetail.highlights[1],
+        clip: {
+          ...sessionDetail.highlights[1].clip!,
+          vlm_status: 'FAILED' as const,
+          vlm_error: 'Provider timeout',
+        },
+      },
+    ],
+  };
+
+  await mockProgressAndMedia(page, {
+    ...sessionProgress,
+    latest_error: 'One clip timed out during AI enrichment.',
+    retryable_items: [
+      {
+        target_type: 'clip_vlm',
+        target_id: enrichedDetail.highlights[1].clip!.clip_id,
+        stage: 'vlm',
+        error: 'Provider timeout',
+      },
+    ],
+  });
+  await page.route(`**/api/v1/sessions/${sessionDetail.session_id}`, route => route.fulfill({ json: enrichedDetail }));
+
+  let reviewPayload: Record<string, unknown> | null = null;
+  await page.route(`**/api/v1/clips/${clip.clip_id}/review`, async route => {
+    reviewPayload = route.request().postDataJSON() as Record<string, unknown>;
+    await route.fulfill({
+      json: {
+        clip_id: clip.clip_id,
+        review_status: reviewPayload.review_status,
+        review_note: reviewPayload.review_note ?? null,
+        reviewed_at: '2026-12-30T10:25:00Z',
+      },
+    });
+  });
+
+  let retriedVlm = false;
+  await page.route(`**/api/v1/clips/${enrichedDetail.highlights[1].clip!.clip_id}/retry-vlm`, async route => {
+    retriedVlm = true;
+    await route.fulfill({
+      json: { clip_id: enrichedDetail.highlights[1].clip!.clip_id, vlm_status: 'PENDING', queued: true },
+    });
+  });
+
+  await page.route('**/api/v1/exports', async route => {
+    await route.fulfill({
+      status: 202,
+      json: {
+        job_id: 'exp-sess-1',
+        scope: 'session',
+        status: 'PENDING',
+        total_clips: 2,
+        processed_clips: 0,
+        file_size_bytes: null,
+        include_thumbnails: true,
+        include_rejected: false,
+        download_url: null,
+        error_message: null,
+        expires_at: null,
+        created_at: '2026-12-30T10:25:00Z',
+      },
+    });
+  });
+
+  await page.goto(`/sessions/${sessionDetail.session_id}`);
+
+  await expect(page.getByTestId('session-stage-progress')).toContainText('Capture & Segmenting');
+  await expect(page.getByTestId('session-engagement-summary')).toContainText('610');
+  await expect(page.getByRole('link', { name: /Inspect in Operator Trace/i })).toHaveAttribute(
+    'href',
+    `/operator/sessions/${sessionDetail.session_id}/trace`,
+  );
+
+  // Separated Product vs Why This Highlight + Evidence seek + Uncertainties
+  await expect(page.getByTestId('clip-vlm-card')).toContainText('Ao thun cotton form rong');
+  const explanationCard = page.getByTestId('highlight-explanation-card');
+  await expect(explanationCard).toContainText('Flash Deal');
+  await expect(explanationCard).toContainText('Background music overlaps speaker briefly');
+  await explanationCard.getByTestId('evidence-chip').click();
+  await expect(page.getByTestId('seek-indicator')).toContainText('Jumped to 00:22');
+
+  // Confidence popover
+  await page.getByTestId('confidence-badge-btn').click();
+  await expect(page.getByTestId('confidence-popover')).toContainText('89% (min 55%)');
+
+  // Approve + note
+  const reviewControls = page.getByTestId('clip-review-controls');
+  await reviewControls.getByLabel('Reviewer note').fill('Verified offer and clear audio');
+  await reviewControls.getByTestId('approve-clip-btn').click();
+  expect(reviewPayload).toEqual({ review_status: 'APPROVED', review_note: 'Verified offer and clear audio' });
+
+  await captureScreenshot(page, 'session-detail-desktop.png');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await captureScreenshot(page, 'session-detail-mobile.png');
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  // Switch to highlight #2 (null explanation fallback + FAILED VLM retry)
+  await page.getByRole('button', { name: 'Select highlight #2' }).click();
+  await expect(page.getByTestId('highlight-explanation-card')).toContainText(
+    'Detailed highlight explanation is not available for this clip yet.',
+  );
+  await page.getByTestId('retry-vlm-btn').click();
+  expect(retriedVlm).toBe(true);
+
+  // Session ZIP modal
+  await page.getByRole('button', { name: 'Download Session ZIP' }).click();
+  const exportModal = page.getByTestId('export-config-modal');
+  await expect(exportModal.getByLabel(/Include rejected shorts/i)).not.toBeChecked();
+  await exportModal.getByRole('button', { name: 'Start ZIP Export' }).click();
+  await expect(exportModal.getByRole('link', { name: /Go to Downloads/i })).toHaveAttribute('href', '/exports');
 });
