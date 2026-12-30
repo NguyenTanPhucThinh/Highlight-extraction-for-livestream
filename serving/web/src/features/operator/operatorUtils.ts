@@ -50,12 +50,25 @@ export function resolveLogRetryTarget(item: OperatorLogItem): OperatorRetryReque
       session_id: item.session_id ?? undefined,
     };
   }
-  if (item.stage === 'clip_cut' && item.entity_id) {
-    return {
-      target_type: 'clip_cut',
-      target_id: item.entity_id,
-      session_id: item.session_id ?? undefined,
-    };
+  if (item.stage === 'clip_cut') {
+    if (item.entity_type === 'highlight' && item.entity_id) {
+      return {
+        target_type: 'clip_cut',
+        target_id: item.entity_id,
+        session_id: item.session_id ?? undefined,
+      };
+    }
+    if (item.id.startsWith('trace-') && item.entity_type !== 'seed') {
+      const traceId = item.id.slice('trace-'.length);
+      if (/^\d+$/.test(traceId)) {
+        return {
+          target_type: 'dlq_item',
+          target_id: traceId,
+          session_id: item.session_id ?? undefined,
+        };
+      }
+    }
+    return null;
   }
   if (
     (item.stage === 'collect_segment' || item.stage === 'stt_api' || item.stage === 'feature_encode') &&
@@ -69,7 +82,7 @@ export function resolveLogRetryTarget(item: OperatorLogItem): OperatorRetryReque
   }
   if (item.id.startsWith('trace-')) {
     const traceId = item.id.slice('trace-'.length);
-    if (traceId) {
+    if (/^\d+$/.test(traceId)) {
       return {
         target_type: 'dlq_item',
         target_id: traceId,
@@ -107,7 +120,7 @@ export function resolveDlqRetryTarget(item: DlqPreviewItem): OperatorRetryReques
       session_id: item.session_id ?? undefined,
     };
   }
-  if (item.entity_id) {
+  if (item.entity_id && /^\d+$/.test(item.entity_id)) {
     return {
       target_type: 'dlq_item',
       target_id: item.entity_id,

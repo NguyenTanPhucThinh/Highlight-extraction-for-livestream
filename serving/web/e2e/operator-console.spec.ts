@@ -217,6 +217,20 @@ test('Operator Console all 7 screens, SSE pause/resume, targeted retry, split te
   await captureScreenshot(page, 'operator-trace-desktop.png');
   await page.setViewportSize({ width: 390, height: 844 });
   await captureScreenshot(page, 'operator-trace-mobile.png');
+  const traceRowCount = await page.getByTestId('trace-span-row').count();
+  for (let i = 0; i < traceRowCount; i += 1) {
+    const durationBox = await page
+      .getByTestId('trace-span-row')
+      .nth(i)
+      .getByTestId('trace-span-duration')
+      .boundingBox();
+    expect(durationBox, `Trace span ${i} duration summary should be visible on mobile`).not.toBeNull();
+    expect(durationBox!.x, `Trace span ${i} duration should not clip left`).toBeGreaterThanOrEqual(0);
+    expect(
+      durationBox!.x + durationBox!.width,
+      `Trace span ${i} duration text must fit within 390px mobile viewport`,
+    ).toBeLessThanOrEqual(390);
+  }
   await page.setViewportSize({ width: 1440, height: 900 });
 
   // Filters: Errors & Slow Only + search + stage/status

@@ -22,6 +22,7 @@ import { DataflowPage } from './DataflowPage';
 import { KafkaBrokersPage } from './KafkaBrokersPage';
 import { OperatorLogsPage } from './OperatorLogsPage';
 import { OperatorOverviewPage } from './OperatorOverviewPage';
+import { resolveDlqRetryTarget, resolveLogRetryTarget } from './operatorUtils';
 import { ServicesModelsPage } from './ServicesModelsPage';
 import { SessionTracePage } from './SessionTracePage';
 
@@ -309,5 +310,109 @@ describe('Operator Console screens', () => {
       'href',
       `/operator/sessions/${libraryClips[0].session_id}/trace?entity_id=${libraryClips[0].clip_id}&entity_type=clip`,
     );
+  });
+
+  it('resolves clip_cut trace log retries via dlq_item and gates non-numeric DLQ fallback IDs', () => {
+    const clipUuid = sessionDetail.highlights[0].clip!.clip_id;
+
+    expect(
+      resolveLogRetryTarget({
+        id: 'trace-1042',
+        timestamp: '2026-12-30T10:15:00Z',
+        level: 'error',
+        service: 'cutter',
+        stage: 'clip_cut',
+        session_id: sessionId,
+        entity_type: 'clip',
+        entity_id: clipUuid,
+        status: 'FAILED',
+        message: 'ffmpeg cut failed',
+      }),
+    ).toEqual({
+      target_type: 'dlq_item',
+      target_id: '1042',
+      session_id: sessionId,
+    });
+
+    expect(
+      resolveLogRetryTarget({
+        id: 'alert-non-numeric',
+        timestamp: '2026-12-30T10:15:00Z',
+        level: 'error',
+        service: 'cutter',
+        stage: 'clip_cut',
+        session_id: sessionId,
+        entity_type: 'clip',
+        entity_id: clipUuid,
+        status: 'FAILED',
+        message: 'ffmpeg cut failed',
+      }),
+    ).toBeNull();
+
+    expect(
+      resolveLogRetryTarget({
+        id: 'trace-1043',
+        timestamp: '2026-12-30T10:15:00Z',
+        level: 'error',
+        service: 'cutter',
+        stage: 'clip_cut',
+        session_id: sessionId,
+        entity_type: 'seed',
+        entity_id: 'seed-uuid-1',
+        status: 'FAILED',
+        message: 'ffmpeg cut failed',
+      }),
+    ).toBeNull();
+
+    expect(
+      resolveLogRetryTarget({
+        id: 'trace-1044',
+        timestamp: '2026-12-30T10:15:00Z',
+        level: 'error',
+        service: 'cutter',
+        stage: 'clip_cut',
+        session_id: sessionId,
+        entity_type: 'highlight',
+        entity_id: 'highlight-uuid-1',
+        status: 'FAILED',
+        message: 'ffmpeg cut failed',
+      }),
+    ).toEqual({
+      target_type: 'clip_cut',
+      target_id: 'highlight-uuid-1',
+      session_id: sessionId,
+    });
+
+    expect(
+      resolveDlqRetryTarget({
+        topic: 'livestream.pipeline.dlq',
+        partition: 0,
+        offset: 12,
+        timestamp: '2026-12-30T10:15:00Z',
+        source_stage: 'expand_clip',
+        error_code: 'EXPAND_FAIL',
+        error_message: 'invalid window',
+        session_id: sessionId,
+        entity_id: 'seed-not-numeric',
+      }),
+    ).toBeNull();
+
+    expect(
+      resolveDlqRetryTarget({
+        topic: 'livestream.pipeline.dlq',
+        partition: 0,
+        offset: 13,
+        timestamp: '2026-12-30T10:15:00Z',
+        source_stage: 'expand_clip',
+        error_code: 'EXPAND_FAIL',
+        error_message: 'invalid window',
+        session_id: sessionId,
+        entity_id: '789',
+      }),
+    ).toEqual({
+      target_type: 'dlq_item',
+      target_id: '789',
+      session_id: sessionId,
+    });
   });
 });

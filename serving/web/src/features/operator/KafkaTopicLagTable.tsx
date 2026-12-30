@@ -55,7 +55,7 @@ export function KafkaTopicLagTable({ topics }: { topics: KafkaTopicInfo[] }) {
                         isExpanded ? 'rounded-t-xl border-b-0' : 'rounded-xl',
                       )}
                     >
-                      <td className="block min-w-0 font-mono text-xs font-semibold text-ink [overflow-wrap:anywhere] md:table-cell md:py-3 md:pr-3">
+                      <td className="block min-w-0 font-mono text-xs font-semibold text-ink [overflow-wrap:anywhere] md:table-cell md:whitespace-nowrap md:py-3 md:pr-3 md:[overflow-wrap:normal]">
                         {topic.topic}
                       </td>
                       <td className="numeric block text-xs text-ink md:table-cell md:py-3 md:pr-3">

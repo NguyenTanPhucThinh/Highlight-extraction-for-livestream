@@ -72,8 +72,8 @@ export function TraceWaterfallTimeline({
       {spans.length === 0 ? (
         <p className="text-sm text-muted">No trace spans match the active filters for this session.</p>
       ) : (
-        <div className="overflow-x-auto">
-          <div className="min-w-[680px] divide-y divide-line">
+        <div className="md:overflow-x-auto">
+          <div className="divide-y divide-line md:min-w-[680px]">
             {spans.map(span => {
               const waitMs = Math.max(0, span.wait_ms ?? 0);
               const procMs = Math.max(0, span.processing_ms ?? 0);
@@ -92,7 +92,7 @@ export function TraceWaterfallTimeline({
                   aria-pressed={isSelected}
                   onClick={() => onSelectSpan(span)}
                   className={cn(
-                    'grid min-h-11 w-full grid-cols-[15rem_minmax(12rem,1fr)_12rem] items-center gap-3 px-2 py-2.5 text-left transition-colors',
+                    'grid min-h-11 w-full grid-cols-1 gap-2 px-2 py-2.5 text-left transition-colors md:grid-cols-[15rem_minmax(12rem,1fr)_12rem] md:items-center md:gap-3',
                     isSelected ? 'bg-purple-50/60 ring-1 ring-inset ring-operator/30' : 'hover:bg-canvas',
                   )}
                 >
@@ -116,7 +116,7 @@ export function TraceWaterfallTimeline({
                     </p>
                   </div>
 
-                  <div className="flex h-6 items-center rounded bg-slate-100 px-1">
+                  <div className="flex h-6 min-w-0 items-center rounded bg-slate-100 px-1">
                     <div className="flex h-3.5 w-full items-center overflow-hidden rounded-sm">
                       {waitShare > 0 && (
                         <span
@@ -133,7 +133,10 @@ export function TraceWaterfallTimeline({
                     </div>
                   </div>
 
-                  <div className="numeric text-right text-[11px] text-muted">
+                  <div
+                    data-testid="trace-span-duration"
+                    className="numeric flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 text-[11px] text-muted md:block md:text-right"
+                  >
                     <p className="font-semibold text-ink">{totalMs.toLocaleString()} ms total</p>
                     <p>
                       wait {waitMs} ms / run {procMs} ms
