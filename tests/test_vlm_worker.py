@@ -966,7 +966,7 @@ def _fetch_vlm_enrich_trace(traced_engine: Engine, clip_id: str) -> dict:
         row = conn.execute(
             text(
                 "SELECT status, error_message, metadata_json "
-                "FROM trace_events WHERE stage = 'vlm_enrich' AND entity_id = :cid"
+                "FROM pipeline_trace_events WHERE stage = 'vlm_enrich' AND entity_id = :cid"
             ),
             {"cid": clip_id},
         ).one()
@@ -1364,3 +1364,47 @@ def test_phase3_step1_failure_does_not_invoke_step2(traced_engine: Engine) -> No
     assert emitted.vlm_status == "FAILED"
     assert step2_calls["count"] == 0
     assert any(t == _settings().kafka_topic_dlq for t, _k, _v in producer.events)
+
+
+@pytest.mark.parametrize("explanation_enabled", [True, False])
+def test_phase3_main_exit_stack_closes_both_providers(
+    monkeypatch: pytest.MonkeyPatch,
+    explanation_enabled: bool,
+) -> None:
+    worker_mod = import_module("serving.vlm_worker.worker")
+    cfg = _settings(
+        vlm_provider="mock",
+        explanation_llm_provider="mock" if explanation_enabled else "disabled",
+    )
+
+    fake_engine = Mock()
+    fake_store = Mock()
+    step1_provider = Mock(name="step1_provider")
+    step2_provider = Mock(name="step2_provider") if explanation_enabled else None
+    seen_during_run: dict[str, object] = {}
+
+    def _fake_run_forever(self) -> None:
+        seen_during_run["provider"] = self.provider
+        seen_during_run["explanation_provider"] = self.explanation_provider
+        assert step1_provider.close.call_count == 0
+        if step2_provider is not None:
+            assert step2_provider.close.call_count == 0
+
+    monkeypatch.setattr(worker_mod, "get_settings", lambda: cfg)
+    monkeypatch.setattr(worker_mod, "create_db_engine", lambda _cfg: fake_engine)
+    monkeypatch.setattr(worker_mod, "create_s3_client", lambda _cfg, public=False: fake_store)
+    monkeypatch.setattr(worker_mod, "create_vlm_provider", lambda _cfg: step1_provider)
+    monkeypatch.setattr(worker_mod, "create_explanation_provider", lambda _cfg: step2_provider)
+    monkeypatch.setattr(worker_mod.signal, "signal", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(worker_mod.VLMWorker, "run_forever", _fake_run_forever)
+
+    worker_mod.main()
+
+    assert seen_during_run["provider"] is step1_provider
+    assert seen_during_run["explanation_provider"] is step2_provider
+    step1_provider.close.assert_called_once_with()
+    if step2_provider is not None:
+        step2_provider.close.assert_called_once_with()
+    fake_store.close.assert_called_once_with()
+    fake_engine.dispose.assert_called_once_with()
+
