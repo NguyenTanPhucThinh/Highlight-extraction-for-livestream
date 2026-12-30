@@ -92,13 +92,13 @@ export function SessionTracePage() {
           if (signal?.aborted) return;
           setTrace(res);
           setSelectedSpan(prev => {
-            if (entityId.trim()) {
-              const matched = res.spans.find(s => s.entity_id === entityId.trim());
-              if (matched) return matched;
-            }
             if (prev) {
               const stillPresent = res.spans.find(s => s.trace_id === prev.trace_id);
               if (stillPresent) return stillPresent;
+            }
+            if (entityId.trim()) {
+              const matched = res.spans.find(s => s.entity_id === entityId.trim());
+              if (matched) return matched;
             }
             return res.spans[0] ?? null;
           });
@@ -201,6 +201,7 @@ export function SessionTracePage() {
         }}
         onEntityIdChange={val => {
           setEntityId(val);
+          setSelectedSpan(null);
           syncParam('entity_id', val);
         }}
         onStageChange={val => {

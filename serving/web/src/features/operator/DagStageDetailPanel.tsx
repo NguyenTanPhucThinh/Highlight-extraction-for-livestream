@@ -103,12 +103,12 @@ export function DagStageDetailPanel({
             {relatedEdges.map(edge => (
               <span
                 key={`${edge.from}-${edge.to}-${edge.topic}`}
-                className="rounded-lg border border-line bg-canvas px-2.5 py-1 text-xs"
+                className="inline-flex flex-wrap items-center gap-x-1 rounded-lg border border-line bg-canvas px-2.5 py-1 text-xs"
               >
                 <span className="font-mono font-medium text-ink">
                   {edge.from} -&gt; {edge.to}
-                </span>{' '}
-                <span className="font-mono text-muted">[{edge.topic}]</span>:{' '}
+                </span>
+                <span className="font-mono text-muted">[{edge.topic}]:</span>
                 <span className="numeric font-semibold text-ink">
                   {edge.lag === null ? 'lag unavailable' : `${edge.lag} msgs`}
                 </span>

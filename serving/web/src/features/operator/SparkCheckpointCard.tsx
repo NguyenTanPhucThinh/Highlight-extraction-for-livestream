@@ -27,18 +27,18 @@ export function SparkCheckpointCard({ checkpoint }: { checkpoint: SparkCheckpoin
         </p>
       ) : (
         <div className="space-y-3">
-          <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-            <div>
+          <dl className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)]">
+            <div className="min-w-0">
               <dt className="text-xs text-muted">Source Topic</dt>
-              <dd className="font-mono text-xs font-semibold text-ink">{checkpoint.source_topic}</dd>
+              <dd className="min-w-0 break-all font-mono text-xs font-semibold text-ink">{checkpoint.source_topic}</dd>
             </div>
-            <div>
+            <div className="min-w-0">
               <dt className="text-xs text-muted">Latest Batch ID</dt>
               <dd className="numeric text-sm font-semibold text-ink">
                 {checkpoint.latest_batch_id === null ? 'Not committed yet' : `#${checkpoint.latest_batch_id}`}
               </dd>
             </div>
-            <div>
+            <div className="min-w-0">
               <dt className="text-xs text-muted">Estimated Lag</dt>
               <dd className="numeric text-sm font-semibold text-ink">
                 {checkpoint.estimated_lag === null

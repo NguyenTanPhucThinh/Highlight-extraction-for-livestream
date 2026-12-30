@@ -202,9 +202,9 @@ export function ServicesModelsPage() {
               </h2>
               <span className="text-xs text-muted">4 AI model components</span>
             </div>
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[540px] border-collapse text-left text-sm">
-                <thead>
+            <div className="md:overflow-x-auto">
+              <table className="block w-full border-collapse text-left text-sm md:table md:min-w-[540px]">
+                <thead className="hidden md:table-header-group">
                   <tr className="border-b border-line text-xs text-muted">
                     <th className="py-2 pr-3 font-semibold">Component</th>
                     <th className="py-2 pr-3 font-semibold">Model Version</th>
@@ -213,19 +213,38 @@ export function ServicesModelsPage() {
                     <th className="py-2 font-semibold">Probe Latency (ms)</th>
                   </tr>
                 </thead>
-                <tbody>
+                <tbody className="block space-y-3 md:table-row-group md:space-y-0">
                   {modelRows.map(row => (
-                    <tr key={row.component} className="border-b border-line/70 last:border-none">
-                      <td className="py-2.5 pr-3">
+                    <tr
+                      key={row.component}
+                      className="grid grid-cols-2 gap-x-3 gap-y-2.5 rounded-xl border border-line bg-canvas/50 p-3 md:table-row md:rounded-none md:border-x-0 md:border-t-0 md:border-b md:border-line/70 md:bg-transparent md:p-0 md:last:border-none"
+                    >
+                      <td className="col-span-2 block md:table-cell md:py-2.5 md:pr-3">
                         <p className="font-mono text-xs font-semibold text-ink">{row.component}</p>
                         <p className="text-xs text-muted">{row.label}</p>
                       </td>
-                      <td className="numeric py-2.5 pr-3 text-xs font-medium text-ink">{row.version}</td>
-                      <td className="numeric py-2.5 pr-3 text-xs text-muted">{row.mode}</td>
-                      <td className="py-2.5 pr-3">
+                      <td className="numeric block min-w-0 text-xs font-medium text-ink [overflow-wrap:anywhere] md:table-cell md:py-2.5 md:pr-3">
+                        <span className="mb-0.5 block font-sans text-[11px] font-medium text-muted md:hidden">
+                          Model Version
+                        </span>
+                        {row.version}
+                      </td>
+                      <td className="numeric block min-w-0 text-xs text-muted [overflow-wrap:anywhere] md:table-cell md:py-2.5 md:pr-3">
+                        <span className="mb-0.5 block font-sans text-[11px] font-medium text-muted md:hidden">
+                          Runtime / Provider
+                        </span>
+                        {row.mode}
+                      </td>
+                      <td className="block md:table-cell md:py-2.5 md:pr-3">
+                        <span className="mb-0.5 block text-[11px] font-medium text-muted md:hidden">Status</span>
                         <Badge status={row.status} />
                       </td>
-                      <td className="numeric py-2.5 text-xs text-ink">{formatMs(row.latencyMs)}</td>
+                      <td className="numeric block text-xs text-ink md:table-cell md:py-2.5">
+                        <span className="mb-0.5 block font-sans text-[11px] font-medium text-muted md:hidden">
+                          Probe Latency (ms)
+                        </span>
+                        {formatMs(row.latencyMs)}
+                      </td>
                     </tr>
                   ))}
                 </tbody>

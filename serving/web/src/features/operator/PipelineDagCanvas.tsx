@@ -1,4 +1,4 @@
-import { ArrowRight } from 'lucide-react';
+import { ArrowDown, ArrowRight } from 'lucide-react';
 import type { DataflowEdge, DataflowNode } from '../../shared/api/types';
 import { dateLabel } from '../../shared/lib/format';
 import { cn } from '../../shared/lib/utils';
@@ -116,8 +116,8 @@ export function PipelineDagCanvas({
         <span className="text-xs text-muted">Click any stage node to inspect worker IDs, percentiles, and edges</span>
       </div>
 
-      <div className="overflow-x-auto pb-2">
-        <div className="grid min-w-[980px] grid-cols-6 items-center gap-3">
+      <div className="pb-2 md:overflow-x-auto">
+        <div className="grid grid-cols-1 gap-3 md:min-w-[980px] md:grid-cols-6 md:items-center">
           {DAG_COLUMNS.map((col, idx) => (
             <div key={col.join('-')} className="flex flex-col gap-3">
               {col.map(nodeId => {
@@ -133,10 +133,16 @@ export function PipelineDagCanvas({
                 );
               })}
               {idx < DAG_COLUMNS.length - 1 && (
-                <div className="flex items-center justify-end gap-1 text-[11px] text-muted">
-                  <ArrowRight size={13} className="text-operator" aria-hidden="true" />
-                  <span>next stage</span>
-                </div>
+                <>
+                  <div className="hidden items-center justify-end gap-1 text-[11px] text-muted md:flex">
+                    <ArrowRight size={13} className="text-operator" aria-hidden="true" />
+                    <span>next stage</span>
+                  </div>
+                  <div className="flex items-center justify-center gap-1 text-[11px] text-muted md:hidden">
+                    <ArrowDown size={13} className="text-operator" aria-hidden="true" />
+                    <span>next stage</span>
+                  </div>
+                </>
               )}
             </div>
           ))}
@@ -149,15 +155,15 @@ export function PipelineDagCanvas({
           {edges.map(edge => (
             <span
               key={`${edge.from}->${edge.to}:${edge.topic}`}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-canvas px-2.5 py-1 text-xs"
+              className="flex flex-wrap items-center gap-1.5 rounded-lg border border-line bg-canvas px-2.5 py-1.5 text-xs"
             >
               <span className="font-mono text-ink">
                 {edge.from} -&gt; {edge.to}
               </span>
-              <span className="font-mono text-[11px] text-muted">({edge.topic})</span>
+              <span className="font-mono text-[11px] text-muted [overflow-wrap:anywhere]">({edge.topic})</span>
               <span
                 className={cn(
-                  'numeric rounded px-1.5 py-0.5 text-[11px] font-semibold',
+                  'numeric whitespace-nowrap rounded px-1.5 py-0.5 text-[11px] font-semibold',
                   edge.lag !== null && edge.lag > 0 ? 'bg-amber-50 text-amber-900' : 'bg-slate-100 text-muted',
                 )}
               >
