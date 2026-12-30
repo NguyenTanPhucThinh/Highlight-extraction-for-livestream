@@ -13,7 +13,7 @@ The application uses a persistent left navigation sidebar split into two clearly
    - Watched Channels (`/channels`)
    - Livestream Sessions (`/sessions` and `/sessions/:sessionId`)
    - Shorts Library (`/library`)
-   - Downloads & Exports (`/exports`)
+   - Global floating **Download Tray** (`DownloadTray`, bottom-right overlay tracking ZIP builds and direct MP4 downloads; `/exports` and `/downloads` redirect to `/library`)
    - Secondary action button in header/sessions toolbar: **Upload Video** (opens a collapsible drag-and-drop chunked upload drawer/modal; hidden by default so live extraction stays primary).
 2. **`SYSTEM OPERATIONS` (Open-Workspace Operator Mode):** Revealed/highlighted when Operator Mode is toggled on or navigated directly via URL, exposing full technical diagnostics and recovery tools.
    - Operator Overview (`/operator`)
@@ -38,8 +38,8 @@ Bidirectional deep links connect both worlds:
 | `/channels` | **Watched Channels** | Manage monitored TikTok accounts with single or bulk add (`POST /api/v1/channels/bulk`), `high`/`normal`/`low` priority tiers, channel `group_name`, runtime `max_concurrent_recordings` setting, and visible `skip_reason` badges | `ChannelWatchlistTable`, `AddChannelForm`, `BulkChannelModal`, `CollectorConcurrencyControl` |
 | `/sessions` | **Livestream Sessions** | Filterable list of live and uploaded/replay sessions showing plain status, duration, clip counts, stage progress bars, and secondary **Upload Video** trigger | `SessionListTable`, `SessionFilterBar`, `ChunkedUploadDrawer` |
 | `/sessions/:sessionId` | **Session Detail, 5s Timeline & Shorts** | Track stage-by-stage progress (`GET /api/v1/sessions/{id}/progress`), scrub the 5s engagement/score timeline with `seed_frame` and clip overlays, play shorts inline, inspect separated **Product Enrichment** vs **Why This Highlight** explanation cards, approve/reject clips, and retry failed VLM enrichment | `SessionStageProgressBar`, `FiveSecondTimelineBar`, `ShortClipPlayer`, `ClipVlmProductCard`, `HighlightExplanationCard`, `ClipReviewControls` |
-| `/library` | **3-Level Shorts Library** | Drill down through **Level 1 (Channel Folders)** -> **Level 2 (Session Folders)** -> **Level 3 (Shorts Grid)**, or run cross-library search/filters (`q`, `review_status`, `highlight_type`, `min_confidence`, dates) with multi-select **Export Selected (.zip)** | `LibraryBreadcrumb`, `ChannelFolderGrid`, `SessionFolderList`, `CrossLibraryFilterBar`, `LibraryClipGrid`, `ExportSelectionBar` |
-| `/exports` | **Downloads & Exports** | Monitor async zip build progress (`PENDING` -> `BUILDING` -> `READY`), view clip counts, archive size, and TTL expiry, and download `.zip` archives | `ExportJobTable`, `ExportProgressBadge`, `ExportDownloadAction` |
+| `/library` | **Google Drive-Style Shorts Library** | Default `List` table view with `List \| Grid` toggle (`localStorage`), 3-level drill-down (**Channel Folders + Unassigned Uploads** -> **Session Folders** -> **Shorts Files**), cross-library filters, 1-click ZIP/MP4 downloads, options modal, and selection bar | `LibraryBreadcrumb`, `ChannelFolderGrid`, `SessionFolderList`, `CrossLibraryFilterBar`, `LibraryClipGrid`, `LibraryActionBar`, `ExportConfigModal` |
+| Global Overlay | **Floating Download Tray** | Persistent bottom-right Google Drive-style tray tracking async ZIP builds (`PENDING` -> `BUILDING` -> `READY`) via SSE + 1500ms polling, single auto-download on ready, direct MP4 records, retry, collapse, and dismiss | `DownloadTrayProvider`, `DownloadTray` |
 | Drawer / Modal | **Video Upload Drawer** | Secondary collapsible drag-and-drop uploader for `.mp4` video + optional `.jsonl`/`.json` sidecars using resumable chunked MinIO uploads; never exposes server filesystem paths to regular users | `ChunkedUploadDropzone`, `UploadPartProgressList`, `ChannelAttributionSelect` |
 
 ---

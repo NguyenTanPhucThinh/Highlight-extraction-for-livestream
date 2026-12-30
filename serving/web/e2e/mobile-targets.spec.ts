@@ -97,7 +97,7 @@ for (const [layout, width, height, isMobile] of [
 
       await verifyLayout(page);
 
-      for (const routePath of ['/channels', '/sessions', `/sessions/${sessionDetail.session_id}`, '/library', '/exports']) {
+      for (const routePath of ['/channels', '/sessions', `/sessions/${sessionDetail.session_id}`, '/library']) {
         await page.goto(routePath);
         await verifyLayout(page);
       }

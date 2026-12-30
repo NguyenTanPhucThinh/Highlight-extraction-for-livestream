@@ -20,13 +20,27 @@ function reviewLabel(status: ClipReviewStatus): string {
   }
 }
 
-function ClipThumb({ url, alt }: { url: string | null; alt: string }) {
+function ClipThumb({
+  url,
+  alt,
+  compact = false,
+}: {
+  url: string | null;
+  alt: string;
+  compact?: boolean;
+}) {
   const [failed, setFailed] = useState(false);
+  const sizeClass = compact ? 'size-12' : 'size-20';
 
   if (!url || failed) {
     return (
-      <div className="grid size-20 shrink-0 place-items-center rounded-lg border border-line bg-slate-100 text-muted">
-        <Film size={22} aria-hidden="true" />
+      <div
+        className={cn(
+          'grid shrink-0 place-items-center rounded-lg border border-line bg-slate-100 text-muted',
+          sizeClass,
+        )}
+      >
+        <Film size={compact ? 18 : 22} aria-hidden="true" />
       </div>
     );
   }
@@ -36,7 +50,7 @@ function ClipThumb({ url, alt }: { url: string | null; alt: string }) {
       src={apiUrl(url)}
       alt={alt}
       onError={() => setFailed(true)}
-      className="size-20 shrink-0 rounded-lg border border-line object-cover"
+      className={cn('shrink-0 rounded-lg border border-line object-cover', sizeClass)}
     />
   );
 }
@@ -45,20 +59,24 @@ export function LibraryClipGrid({
   clips,
   total,
   pending,
+  viewMode = 'list',
   selectedClipIds,
   busyClipId,
   onToggleSelectClip,
   onPreviewClip,
   onQuickReview,
+  onDirectDownloadClip,
 }: {
   clips: LibraryClipItem[];
   total: number;
   pending: boolean;
+  viewMode?: 'list' | 'grid';
   selectedClipIds: string[];
   busyClipId: string | null;
   onToggleSelectClip: (clipId: string) => void;
   onPreviewClip: (clip: LibraryClipItem) => void;
   onQuickReview: (clip: LibraryClipItem, status: ClipReviewStatus) => void;
+  onDirectDownloadClip: (clip: LibraryClipItem) => void;
 }) {
   if (pending) {
     return (
@@ -77,6 +95,156 @@ export function LibraryClipGrid({
           No shorts matched your current selection or filters.
         </p>
       </Card>
+    );
+  }
+
+  if (viewMode === 'list') {
+    return (
+      <div className="space-y-3">
+        <p className="text-xs font-medium text-muted">
+          Showing {clips.length} of {total} shorts
+        </p>
+
+        <div
+          data-testid="library-clip-list"
+          className="overflow-hidden rounded-xl border border-line bg-surface shadow-xs"
+        >
+          <table className="w-full text-left text-sm">
+            <thead className="hidden border-b border-line bg-canvas/80 text-xs font-semibold uppercase tracking-wide text-muted md:table-header-group">
+              <tr>
+                <th className="w-12 px-2 py-3 text-center">
+                  <span className="sr-only">Select</span>
+                </th>
+                <th className="px-3 py-3">Name</th>
+                <th className="px-3 py-3">Duration</th>
+                <th className="px-3 py-3">Confidence</th>
+                <th className="px-3 py-3">Status</th>
+                <th className="px-4 py-3 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="block divide-y divide-line md:table-row-group">
+              {clips.map(clip => {
+                const tier = confidenceTier(clip.confidence);
+                const pct = Math.round(clip.confidence * 100);
+                const checked = selectedClipIds.includes(clip.clip_id);
+                const isApproved = clip.review_status === 'APPROVED';
+                const isRejected = clip.review_status === 'REJECTED';
+                const productTitle = clip.product?.product_name || `Highlight #${clip.rank}`;
+
+                return (
+                  <tr
+                    key={clip.clip_id}
+                    data-testid="library-clip-row"
+                    className="block px-3.5 py-3 transition-colors hover:bg-slate-50/80 md:table-row md:p-0"
+                  >
+                    <td className="inline-block align-middle md:table-cell md:px-2 md:py-2.5 md:text-center">
+                      {clip.cut_status === 'READY' ? (
+                        <label className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-md hover:bg-slate-100">
+                          <input
+                            type="checkbox"
+                            className="size-4 accent-accent"
+                            aria-label={`Select ${productTitle} for ZIP export`}
+                            checked={checked}
+                            onChange={() => onToggleSelectClip(clip.clip_id)}
+                          />
+                        </label>
+                      ) : (
+                        <span className="inline-block min-w-11 text-center text-xs text-muted">-</span>
+                      )}
+                    </td>
+
+                    <td className="block min-w-0 align-middle md:table-cell md:px-3 md:py-2.5">
+                      <div className="flex min-w-0 items-center gap-3">
+                        <ClipThumb url={clip.product?.image_url ?? null} alt={productTitle} compact />
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className="shrink-0 text-xs font-semibold text-muted">#{clip.rank}</span>
+                            <p className="truncate font-semibold text-ink [overflow-wrap:anywhere]">
+                              {productTitle}
+                            </p>
+                          </div>
+                          {clip.explanation?.summary && (
+                            <p className="line-clamp-1 text-xs text-muted [overflow-wrap:anywhere]">
+                              {clip.explanation.summary}
+                            </p>
+                          )}
+                          <p className="numeric text-xs text-muted">
+                            {timeRange(clip.start_sec, clip.end_sec)}
+                            {clip.product?.price_text ? ` · ${clip.product.price_text}` : ''}
+                          </p>
+                        </div>
+                      </div>
+                    </td>
+
+                    <td className="mt-1.5 inline-block pr-3 align-middle text-xs text-muted md:mt-0 md:table-cell md:px-3 md:py-2.5 md:text-sm">
+                      <span className="numeric">{durationLabel(clip.duration_sec)}</span>
+                    </td>
+
+                    <td className="mt-1.5 inline-block pr-3 align-middle md:mt-0 md:table-cell md:px-3 md:py-2.5">
+                      <Badge status={tier.status} label={`${tier.label} · ${pct}%`} />
+                    </td>
+
+                    <td className="mt-1.5 block align-middle md:mt-0 md:table-cell md:px-3 md:py-2.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge status={clip.review_status} label={reviewLabel(clip.review_status)} />
+                        <Badge status={clip.vlm_status} label={`AI ${clip.vlm_status.toLowerCase()}`} />
+                      </div>
+                    </td>
+
+                    <td className="mt-2 block align-middle md:mt-0 md:table-cell md:px-4 md:py-2.5 md:text-right">
+                      <div className="flex flex-wrap items-center justify-end gap-1">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          className="min-h-11 px-3"
+                          onClick={() => onPreviewClip(clip)}
+                        >
+                          <Eye size={14} aria-hidden="true" />
+                          Preview
+                        </Button>
+                        <Button
+                          type="button"
+                          variant={isApproved ? 'primary' : 'outline'}
+                          disabled={busyClipId === clip.clip_id}
+                          aria-label={`Approve ${productTitle}`}
+                          aria-pressed={isApproved}
+                          className={cn('min-h-11 min-w-11 px-2.5', isApproved && 'bg-ready hover:bg-green-700')}
+                          onClick={() => onQuickReview(clip, isApproved ? 'UNREVIEWED' : 'APPROVED')}
+                        >
+                          <Check size={14} aria-hidden="true" />
+                        </Button>
+                        <Button
+                          type="button"
+                          variant={isRejected ? 'danger' : 'outline'}
+                          disabled={busyClipId === clip.clip_id}
+                          aria-label={`Reject ${productTitle}`}
+                          aria-pressed={isRejected}
+                          className={cn('min-h-11 min-w-11 px-2.5', isRejected && 'bg-failed text-white hover:bg-red-700')}
+                          onClick={() => onQuickReview(clip, isRejected ? 'UNREVIEWED' : 'REJECTED')}
+                        >
+                          <X size={14} aria-hidden="true" />
+                        </Button>
+                        {clip.cut_status === 'READY' && clip.download_url && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            aria-label={`Download ${productTitle} MP4`}
+                            title="Download MP4"
+                            className="min-h-11 min-w-11 px-2.5"
+                            onClick={() => onDirectDownloadClip(clip)}
+                          >
+                            <Download size={15} aria-hidden="true" />
+                          </Button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
     );
   }
 
@@ -153,10 +321,14 @@ export function LibraryClipGrid({
                     Preview
                   </Button>
                   {clip.cut_status === 'READY' && clip.download_url && (
-                    <Button asChild variant="ghost" className="px-2.5">
-                      <a href={apiUrl(clip.download_url)} aria-label={`Download ${productTitle} MP4`}>
-                        <Download size={15} aria-hidden="true" />
-                      </a>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      aria-label={`Download ${productTitle} MP4`}
+                      className="min-h-11 min-w-11 px-2.5"
+                      onClick={() => onDirectDownloadClip(clip)}
+                    >
+                      <Download size={15} aria-hidden="true" />
                     </Button>
                   )}
                 </div>
@@ -168,7 +340,7 @@ export function LibraryClipGrid({
                     disabled={busyClipId === clip.clip_id}
                     aria-label={`Approve ${productTitle}`}
                     aria-pressed={isApproved}
-                    className={cn('px-2.5', isApproved && 'bg-ready hover:bg-green-700')}
+                    className={cn('min-h-11 min-w-11 px-2.5', isApproved && 'bg-ready hover:bg-green-700')}
                     onClick={() => onQuickReview(clip, isApproved ? 'UNREVIEWED' : 'APPROVED')}
                   >
                     <Check size={14} aria-hidden="true" />
@@ -179,7 +351,7 @@ export function LibraryClipGrid({
                     disabled={busyClipId === clip.clip_id}
                     aria-label={`Reject ${productTitle}`}
                     aria-pressed={isRejected}
-                    className={cn('px-2.5', isRejected && 'bg-failed text-white hover:bg-red-700')}
+                    className={cn('min-h-11 min-w-11 px-2.5', isRejected && 'bg-failed text-white hover:bg-red-700')}
                     onClick={() => onQuickReview(clip, isRejected ? 'UNREVIEWED' : 'REJECTED')}
                   >
                     <X size={14} aria-hidden="true" />

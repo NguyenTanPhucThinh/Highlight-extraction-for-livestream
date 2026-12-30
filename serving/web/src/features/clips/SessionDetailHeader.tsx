@@ -16,12 +16,12 @@ function formatMetric(value: number | null | undefined): string {
 export function SessionDetailHeader({
   session,
   engagement,
-  onOpenSessionExport,
+  onDownloadSessionZip,
   onReload,
 }: {
   session: SessionDetail;
   engagement?: SessionEngagementSummary | null;
-  onOpenSessionExport: () => void;
+  onDownloadSessionZip: () => void;
   onReload: () => void;
 }) {
   const navigate = useNavigate();
@@ -87,7 +87,7 @@ export function SessionDetailHeader({
               Inspect in Operator Trace
             </Link>
           </Button>
-          <Button type="button" variant="outline" onClick={onOpenSessionExport}>
+          <Button type="button" variant="outline" onClick={onDownloadSessionZip}>
             <Archive size={15} aria-hidden="true" />
             Download Session ZIP
           </Button>

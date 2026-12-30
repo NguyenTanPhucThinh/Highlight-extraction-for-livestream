@@ -2,6 +2,7 @@ import { useCallback, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import type { ExportScope } from '../../shared/api/types';
 import { Button } from '../../shared/ui/button';
+import { useDownloadTray } from '../exports/DownloadTrayContext';
 import { ExportConfigModal } from '../exports/ExportConfigModal';
 import type {
   ClipCutSseEvent,
@@ -61,6 +62,7 @@ function SessionDetailView({
   clipCutEvents: ClipCutSseEvent[];
   clipReviewedEvents: ClipReviewedSseEvent[];
 }) {
+  const { startZipDownload } = useDownloadTray();
   const { session, progress, error, reload, updateClipReview, retryClipVlm } = useSessionDetail(
     sessionId,
     revision,
@@ -94,6 +96,12 @@ function SessionDetailView({
 
   const activeSeedId = selectedSeedId ?? highlight?.source_seed_id ?? session?.seeds[0]?.seed_id;
 
+  const sessionLabel = session
+    ? session.unique_id
+      ? `@${session.unique_id} session`
+      : session.room_title || 'Session archive'
+    : 'Session archive';
+
   return (
     <div className="page-stack" data-testid="session-detail-view" data-revision={revision}>
       {error && (
@@ -111,7 +119,17 @@ function SessionDetailView({
           <SessionDetailHeader
             session={session}
             engagement={progress?.engagement_summary ?? null}
-            onOpenSessionExport={() => setExportModal({ open: true, scope: 'session' })}
+            onDownloadSessionZip={() =>
+              void startZipDownload(
+                {
+                  scope: 'session',
+                  session_id: session.session_id,
+                  include_rejected: false,
+                  include_thumbnails: false,
+                },
+                sessionLabel,
+              )
+            }
             onReload={reload}
           />
 

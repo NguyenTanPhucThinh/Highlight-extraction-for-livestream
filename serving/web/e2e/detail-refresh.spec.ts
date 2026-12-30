@@ -428,10 +428,9 @@ test('Phase 5 session detail shows stage progress, separated cards, evidence see
   await page.getByTestId('retry-vlm-btn').click();
   expect(retriedVlm).toBe(true);
 
-  // Session ZIP modal
+  // Session ZIP button enqueues directly into DownloadTray
   await page.getByRole('button', { name: 'Download Session ZIP' }).click();
-  const exportModal = page.getByTestId('export-config-modal');
-  await expect(exportModal.getByLabel(/Include rejected shorts/i)).not.toBeChecked();
-  await exportModal.getByRole('button', { name: 'Start ZIP Export' }).click();
-  await expect(exportModal.getByRole('link', { name: /Go to Downloads/i })).toHaveAttribute('href', '/exports');
+  const tray = page.getByTestId('download-tray');
+  await expect(tray).toBeVisible();
+  await expect(tray).toContainText('@shop_live session');
 });

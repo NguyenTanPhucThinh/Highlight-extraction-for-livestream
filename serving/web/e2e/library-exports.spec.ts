@@ -1,8 +1,8 @@
 import { expect, test } from '@playwright/test';
 import { exportJobs, health, libraryChannels, libraryClips, librarySessions } from '../src/test/fixtures';
-import { captureScreenshot, mockClipMedia, verifyLayout } from './helpers';
+import { captureScreenshot, mockClipMedia, verifyLayout, verifyTouchTarget } from './helpers';
 
-test('3-level Shorts Library drill-down, cross-library filters, inline preview, export bar, and Downloads queue', async ({
+test('Google Drive Shorts Library, List|Grid toggle, Unassigned ZIP, and Floating DownloadTray', async ({
   page,
 }) => {
   const channelsWithUnassigned = [
@@ -22,32 +22,8 @@ test('3-level Shorts Library drill-down, cross-library filters, inline preview, 
     },
   ];
 
-  let jobs = [
-    exportJobs[0],
-    {
-      ...exportJobs[0],
-      job_id: 'f1234567-89ab-4cde-8012-112233445577',
-      scope: 'selected' as const,
-      status: 'BUILDING' as const,
-      total_clips: 4,
-      processed_clips: 2,
-      file_size_bytes: null,
-      include_thumbnails: false,
-      include_rejected: true,
-      download_url: null,
-    },
-    {
-      ...exportJobs[0],
-      job_id: 'a1234567-89ab-4cde-8012-112233445588',
-      scope: 'channel' as const,
-      status: 'FAILED' as const,
-      total_clips: 3,
-      processed_clips: 1,
-      file_size_bytes: null,
-      download_url: null,
-      error_message: 'MinIO archive upload failed.',
-    },
-  ];
+  const createdJobs: Record<string, { polls: number; payload: Record<string, unknown> }> = {};
+  let jobCounter = 0;
 
   await page.route('**/api/v1/health', route => route.fulfill({ json: health }));
   await page.route('**/api/v1/sessions/stream', route => route.fulfill({ status: 204 }));
@@ -69,86 +45,171 @@ test('3-level Shorts Library drill-down, cross-library filters, inline preview, 
       },
     });
   });
+
   await page.route('**/api/v1/exports', async route => {
     if (route.request().method() === 'POST') {
-      const created = {
-        ...exportJobs[0],
-        job_id: 'new-export-job-1',
-        scope: 'selected' as const,
-        status: 'PENDING' as const,
-        total_clips: 1,
-        processed_clips: 0,
-        download_url: null,
-      };
-      jobs = [created, ...jobs];
-      await route.fulfill({ status: 202, json: created });
+      const payload = route.request().postDataJSON() as Record<string, unknown>;
+      jobCounter += 1;
+      const jobId = `e2e-export-${jobCounter}`;
+      createdJobs[jobId] = { polls: 0, payload };
+      await route.fulfill({
+        status: 202,
+        json: {
+          ...exportJobs[0],
+          job_id: jobId,
+          scope: payload.scope ?? 'channel',
+          status: 'BUILDING',
+          total_clips: 4,
+          processed_clips: 2,
+          file_size_bytes: null,
+          download_url: null,
+        },
+      });
       return;
     }
-    await route.fulfill({ json: jobs });
+    await route.fulfill({ json: [] });
   });
+
+  await page.route('**/api/v1/exports/*/download', route =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/zip',
+      headers: { 'Content-Disposition': 'attachment; filename="highlights.zip"' },
+      body: Buffer.from('PK\x05\x06' + '\x00'.repeat(18)),
+    }),
+  );
+
   await page.route('**/api/v1/exports/*', async route => {
-    const id = route.request().url().split('/').at(-1)!;
-    if (route.request().method() === 'DELETE') {
-      jobs = jobs.filter(job => job.job_id !== id);
-      await route.fulfill({ json: { job_id: id, deleted: true } });
+    const url = route.request().url();
+    if (url.endsWith('/download')) return;
+    const id = url.split('/').at(-1)!;
+    const entry = createdJobs[id];
+    if (!entry) {
+      await route.fulfill({ status: 404, json: { detail: 'Not found' } });
+      return;
     }
+    entry.polls += 1;
+    if (entry.polls >= 2) {
+      await route.fulfill({
+        json: {
+          ...exportJobs[0],
+          job_id: id,
+          scope: entry.payload.scope ?? 'channel',
+          status: 'READY',
+          total_clips: 4,
+          processed_clips: 4,
+          file_size_bytes: 560_000,
+          download_url: `/api/v1/exports/${id}/download`,
+        },
+      });
+      return;
+    }
+    await route.fulfill({
+      json: {
+        ...exportJobs[0],
+        job_id: id,
+        scope: entry.payload.scope ?? 'channel',
+        status: 'BUILDING',
+        total_clips: 4,
+        processed_clips: 3,
+        file_size_bytes: null,
+        download_url: null,
+      },
+    });
   });
+
+  await page.route(`**/api/v1/clips/${libraryClips[0].clip_id}/download`, route =>
+    route.fulfill({
+      status: 200,
+      contentType: 'video/mp4',
+      headers: { 'Content-Disposition': 'attachment; filename="short.mp4"' },
+      body: Buffer.from([0]),
+    }),
+  );
 
   await mockClipMedia(page, [libraryClips[0].stream_url!]);
 
-  // 1. Level 1: Channel Folders
+  // 1. Level 1: Drive Table List View (default)
   await page.goto('/library');
-  const channelGrid = page.getByTestId('library-channel-grid');
-  await expect(channelGrid).toContainText('Main Shop Live');
-  await expect(channelGrid).toContainText('Unassigned Uploads');
+  const channelList = page.getByTestId('library-channel-list');
+  await expect(channelList).toContainText('Main Shop Live');
+  await expect(channelList).toContainText('Unassigned Uploads');
+  await captureScreenshot(page, 'drive-library-channels-desktop.png');
+
+  // 1-click Unassigned Uploads ZIP download without drilling into Level 2
+  const unassignedReq = page.waitForRequest(
+    req => req.url().endsWith('/api/v1/exports') && req.method() === 'POST',
+  );
+  await channelList.getByRole('button', { name: 'Download Unassigned Uploads ZIP' }).click();
+  const reqBody = (await unassignedReq).postDataJSON() as Record<string, unknown>;
+  expect(reqBody).toEqual({
+    scope: 'channel',
+    channel_id: 'unassigned',
+    include_rejected: false,
+    include_thumbnails: false,
+  });
+
+  const tray = page.getByTestId('download-tray');
+  await expect(tray).toBeVisible();
+  await expect(tray).toContainText('Unassigned Uploads');
+  await expect(tray).toContainText('Zipping 2 of 4 clips...');
 
   // 2. Level 2: Sessions inside Main Shop Live
   await page.getByTestId(`channel-folder-${libraryChannels[0].channel_id}`).click();
   const sessionList = page.getByTestId('library-session-list');
   await expect(sessionList).toContainText('Flash sale cotton tees');
-  await expect(page.getByTestId('library-export-bar')).toContainText('Export Channel (.zip)');
+  await expect(page.getByTestId('library-export-bar')).toContainText('Download Channel (.zip)');
+  await captureScreenshot(page, 'drive-library-sessions-desktop.png');
 
-  // 3. Level 3: Shorts Grid + Screenshot + Preview Modal + Quick Review + Export Selected
-  await sessionList.getByRole('button', { name: /Open Shorts/i }).click();
-  const clipGrid = page.getByTestId('library-clip-grid');
-  await expect(clipGrid).toContainText('Ao thun cotton form rong');
+  // 3. Level 3: Shorts Drive Table + Floating Tray Expanded Screenshot
+  await sessionList.getByTestId(`session-folder-${librarySessions[0].session_id}`).click();
+  const clipList = page.getByTestId('library-clip-list');
+  await expect(clipList).toContainText('Ao thun cotton form rong');
 
-  await captureScreenshot(page, 'library-desktop.png');
+  // Direct MP4 download records in DownloadTray
+  await clipList.getByRole('button', { name: 'Download Ao thun cotton form rong MP4' }).click();
+  await expect(tray).toContainText('Ao thun cotton form rong.mp4');
+  await captureScreenshot(page, 'drive-library-clips-with-tray-desktop.png', { fullPage: false });
+
+  // Wait for ZIP polling completion -> Ready - Downloaded
+  await expect(tray).toContainText('Ready - Downloaded', { timeout: 6000 });
+
+  // Collapse, expand, and close tray
+  await tray.getByRole('button', { name: 'Collapse downloads' }).click();
+  await expect(tray.getByTestId('download-tray-item')).toHaveCount(0);
+  await tray.getByRole('button', { name: 'Expand downloads' }).click();
+  await expect(tray.getByTestId('download-tray-item')).toHaveCount(2);
+
+  // 4. Toggle Grid View + localStorage persistence
+  const viewToggle = page.getByTestId('library-view-toggle');
+  await viewToggle.getByRole('button', { name: 'Grid' }).click();
+  await expect(page.getByTestId('library-clip-grid')).toBeVisible();
+  await captureScreenshot(page, 'drive-library-grid-desktop.png');
+
+  // 5. Mobile viewport 390x844 layout & touch targets + tray fitting cleanly
   await page.setViewportSize({ width: 390, height: 844 });
-  await captureScreenshot(page, 'library-mobile.png');
-  const filterToggle = page.getByTestId('cross-library-filter-bar').getByRole('button', { name: /Filters/i });
-  await expect(filterToggle).toBeVisible();
-  await expect(filterToggle).toHaveAttribute('aria-expanded', 'false');
-  const breadcrumbRect = await page.getByRole('navigation', { name: 'Library breadcrumb' }).boundingBox();
-  const exportBarRect = await page.getByTestId('library-export-bar').boundingBox();
-  expect(breadcrumbRect, 'Library breadcrumb boundingBox should exist on mobile').not.toBeNull();
-  expect(exportBarRect, 'library-export-bar boundingBox should exist on mobile').not.toBeNull();
-  expect(
-    breadcrumbRect!.y + breadcrumbRect!.height <= exportBarRect!.y ||
-      exportBarRect!.y + exportBarRect!.height <= breadcrumbRect!.y,
-    'Library breadcrumb and library-export-bar must not overlap on 390x844',
-  ).toBe(true);
+  await viewToggle.getByRole('button', { name: 'List' }).click();
+  await expect(page.getByTestId('library-clip-list')).toBeVisible();
+  await verifyLayout(page);
+  await verifyTouchTarget(
+    clipList.getByRole('button', { name: 'Download Ao thun cotton form rong MP4' }),
+    'Mobile MP4 download button',
+  );
+  const trayBox = await tray.boundingBox();
+  expect(trayBox).not.toBeNull();
+  expect(trayBox!.x + trayBox!.width).toBeLessThanOrEqual(390);
+  await captureScreenshot(page, 'drive-library-mobile.png', { fullPage: false });
   await page.setViewportSize({ width: 1440, height: 900 });
 
-  await clipGrid.getByRole('button', { name: 'Preview' }).click();
+  // Preview Modal & Redirect check (/exports & /downloads -> /library)
+  await clipList.getByRole('button', { name: 'Preview' }).click();
   const previewModal = page.getByTestId('clip-preview-modal');
   await expect(previewModal.getByTestId('preview-modal-video')).toBeVisible();
   await previewModal.getByRole('button', { name: 'Close' }).click();
 
-  await clipGrid.getByRole('checkbox', { name: /Select Ao thun cotton form rong/i }).check();
-  await page.getByTestId('library-export-bar').getByRole('button', { name: 'Export Selected (.zip)' }).click();
-  const exportModal = page.getByTestId('export-config-modal');
-  await expect(exportModal.getByLabel(/Include rejected shorts/i)).not.toBeChecked();
-  await exportModal.getByRole('button', { name: 'Start ZIP Export' }).click();
-  await exportModal.getByRole('link', { name: /Go to Downloads/i }).click();
-
-  // 4. Downloads (/exports)
-  await expect(page).toHaveURL(/\/exports$/);
-  const exportsList = page.getByTestId('exports-list');
-  await expect(exportsList).toContainText('Building ZIP');
-  await expect(exportsList).toContainText('Ready');
-  await exportsList.getByText('View error details').click();
-  await expect(exportsList).toContainText('MinIO archive upload failed.');
-  await exportsList.getByRole('button', { name: 'Delete export a1234567-89ab-4cde-8012-112233445588' }).click();
+  await page.goto('/exports');
+  await expect(page).toHaveURL(/\/library$/);
+  await page.goto('/downloads');
+  await expect(page).toHaveURL(/\/library$/);
   await verifyLayout(page);
 });

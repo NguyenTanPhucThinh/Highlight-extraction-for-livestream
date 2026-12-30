@@ -376,8 +376,8 @@ test('sidebar navigation, Operator Mode persistence, Live Overview, Channels, Se
   await verifyLayout(page);
 
   await page.goto('/downloads');
-  await expect(page).toHaveURL(/\/exports$/);
-  await expect(page.getByTestId('exports-list')).toBeVisible();
+  await expect(page).toHaveURL(/\/library$/);
+  await expect(page.getByTestId('library-explorer')).toBeVisible();
 
   // Turn Operator Mode back off for clean user screenshots
   await page.getByTestId('operator-mode-toggle').click();

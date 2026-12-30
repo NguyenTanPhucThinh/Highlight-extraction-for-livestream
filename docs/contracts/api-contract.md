@@ -246,6 +246,8 @@ Response (`200 OK`):
 ### 4.1. `POST /api/v1/exports`
 Creates an `export_jobs` row (`status='PENDING'`) and starts background zip assembly into MinIO `exports/<job_id>.zip` with a 24-hour TTL (`EXPORT_ZIP_TTL_HOURS`).
 `include_rejected` defaults strictly to `false` per ADR-012.
+When `scope` is `"channel"`, `channel_id` accepts either a channel `UUID` or `"unassigned"` (to package clips from sessions where `channel_id IS NULL` under `unassigned/<session_folder>/`).
+The web workspace enqueues exports directly from the Shorts Library or Session Detail into the global floating `DownloadTray`, which tracks SSE and polling updates until the archive auto-downloads.
 ```json
 {
   "scope": "session",

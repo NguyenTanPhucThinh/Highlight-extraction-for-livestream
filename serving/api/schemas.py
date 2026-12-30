@@ -646,7 +646,7 @@ class ExportCreateRequest(BaseModel):
 
     scope: ExportScope
     session_id: UUID | None = None
-    channel_id: UUID | None = None
+    channel_id: UUID | Literal["unassigned"] | None = None
     clip_ids: list[UUID] = Field(default_factory=list)
     filter: ExportFilter | None = None
     include_thumbnails: bool = False
