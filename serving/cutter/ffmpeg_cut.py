@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
-from shutil import rmtree
+from shutil import copyfileobj, rmtree
 from tempfile import TemporaryDirectory
 from time import perf_counter, time
 from typing import Literal, Protocol
@@ -18,6 +18,7 @@ from serving.common.storage import validate_uuid_str
 
 CutMode = Literal["stream_copy", "accurate_reencode"]
 DEFAULT_MAX_KEYFRAME_SNAP_SEC: float = 3.5
+DEFAULT_MAX_AV_SYNC_DRIFT_SEC: float = 0.05
 
 
 class CutterError(ValueError):
@@ -68,6 +69,11 @@ class ClipProbeResult:
     start_time_sec: float
     has_video: bool
     has_audio: bool
+    video_start_sec: float = 0.0
+    video_duration_sec: float = 0.0
+    audio_start_sec: float | None = None
+    audio_duration_sec: float | None = None
+    av_sync_drift_sec: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -83,6 +89,7 @@ class CutResult:
     cut_latency_ms: int
     keyframe_drift_sec: float
     retry_count: int = 0
+    av_sync_drift_sec: float = 0.0
 
 
 def clamp_interval(
@@ -116,20 +123,39 @@ def _validate_local_bounds(local_start_sec: float, local_end_sec: float) -> None
         raise ValueError("local clip bounds must be finite, non-negative, and ordered")
 
 
+def _validate_segment_path(path: Path) -> str:
+    resolved = str(path.resolve())
+    if any(ord(ch) < 32 for ch in resolved):
+        raise CutterError("segment path contains invalid control characters")
+    return resolved
+
+
 def write_concat_manifest(segment_paths: Sequence[Path], manifest_path: Path) -> Path:
     """Write an FFmpeg concat demuxer manifest with safe single-quote escaping."""
     if not segment_paths:
         raise CutterError("at least one segment path is required for concat manifest")
     lines: list[str] = []
     for path in segment_paths:
-        resolved = str(path.resolve())
-        if any(ord(ch) < 32 for ch in resolved):
-            raise CutterError("segment path contains invalid control characters")
+        resolved = _validate_segment_path(path)
         escaped = resolved.replace("'", "'\\''")
         lines.append(f"file '{escaped}'\n")
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_path.write_text("".join(lines), encoding="utf-8")
     return manifest_path
+
+
+def join_mpegts_segments(segment_paths: Sequence[Path], output_ts_path: Path) -> Path:
+    """Concatenate rolling MPEG-TS segments bytewise to preserve continuous TS timestamps."""
+    if not segment_paths:
+        raise CutterError("at least one segment path is required for MPEG-TS join")
+    for path in segment_paths:
+        _validate_segment_path(path)
+    output_ts_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_ts_path.open("wb") as out_fh:
+        for path in segment_paths:
+            with path.open("rb") as in_fh:
+                copyfileobj(in_fh, out_fh, 1024 * 1024)
+    return output_ts_path
 
 
 def build_concat_stream_copy_command(
@@ -159,8 +185,44 @@ def build_concat_reencode_command(
     _validate_local_bounds(local_start_sec, local_end_sec)
     return [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror", "-y",
-        "-f", "concat", "-safe", "0", "-i", str(concat_list_path),
+        "-fflags", "+genpts", "-f", "concat", "-safe", "0", "-i", str(concat_list_path),
         "-ss", f"{local_start_sec:.6f}", "-to", f"{local_end_sec:.6f}",
+        "-fps_mode", "cfr",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac",
+        "-movflags", "+faststart", str(output_path),
+    ]
+
+
+def build_mpegts_stream_copy_command(
+    input_ts_path: Path,
+    output_path: Path,
+    local_start_sec: float,
+    local_end_sec: float,
+) -> list[str]:
+    """Build the zero-edit continuous MPEG-TS stream-copy FFmpeg command."""
+    _validate_local_bounds(local_start_sec, local_end_sec)
+    return [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-fflags", "+genpts", "-f", "mpegts", "-i", str(input_ts_path),
+        "-ss", f"{local_start_sec:.6f}", "-to", f"{local_end_sec:.6f}",
+        "-c", "copy", "-avoid_negative_ts", "make_zero",
+        "-movflags", "+faststart", str(output_path),
+    ]
+
+
+def build_mpegts_reencode_command(
+    input_ts_path: Path,
+    output_path: Path,
+    local_start_sec: float,
+    local_end_sec: float,
+) -> list[str]:
+    """Build the filter-free continuous MPEG-TS re-encode command preserving CFR A/V sync."""
+    _validate_local_bounds(local_start_sec, local_end_sec)
+    return [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-fflags", "+genpts", "-f", "mpegts", "-i", str(input_ts_path),
+        "-ss", f"{local_start_sec:.6f}", "-to", f"{local_end_sec:.6f}",
+        "-fps_mode", "cfr",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac",
         "-movflags", "+faststart", str(output_path),
     ]
@@ -196,7 +258,7 @@ def _run_command(
     return _run_command_counted(command, operation, timeout, retries, error_type)[0]
 
 
-def _probe_clip(clip_path: Path, policy: CutSubprocessPolicy) -> tuple[ClipProbeResult, float, float]:
+def _probe_clip(clip_path: Path, policy: CutSubprocessPolicy) -> ClipProbeResult:
     output = _run_command(
         [
             "ffprobe", "-v", "error", "-show_entries",
@@ -222,19 +284,64 @@ def _probe_clip(clip_path: Path, policy: CutSubprocessPolicy) -> tuple[ClipProbe
         )
         video_start = float(video.get("start_time", 0.0))
         video_duration = float(video["duration"])
-        has_audio = any(stream.get("codec_type") == "audio" for stream in streams)
+        audio = next((stream for stream in streams if stream.get("codec_type") == "audio"), None)
+        if audio is not None:
+            has_audio = True
+            audio_start: float | None = float(audio.get("start_time", 0.0))
+            audio_duration: float | None = float(audio["duration"])
+        else:
+            has_audio = False
+            audio_start = None
+            audio_duration = None
     except (ValueError, KeyError, TypeError, AttributeError, StopIteration):
         raise MediaProbeError("ffprobe did not return valid clip metadata") from None
     if not all(isfinite(value) for value in (duration, start, video_start, video_duration)) or min(
         duration, video_duration,
     ) <= 0:
         raise MediaProbeError("clip has no playable video or valid duration")
-    return ClipProbeResult(duration, start, True, has_audio), video_start, video_duration
+    if has_audio:
+        assert audio_start is not None and audio_duration is not None
+        if not isfinite(audio_start) or not isfinite(audio_duration) or audio_duration <= 0:
+            raise MediaProbeError("clip audio stream has no valid duration")
+        av_sync_drift = abs(video_start - audio_start)
+    else:
+        av_sync_drift = 0.0
+    return ClipProbeResult(
+        duration_sec=duration,
+        start_time_sec=start,
+        has_video=True,
+        has_audio=has_audio,
+        video_start_sec=video_start,
+        video_duration_sec=video_duration,
+        audio_start_sec=audio_start,
+        audio_duration_sec=audio_duration,
+        av_sync_drift_sec=av_sync_drift,
+    )
 
 
 def probe_clip(clip_path: Path, policy: CutSubprocessPolicy = DEFAULT_CUT_POLICY) -> ClipProbeResult:
     """Read timing and confirm that the output has a non-empty playable video stream."""
-    return _probe_clip(clip_path, policy)[0]
+    return _probe_clip(clip_path, policy)
+
+
+def _validate_av_sync(
+    probe: ClipProbeResult,
+    mode_label: str,
+    max_av_sync_drift_sec: float,
+    duration_sync_tolerance: float,
+) -> None:
+    if probe.av_sync_drift_sec > max_av_sync_drift_sec:
+        raise MediaProbeError(
+            f"{mode_label} A/V sync drift {probe.av_sync_drift_sec:.3f}s exceeds limit "
+            f"{max_av_sync_drift_sec:.3f}s"
+        )
+    if probe.has_audio and probe.audio_duration_sec is not None:
+        duration_mismatch = abs(probe.video_duration_sec - probe.audio_duration_sec)
+        if duration_mismatch > duration_sync_tolerance:
+            raise MediaProbeError(
+                f"{mode_label} A/V duration mismatch {duration_mismatch:.3f}s exceeds limit "
+                f"{duration_sync_tolerance:.3f}s"
+            )
 
 
 def cut_clip_from_segments(
@@ -245,6 +352,7 @@ def cut_clip_from_segments(
     *,
     mode: CutMode = "stream_copy",
     max_keyframe_snap_sec: float = DEFAULT_MAX_KEYFRAME_SNAP_SEC,
+    max_av_sync_drift_sec: float = DEFAULT_MAX_AV_SYNC_DRIFT_SEC,
     allow_fallback: bool = True,
     policy: CutSubprocessPolicy = DEFAULT_CUT_POLICY,
 ) -> CutResult:
@@ -253,8 +361,10 @@ def cut_clip_from_segments(
         raise CutterError("at least one covering segment is required")
     if not isfinite(start_sec) or not isfinite(end_sec) or not 0.0 <= start_sec < end_sec:
         raise CutterError("clip bounds must be finite, non-negative, and ordered")
-    if not isfinite(max_keyframe_snap_sec) or max_keyframe_snap_sec < 0.0:
+    if isinstance(max_keyframe_snap_sec, bool) or not isfinite(max_keyframe_snap_sec) or max_keyframe_snap_sec < 0.0:
         raise ValueError("keyframe tolerance must be finite and non-negative")
+    if isinstance(max_av_sync_drift_sec, bool) or not isfinite(max_av_sync_drift_sec) or max_av_sync_drift_sec < 0.0:
+        raise ValueError("A/V sync drift tolerance must be finite and non-negative")
 
     ordered = sorted(segments, key=lambda seg: seg.segment_index)
     for seg in ordered:
@@ -265,27 +375,31 @@ def cut_clip_from_segments(
     requested_duration = end_sec - start_sec
     local_start = max(0.0, start_sec - first_seg_start_sec)
     local_end = local_start + requested_duration
+    duration_sync_tolerance = max(0.15, max_av_sync_drift_sec)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     started = perf_counter()
 
     with TemporaryDirectory(dir=output_path.parent) as scratch:
         scratch_dir = Path(scratch)
-        manifest_path = write_concat_manifest([seg.local_path for seg in ordered], scratch_dir / "concat.txt")
+        if len(ordered) == 1:
+            input_ts_path = ordered[0].local_path
+        else:
+            input_ts_path = join_mpegts_segments([seg.local_path for seg in ordered], scratch_dir / "joined.ts")
         candidate_path = scratch_dir / "clip.mp4"
 
         retry_total = 0
 
-        def execute_cut(cut_mode: CutMode) -> tuple[ClipProbeResult, float, float]:
+        def execute_cut(cut_mode: CutMode) -> ClipProbeResult:
             nonlocal retry_total
             builder = (
-                build_concat_stream_copy_command
+                build_mpegts_stream_copy_command
                 if cut_mode == "stream_copy"
-                else build_concat_reencode_command
+                else build_mpegts_reencode_command
             )
-            cmd = builder(manifest_path, candidate_path, local_start, local_end)
+            cmd = builder(input_ts_path, candidate_path, local_start, local_end)
             _, retries_used = _run_command_counted(
-                cmd, "FFmpeg concat cut", policy.cut_timeout_sec, policy.timeout_retries, CutterError,
+                cmd, "FFmpeg mpegts cut", policy.cut_timeout_sec, policy.timeout_retries, CutterError,
             )
             retry_total += retries_used
             return _probe_clip(candidate_path, policy)
@@ -294,33 +408,35 @@ def cut_clip_from_segments(
         selected_mode: CutMode = mode
         if selected_mode == "stream_copy":
             try:
-                probe, video_start, video_duration = execute_cut("stream_copy")
+                probe = execute_cut("stream_copy")
                 drift = max(
-                    abs(video_duration - requested_duration),
+                    abs(probe.video_duration_sec - requested_duration),
                     abs(probe.duration_sec - requested_duration),
-                    abs(video_start - probe.start_time_sec),
+                    abs(probe.video_start_sec - probe.start_time_sec),
                 )
                 if drift > max_keyframe_snap_sec:
                     raise MediaProbeError(
                         f"stream-copy keyframe drift {drift:.3f}s exceeds limit {max_keyframe_snap_sec:.3f}s"
                     )
+                _validate_av_sync(probe, "stream-copy", max_av_sync_drift_sec, duration_sync_tolerance)
             except (MediaProbeError, CutterError) as exc:
                 if not allow_fallback or isinstance(exc, CutTimeoutError):
                     raise
                 selected_mode = "accurate_reencode"
 
         if selected_mode == "accurate_reencode":
-            probe, video_start, video_duration = execute_cut("accurate_reencode")
+            probe = execute_cut("accurate_reencode")
             reencode_drift = max(
-                abs(video_duration - requested_duration),
+                abs(probe.video_duration_sec - requested_duration),
                 abs(probe.duration_sec - requested_duration),
             )
             if reencode_drift > 0.5:
                 raise MediaProbeError("re-encode output bounds differ from requested clip duration")
+            _validate_av_sync(probe, "re-encode", max_av_sync_drift_sec, duration_sync_tolerance)
 
         candidate_path.replace(output_path)
 
-    actual_start = first_seg_start_sec + local_start + max(0.0, video_start - probe.start_time_sec)
+    actual_start = first_seg_start_sec + local_start + max(0.0, probe.video_start_sec - probe.start_time_sec)
     actual_end = actual_start + probe.duration_sec
     return CutResult(
         output_path=output_path,
@@ -332,6 +448,7 @@ def cut_clip_from_segments(
         cut_latency_ms=max(0, round((perf_counter() - started) * 1000)),
         keyframe_drift_sec=drift,
         retry_count=retry_total,
+        av_sync_drift_sec=probe.av_sync_drift_sec,
     )
 
 
