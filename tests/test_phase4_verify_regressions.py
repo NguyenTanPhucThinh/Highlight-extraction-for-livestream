@@ -11,7 +11,7 @@ from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from botocore.exceptions import ClientError
@@ -638,3 +638,179 @@ def test_postgresql_dialect_sql_bindings_and_spark_lag_multi_topic_offsets(phase
     )
     assert lag["per_partition_lag"] == {"0": 3, "1": 4}
     assert lag["total_lag"] == 7
+
+
+def _is_valid_uuid(val: object) -> bool:
+    if not isinstance(val, str):
+        return False
+    try:
+        UUID(val)
+        return True
+    except ValueError:
+        return False
+
+
+def test_operator_retry_segment_index_and_non_uuid_target_ids_never_bind_non_uuid_to_uuid_columns(
+    phase4_env,
+):
+    engine, settings, build_app = phase4_env
+    sid = str(uuid4())
+    seg_id = str(uuid4())
+    now_iso = datetime.now(UTC).isoformat()
+
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO sessions (id, source_mode, status, ws_status, started_at, updated_at) "
+                "VALUES (:id, 'replay', 'STREAMING', 'REPLAY', :at, :at)"
+            ),
+            {"id": sid, "at": now_iso},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO media_segments "
+                "(id, session_id, segment_index, actual_start_sec, actual_end_sec, "
+                "video_ts_uri, audio_flac_uri, frames_tar_uri, events_jsonl_uri, status) "
+                "VALUES (:id, :sid, 0, 0.0, 10.0, :vuri, :auri, :furi, :euri, 'FAILED')"
+            ),
+            {
+                "id": seg_id,
+                "sid": sid,
+                "vuri": f"s3://{settings.minio_bucket}/sessions/{sid}/segments/seg_00000.ts",
+                "auri": f"s3://{settings.minio_bucket}/sessions/{sid}/audio/seg_00000.flac",
+                "furi": f"s3://{settings.minio_bucket}/sessions/{sid}/frames/seg_00000_frames.tar",
+                "euri": f"s3://{settings.minio_bucket}/sessions/{sid}/events/seg_00000.jsonl",
+            },
+        )
+        conn.execute(
+            text(
+                "INSERT INTO pipeline_trace_events "
+                "(session_id, entity_type, entity_id, stage, service_name, status, error_message) "
+                "VALUES (:sid, 'segment', '0', 'stt_api', 'stt', 'FAILED', 'STT err'), "
+                "(:sid, 'clip', 'not-a-uuid', 'vlm_enrich', 'vlm-worker', 'FAILED', 'Bad clip id'), "
+                "(:sid, 'segment', 'bad-seg', 'feature_encode', 'model-service', 'FAILED', 'Bad seg id')"
+            ),
+            {"sid": sid},
+        )
+        trace_ids = conn.execute(
+            text("SELECT entity_id, id FROM pipeline_trace_events WHERE session_id = :sid"),
+            {"sid": sid},
+        ).all()
+        trace_by_eid = {eid: tid for eid, tid in trace_ids}
+
+    uuid_bound_violations: list[tuple[str, object]] = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _guard_uuid_columns(_conn, _cursor, statement, parameters, _context, _executemany):
+        lowered = statement.lower()
+        if any(expr in lowered for expr in ("ms.id =", "cl.id =", "h.id =", "from clips where id =")):
+            values = list(parameters.values()) if isinstance(parameters, dict) else list(parameters or ())
+            for val in values:
+                if not _is_valid_uuid(val):
+                    uuid_bound_violations.append((statement, val))
+
+    try:
+        with TestClient(build_app()) as client:
+            # Segment retry by integer segment_index="0" and DLQ retry referencing entity_id="0"
+            r_seg = client.post(
+                "/api/v1/operator/retry",
+                json={"target_type": "segment_stage", "target_id": "0", "session_id": sid},
+            )
+            assert r_seg.status_code == 202
+
+            r_dlq_seg = client.post(
+                "/api/v1/operator/retry",
+                json={"target_type": "dlq_item", "target_id": str(trace_by_eid["0"]), "session_id": sid},
+            )
+            assert r_dlq_seg.status_code == 202
+
+            # Non-UUID target_ids fail cleanly with 404/409 without executing UUID column queries
+            _assert_problem(
+                client.post(
+                    "/api/v1/operator/retry",
+                    json={"target_type": "clip_vlm", "target_id": "not-a-uuid"},
+                ),
+                404,
+                "CLIP_NOT_FOUND",
+            )
+            _assert_problem(
+                client.post(
+                    "/api/v1/operator/retry",
+                    json={"target_type": "clip_cut", "target_id": "not-a-uuid"},
+                ),
+                404,
+                "HIGHLIGHT_NOT_FOUND",
+            )
+            _assert_problem(
+                client.post(
+                    "/api/v1/operator/retry",
+                    json={"target_type": "segment_stage", "target_id": "not-a-uuid", "session_id": sid},
+                ),
+                404,
+                "SEGMENT_NOT_FOUND",
+            )
+            _assert_problem(
+                client.post(
+                    "/api/v1/operator/retry",
+                    json={"target_type": "segment_stage", "target_id": "0"},
+                ),
+                404,
+                "SEGMENT_NOT_FOUND",
+            )
+            _assert_problem(
+                client.post(
+                    "/api/v1/operator/retry",
+                    json={"target_type": "dlq_item", "target_id": str(trace_by_eid["not-a-uuid"])},
+                ),
+                409,
+                "RETRY_NOT_ALLOWED",
+            )
+            _assert_problem(
+                client.post(
+                    "/api/v1/operator/retry",
+                    json={"target_type": "dlq_item", "target_id": str(trace_by_eid["bad-seg"])},
+                ),
+                409,
+                "RETRY_NOT_ALLOWED",
+            )
+    finally:
+        event.remove(engine, "before_cursor_execute", _guard_uuid_columns)
+
+    assert uuid_bound_violations == []
+
+
+def test_operator_sse_poll_normalizes_postgres_datetime_to_iso_t():
+    from serving.api.operator_sse import _poll_operator_delta
+
+    dt = datetime(2026, 12, 30, 10, 0, 0, tzinfo=UTC)
+    fake_row = {
+        "id": 7,
+        "session_id": str(uuid4()),
+        "entity_type": "clip",
+        "entity_id": str(uuid4()),
+        "stage": "vlm_enrich",
+        "service_name": "vlm-worker",
+        "worker_id": "w-1",
+        "status": "SUCCEEDED",
+        "queued_at": dt,
+        "started_at": dt,
+        "finished_at": dt,
+        "wait_ms": 10,
+        "processing_ms": 200,
+        "retry_count": 0,
+        "metadata_json": {"ok": True},
+        "error_message": None,
+    }
+    fake_conn = MagicMock()
+    fake_conn.execute.return_value.mappings.return_value.all.return_value = [fake_row]
+    fake_engine = MagicMock(spec=Engine)
+    fake_engine.connect.return_value.__enter__ = Mock(return_value=fake_conn)
+    fake_engine.connect.return_value.__exit__ = Mock(return_value=False)
+    fake_resources = SimpleNamespace(db_engine=fake_engine)
+
+    max_id, events = _poll_operator_delta(fake_resources, 0)  # type: ignore[arg-type]
+    assert max_id == 7
+    assert len(events) == 1
+    for key in ("queued_at", "started_at", "finished_at"):
+        assert events[0][key] == "2026-12-30T10:00:00+00:00"
+        assert "T" in events[0][key]

@@ -17,6 +17,7 @@ from sqlalchemy import Connection, text
 from serving.api.deps import ApiResources, Resources
 from serving.api.errors import ApiError
 from serving.api.operator_sse import stream_operator_events
+from serving.api.routes.clips import requeue_clip_vlm
 from serving.api.routes.health import probe_dependencies
 from serving.api.schemas import (
     DataflowEdge,
@@ -42,18 +43,16 @@ from serving.api.schemas import (
 )
 from serving.common.db import SPARK_CHECKPOINT_LAG_SETTING_KEY, read_system_setting
 from serving.common.events import (
-    ClipCutEvent,
     Frame5sSummary,
     HighlightItem,
     HighlightSegmentRef,
     HighlightsReadyEvent,
     MediaSegmentEvent,
-    clip_cut_key,
     highlights_ready_key,
     media_segment_key,
 )
 from serving.common.kafka import ALL_TOPICS, deployed_consumer_groups, publish_event
-from serving.common.storage import build_s3_uri, features_prefix, frame_entry_name
+from serving.common.storage import frame_entry_name
 from serving.common.tracing import record_trace_event, sanitize_error_message, sanitize_trace_metadata
 
 router = APIRouter(prefix="/api/v1/operator", tags=["operator"])
@@ -1064,6 +1063,13 @@ def get_operator_logs(
     return OperatorLogsResponse(items=limited, total=len(filtered))
 
 
+def _parse_uuid_str(value: str) -> str | None:
+    try:
+        return str(UUID(value))
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
 def _retry_clip_vlm(
     conn: Connection,
     resources: ApiResources,
@@ -1071,84 +1077,17 @@ def _retry_clip_vlm(
     clip_id: str,
     session_id: UUID | None,
 ) -> None:
-    sql = """
-        SELECT cl.id AS clip_id, cl.session_id, cl.highlight_id, cl.cut_status, cl.clip_minio_uri,
-               h.batch_seq, h.start_sec, h.end_sec,
-               s.highlights_finalized,
-               hs.seed_sec
-        FROM clips cl
-        JOIN highlights h ON h.id = cl.highlight_id
-        JOIN sessions s ON s.id = cl.session_id
-        LEFT JOIN highlight_seeds hs ON hs.id = h.source_seed_id
-        WHERE cl.id = :clip_id
-    """
-    params: dict[str, Any] = {"clip_id": clip_id}
-    if session_id is not None:
-        sql += " AND cl.session_id = :sid"
-        params["sid"] = str(session_id)
-
-    row = conn.execute(text(sql), params).mappings().one_or_none()
-    if row is None:
-        raise ApiError(404, "CLIP_NOT_FOUND", "The clip does not exist.")
-    if row["cut_status"] == "FAILED" or not row["clip_minio_uri"]:
-        raise ApiError(409, "RETRY_NOT_ALLOWED", "Cannot retry VLM enrichment before clip cutting succeeds.")
-
-    session_id_str = str(row["session_id"])
-    seg_rows = conn.execute(
-        text(
-            "SELECT frames_tar_uri, events_jsonl_uri FROM media_segments "
-            "WHERE session_id = :session_id AND actual_end_sec > :start_sec AND actual_start_sec < :end_sec "
-            "ORDER BY segment_index ASC"
-        ),
-        {"session_id": session_id_str, "start_sec": float(row["start_sec"]), "end_sec": float(row["end_sec"])},
-    ).mappings().all()
-
-    now = datetime.now(UTC)
-    conn.execute(
-        text("UPDATE clips SET vlm_status = 'PENDING', vlm_error = NULL, updated_at = :now WHERE id = :clip_id"),
-        {"clip_id": str(row["clip_id"]), "now": _ts_param(conn, now)},
-    )
-    record_trace_event(
+    requeue_clip_vlm(
         conn,
-        session_id=session_id_str,
-        entity_type="clip",
-        entity_id=str(row["clip_id"]),
-        stage="vlm_enrich",
-        service_name="api",
-        status="RETRYING",
-        queued_at=now,
-        started_at=now,
-        finished_at=now,
-        metadata_json={"target_type": "clip_vlm", "highlight_id": str(row["highlight_id"])},
+        resources,
+        producer,
+        clip_id,
+        session_id=session_id,
+        cut_failed_error_code="RETRY_NOT_ALLOWED",
+        cut_failed_detail="Cannot retry VLM enrichment before clip cutting succeeds.",
+        kafka_error_detail="Could not publish clip VLM retry event.",
+        record_trace=True,
     )
-    event = ClipCutEvent(
-        session_id=session_id_str,
-        clip_id=str(row["clip_id"]),
-        highlight_id=str(row["highlight_id"]),
-        batch_seq=int(row["batch_seq"] or 0),
-        is_final_batch=bool(row["highlights_finalized"]),
-        start_sec=float(row["start_sec"]),
-        end_sec=float(row["end_sec"]),
-        seed_sec=(
-            float(row["seed_sec"])
-            if row["seed_sec"] is not None
-            else (float(row["start_sec"]) + float(row["end_sec"])) / 2.0
-        ),
-        clip_minio_uri=str(row["clip_minio_uri"]),
-        features_uri=build_s3_uri(resources.settings.minio_bucket, features_prefix(session_id_str)),
-        frames_tar_uris=[str(seg["frames_tar_uri"]) for seg in seg_rows],
-        events_jsonl_uris=[str(seg["events_jsonl_uri"]) for seg in seg_rows],
-    )
-    try:
-        publish_event(
-            producer,
-            resources.settings.kafka_topic_clips_cut,
-            clip_cut_key(str(row["clip_id"])),
-            event,
-            flush=True,
-        )
-    except Exception as exc:
-        raise ApiError(503, "KAFKA_UNAVAILABLE", "Could not publish clip VLM retry event.") from exc
 
 
 def _retry_clip_cut(
@@ -1158,6 +1097,10 @@ def _retry_clip_cut(
     highlight_id: str,
     session_id: UUID | None,
 ) -> None:
+    parsed_highlight_id = _parse_uuid_str(highlight_id)
+    if parsed_highlight_id is None:
+        raise ApiError(404, "HIGHLIGHT_NOT_FOUND", "The highlight does not exist.")
+
     sql = """
         SELECT h.id AS highlight_id, h.session_id, h.batch_seq, h.source_seed_id,
                h.start_sec, h.end_sec, h.confidence, h.expansion_mode, h.head_version,
@@ -1168,7 +1111,7 @@ def _retry_clip_cut(
         LEFT JOIN highlight_seeds hs ON hs.id = h.source_seed_id
         WHERE h.id = :hid
     """
-    params: dict[str, Any] = {"hid": highlight_id}
+    params: dict[str, Any] = {"hid": parsed_highlight_id}
     if session_id is not None:
         sql += " AND h.session_id = :sid"
         params["sid"] = str(session_id)
@@ -1264,22 +1207,24 @@ def _retry_segment_stage(
     target_id: str,
     session_id: UUID | None,
 ) -> None:
-    sql = """
-        SELECT ms.id, ms.session_id, ms.segment_index, ms.actual_start_sec, ms.actual_end_sec,
-               ms.audio_overlap_sec, ms.is_final_segment, ms.video_ts_uri, ms.audio_flac_uri,
-               ms.frames_tar_uri, ms.events_jsonl_uri,
-               s.source_mode, s.ws_status
-        FROM media_segments ms
-        JOIN sessions s ON s.id = ms.session_id
-        WHERE ms.id = :target_id
-    """
-    params: dict[str, Any] = {"target_id": target_id}
-    if session_id is not None:
-        sql += " AND ms.session_id = :sid"
-        params["sid"] = str(session_id)
-
-    row = conn.execute(text(sql), params).mappings().one_or_none()
-    if row is None and session_id is not None and target_id.isdigit():
+    parsed_target_id = _parse_uuid_str(target_id)
+    row = None
+    if parsed_target_id is not None:
+        sql = """
+            SELECT ms.id, ms.session_id, ms.segment_index, ms.actual_start_sec, ms.actual_end_sec,
+                   ms.audio_overlap_sec, ms.is_final_segment, ms.video_ts_uri, ms.audio_flac_uri,
+                   ms.frames_tar_uri, ms.events_jsonl_uri,
+                   s.source_mode, s.ws_status
+            FROM media_segments ms
+            JOIN sessions s ON s.id = ms.session_id
+            WHERE ms.id = :target_id
+        """
+        params: dict[str, Any] = {"target_id": parsed_target_id}
+        if session_id is not None:
+            sql += " AND ms.session_id = :sid"
+            params["sid"] = str(session_id)
+        row = conn.execute(text(sql), params).mappings().one_or_none()
+    elif session_id is not None and target_id.isdigit():
         row = conn.execute(
             text(
                 "SELECT ms.id, ms.session_id, ms.segment_index, ms.actual_start_sec, ms.actual_end_sec, "
@@ -1423,9 +1368,12 @@ def _retry_dlq_item(
     stage = str(trace_row["stage"])
 
     if entity_type == "clip" or stage in ("vlm_enrich", "clip_cut"):
+        parsed_entity_id = _parse_uuid_str(entity_id)
+        if parsed_entity_id is None:
+            raise ApiError(409, "RETRY_NOT_ALLOWED", "This DLQ item does not map to a recoverable clip or segment.")
         clip_row = conn.execute(
             text("SELECT id, highlight_id, cut_status FROM clips WHERE id = :eid"),
-            {"eid": entity_id},
+            {"eid": parsed_entity_id},
         ).mappings().one_or_none()
         if clip_row is not None and clip_row["cut_status"] == "READY":
             _retry_clip_vlm(conn, resources, producer, str(clip_row["id"]), resolved_sid)
@@ -1434,6 +1382,8 @@ def _retry_dlq_item(
             _retry_clip_cut(conn, resources, producer, str(clip_row["highlight_id"]), resolved_sid)
             return
     elif entity_type == "segment" or stage in ("collect_segment", "stt_api", "feature_encode"):
+        if _parse_uuid_str(entity_id) is None and not entity_id.isdigit():
+            raise ApiError(409, "RETRY_NOT_ALLOWED", "This DLQ item does not map to a recoverable clip or segment.")
         _retry_segment_stage(conn, resources, producer, entity_id, resolved_sid)
         return
 

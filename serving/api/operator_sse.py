@@ -37,6 +37,23 @@ def _parse_meta(raw: Any) -> dict[str, Any]:
     return {}
 
 
+def _iso_ts(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+        return dt.isoformat()
+    if isinstance(value, str):
+        try:
+            dt = datetime.fromisoformat(value)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            return dt.isoformat()
+        except ValueError:
+            return value
+    return str(value)
+
+
 def _poll_operator_delta(
     resources: ApiResources,
     last_trace_id: int,
@@ -70,9 +87,9 @@ def _poll_operator_delta(
                 "service_name": str(row["service_name"]),
                 "worker_id": str(row["worker_id"]) if row["worker_id"] is not None else None,
                 "status": str(row["status"]),
-                "queued_at": row["queued_at"],
-                "started_at": row["started_at"],
-                "finished_at": row["finished_at"],
+                "queued_at": _iso_ts(row["queued_at"]),
+                "started_at": _iso_ts(row["started_at"]),
+                "finished_at": _iso_ts(row["finished_at"]),
                 "wait_ms": w_ms,
                 "processing_ms": p_ms,
                 "total_ms": (w_ms or 0) + (p_ms or 0),
