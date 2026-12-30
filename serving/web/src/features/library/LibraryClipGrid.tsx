@@ -176,11 +176,11 @@ export function LibraryClipGrid({
                       </div>
                     </td>
 
-                    <td className="mt-1.5 inline-block pr-3 align-middle text-xs text-muted md:mt-0 md:table-cell md:px-3 md:py-2.5 md:text-sm">
+                    <td className="mt-1.5 inline-block pr-3 align-middle text-xs text-muted md:mt-0 md:table-cell md:whitespace-nowrap md:px-3 md:py-2.5 md:text-sm">
                       <span className="numeric">{durationLabel(clip.duration_sec)}</span>
                     </td>
 
-                    <td className="mt-1.5 inline-block pr-3 align-middle md:mt-0 md:table-cell md:px-3 md:py-2.5">
+                    <td className="mt-1.5 inline-block pr-3 align-middle md:mt-0 md:table-cell md:whitespace-nowrap md:px-3 md:py-2.5">
                       <Badge status={tier.status} label={`${tier.label} · ${pct}%`} />
                     </td>
 
@@ -191,8 +191,8 @@ export function LibraryClipGrid({
                       </div>
                     </td>
 
-                    <td className="mt-2 block align-middle md:mt-0 md:table-cell md:px-4 md:py-2.5 md:text-right">
-                      <div className="flex flex-wrap items-center justify-end gap-1">
+                    <td className="mt-2 block align-middle md:mt-0 md:table-cell md:whitespace-nowrap md:px-4 md:py-2.5 md:text-right">
+                      <div className="flex flex-wrap items-center justify-end gap-1 md:flex-nowrap">
                         <Button
                           type="button"
                           variant="outline"

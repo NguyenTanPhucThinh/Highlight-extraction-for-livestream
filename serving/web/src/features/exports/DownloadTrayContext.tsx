@@ -67,7 +67,10 @@ function resolveDownloadUrl(rawUrl: string): string {
   if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith('blob:')) {
     return trimmed;
   }
-  return apiUrl(trimmed);
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    return apiUrl(trimmed);
+  }
+  return '';
 }
 
 function triggerBrowserDownload(rawUrl: string): void {
@@ -163,7 +166,7 @@ export function DownloadTrayProvider({
 
   const startDirectFileDownload = useCallback((url: string, label: string) => {
     const trimmed = url.trim();
-    if (!trimmed) return;
+    if (!resolveDownloadUrl(trimmed)) return;
     const id = makeTrayId('file');
     const cleanLabel = label.trim() || 'Highlight short (.mp4)';
     triggerBrowserDownload(trimmed);

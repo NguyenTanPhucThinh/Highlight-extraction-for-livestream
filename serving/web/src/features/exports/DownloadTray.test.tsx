@@ -42,6 +42,14 @@ function Harness({
       >
         Start MP4
       </button>
+      <button
+        type="button"
+        onClick={() =>
+          startDirectFileDownload('javascript:alert(1)', 'Unsafe file')
+        }
+      >
+        Unsafe URL
+      </button>
       <ExportConfigModal
         open={showModal}
         onClose={onModalClose}
@@ -249,7 +257,11 @@ describe('DownloadTray', () => {
       </DownloadTrayProvider>,
     );
 
-    // 1. Direct MP4 download
+    // 1. Direct MP4 download (and reject unsafe URL schemes)
+    await user.click(screen.getByRole('button', { name: 'Unsafe URL' }));
+    expect(clickSpy).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('download-tray')).not.toBeInTheDocument();
+
     await user.click(screen.getByRole('button', { name: 'Start MP4' }));
     const tray = await screen.findByTestId('download-tray');
     expect(tray).toHaveTextContent('Highlight #1.mp4');
