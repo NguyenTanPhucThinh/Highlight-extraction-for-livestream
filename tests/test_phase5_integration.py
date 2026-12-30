@@ -69,10 +69,11 @@ def test_phase2_nonzero_first_segment_start_and_unsorted_segments(tmp_path: Path
     ]
     out_path = tmp_path / "nonzero_start.mp4"
     result = cut_clip_from_segments(sources, out_path, segs[1][2] + 3.2, segs[2][2] + 4.5)
-    assert result.cut_mode == "stream_copy"
-    assert result.keyframe_drift_sec <= 3.5
+    assert result.cut_mode == "accurate_reencode"
+    assert result.av_sync_drift_sec <= 0.05
     probed = probe_clip(out_path)
     assert probed.has_video and probed.has_audio and probed.duration_sec > 0
+    assert probed.av_sync_drift_sec <= 0.05
 
 
 def test_phase2_failed_cut_replay_preserves_clip_id(tmp_path: Path) -> None:

@@ -139,6 +139,7 @@ EXPECTED_ENV_VALUES = {
     "CLIP_MAX_DURATION_SEC": "300.0",
     "CLIP_CUT_MODE": "stream_copy",
     "CLIP_MAX_KEYFRAME_SNAP_SEC": "3.5",
+    "CLIP_MAX_AV_SYNC_DRIFT_SEC": "0.05",
     "VLM_PROVIDER": "mock",
     "VLM_API_KEY": "",
     "VLM_BASE_URL": "",
@@ -627,6 +628,7 @@ def test_env_example_matches_settings_fields_and_v2_defaults(settings):
     assert from_file.highlight_run_max_frames == 12
     assert from_file.segment_join_timeout_sec == 30
     assert from_file.clip_max_keyframe_snap_sec == 3.5
+    assert from_file.clip_max_av_sync_drift_sec == 0.05
     assert from_file.spark_completed_state_ttl_sec == 3600
     assert from_file.spark_stalled_state_ttl_sec == 86400
     assert from_file.expansion_head_path == "models/active/expansion/expansion_head.json"
@@ -684,6 +686,7 @@ def test_settings_secret_values_are_excluded_from_repr(settings):
         {"clip_min_duration_sec": 301.0},
         {"audio_sample_rate_hz": 8000},
         {"collector_poll_interval_sec": 4},
+        {"clip_max_av_sync_drift_sec": -0.01},
     ],
 )
 def test_settings_cross_field_constraints(settings, mutation):
@@ -692,6 +695,11 @@ def test_settings_cross_field_constraints(settings, mutation):
     assert len(mutation) == 1
     with pytest.raises(ValidationError):
         Settings(**(base | mutation))
+
+
+def test_settings_clip_max_av_sync_drift_sec_accepts_zero(settings):
+    zero_drift = Settings(**(settings.model_dump() | {"clip_max_av_sync_drift_sec": 0.0}))
+    assert zero_drift.clip_max_av_sync_drift_sec == 0.0
 
 
 def test_sample_rate_env_accepts_only_16khz(settings, monkeypatch):
@@ -2300,6 +2308,10 @@ def test_compose_profiles_memory_healthchecks_and_wiring():
         assert services[worker_name]["depends_on"]["kafka-init"]["condition"] == "service_completed_successfully"
     assert "CLIP_CUT_MODE" in services["cutter"]["environment"]
     assert "CLIP_MAX_KEYFRAME_SNAP_SEC" in services["cutter"]["environment"]
+    assert (
+        services["cutter"]["environment"]["CLIP_MAX_AV_SYNC_DRIFT_SEC"]
+        == "${CLIP_MAX_AV_SYNC_DRIFT_SEC:-0.05}"
+    )
     assert "STT_PROVIDER" in services["feature-fanout"]["environment"]
     assert "MODEL_SERVICE_URL" in services["feature-fanout"]["environment"]
     assert "VLM_PROVIDER" in services["vlm-worker"]["environment"]
