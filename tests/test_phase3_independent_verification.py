@@ -9,12 +9,14 @@ import unicodedata
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
+from uuid import uuid4
 
 import httpx
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from fastapi.testclient import TestClient
 from phase3_fixtures import (
     BUCKET,
     FEATURE_PREFIX,
@@ -29,8 +31,12 @@ from phase3_fixtures import (
     service_client,
     vlm_payload,
 )
+from sqlalchemy import create_engine, event, text
 
+from serving.api.main import create_app
 from serving.common.config import Settings
+from serving.common.db import sqlite_compat_schema_statements
+from serving.common.events import make_highlight_id, make_seed_id
 from serving.common.inference import ExpandRequest, Model2PredictRequest
 from serving.common.stt import TranscriptSegment
 
@@ -323,3 +329,274 @@ def test_ac17_negative_best_frame_is_clamped_to_supplied_keyframes(provider_name
         result = module.create_vlm_provider(settings, http_client=client).extract_product(vlm_payload())
     assert result.best_frame_index in {83, 91, 98}
     assert result.product_name == "Áo cotton" and result.product_confidence == 0.8
+
+
+def _make_archive_app(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'phase4_archive_verify.sqlite'}")
+
+    @event.listens_for(engine, "connect")
+    def configure(connection, _record):
+        connection.execute("PRAGMA foreign_keys=ON")
+
+    with engine.begin() as conn:
+        for stmt in sqlite_compat_schema_statements():
+            conn.exec_driver_sql(stmt)
+
+    settings = Settings(_env_file=None)
+    store = MemoryS3()
+    app = create_app(
+        settings,
+        db_engine=engine,
+        s3_client=store,
+        public_s3_client=object(),
+        kafka_producer=object(),
+        sse_poll_interval_sec=0.05,
+    )
+    return engine, settings, store, app
+
+
+def _seed_archive_clip(
+    engine,
+    settings: Settings,
+    store: MemoryS3,
+    *,
+    channel_id: str | None,
+    unique_id: str,
+    session_id: str,
+    started_at: str,
+    start_sec: float,
+    end_sec: float,
+    cut_status: str,
+    vlm_status: str,
+    review_status: str = "UNREVIEWED",
+) -> str:
+    now_iso = datetime.now(UTC).isoformat()
+    with engine.begin() as conn:
+        if channel_id is not None and conn.execute(
+            text("SELECT id FROM channels WHERE id = :id"), {"id": channel_id}
+        ).first() is None:
+            conn.execute(
+                text("""
+                    INSERT INTO channels (id, unique_id, display_name, enabled, live_status, poll_interval_sec,
+                                          created_at, updated_at)
+                    VALUES (:id, :uid, :uid, 1, 'OFFLINE', 30, :at, :at)
+                """),
+                {"id": channel_id, "uid": unique_id, "at": now_iso},
+            )
+        if conn.execute(text("SELECT id FROM sessions WHERE id = :id"), {"id": session_id}).first() is None:
+            conn.execute(
+                text("""
+                    INSERT INTO sessions (
+                        id, channel_id, source_mode, room_title, status, ws_status,
+                        total_segments, processed_segments, processed_minutes, duration_sec,
+                        highlights_finalized, started_at, updated_at
+                    ) VALUES (:id, :cid, 'replay', 'Archive Live', 'READY', 'REPLAY',
+                              2, 2, 1.0, 300.0, 1, :started, :at)
+                """),
+                {"id": session_id, "cid": channel_id, "started": started_at, "at": now_iso},
+            )
+        seed_id = make_seed_id(session_id, int(start_sec // 5), int(start_sec // 5) + 1)
+        if conn.execute(text("SELECT id FROM highlight_seeds WHERE id = :id"), {"id": seed_id}).first() is None:
+            conn.execute(
+                text("""
+                    INSERT INTO highlight_seeds (
+                        id, session_id, run_start_frame, run_end_frame, seed_frame, seed_sec,
+                        run_frame_count, confidence, model_version, status
+                    ) VALUES (:id, :sid, :rf, :re, :re, :ss, 2, 0.9, 'model2-v1', 'EXPANDED')
+                """),
+                {
+                    "id": seed_id,
+                    "sid": session_id,
+                    "rf": int(start_sec // 5),
+                    "re": int(start_sec // 5) + 1,
+                    "ss": start_sec,
+                },
+            )
+        hid = make_highlight_id(session_id, start_sec, end_sec)
+        conn.execute(
+            text("""
+                INSERT INTO highlights (
+                    id, session_id, batch_seq, source_seed_id, start_sec, end_sec,
+                    confidence, expansion_mode, head_version, created_at
+                ) VALUES (:id, :sid, 0, :seed_id, :s, :e, 0.9, 'learned', 'head-v2', :at)
+            """),
+            {"id": hid, "sid": session_id, "seed_id": seed_id, "s": start_sec, "e": end_sec, "at": now_iso},
+        )
+        cid = str(uuid4())
+        conn.execute(
+            text("""
+                INSERT INTO clips (
+                    id, session_id, highlight_id, cut_status, clip_minio_uri, cut_mode,
+                    actual_start_sec, actual_end_sec, duration_sec, file_size_bytes, cut_latency_ms,
+                    vlm_status, product_name, explanation_json, review_status, created_at, updated_at
+                ) VALUES (
+                    :id, :sid, :hid, :cut_status, :vuri, 'stream_copy',
+                    :s, :e, :dur, 1024, 40,
+                    :vlm_status, :pname, :expl, :rstatus, :at, :at
+                )
+            """),
+            {
+                "id": cid,
+                "sid": session_id,
+                "hid": hid,
+                "cut_status": cut_status,
+                "vuri": f"s3://{settings.minio_bucket}/clips/{session_id}/{hid}.mp4" if cut_status == "READY" else None,
+                "s": start_sec,
+                "e": end_sec,
+                "dur": end_sec - start_sec,
+                "vlm_status": vlm_status,
+                "pname": "Archive Product" if vlm_status == "READY" else None,
+                "expl": json.dumps({"highlight_type": "flash_deal", "summary": "Deal", "special_reason": "Spike"})
+                if vlm_status == "READY"
+                else None,
+                "rstatus": review_status,
+                "at": now_iso,
+            },
+        )
+    if cut_status == "READY":
+        store.objects[BUCKET, f"clips/{session_id}/{hid}.mp4"] = b"MP4"
+    return cid
+
+
+@pytest.mark.parametrize(
+    ("cut_status", "vlm_status"),
+    [("READY", "PENDING"), ("READY", "FAILED"), ("FAILED", "PENDING"), ("FAILED", "FAILED"), ("FAILED", "READY")],
+)
+def test_phase4_pure_archive_hides_incomplete_state_across_library_and_exports(tmp_path, cut_status, vlm_status):
+    engine, settings, store, app = _make_archive_app(tmp_path)
+    try:
+        now = datetime.now(UTC).isoformat()
+        chan_ready = str(uuid4())
+        sid_ready = str(uuid4())
+        _seed_archive_clip(
+            engine,
+            settings,
+            store,
+            channel_id=chan_ready,
+            unique_id="ready_shop",
+            session_id=sid_ready,
+            started_at=now,
+            start_sec=10.0,
+            end_sec=40.0,
+            cut_status="READY",
+            vlm_status="READY",
+        )
+        chan_inc = str(uuid4())
+        sid_inc = str(uuid4())
+        cid_inc = _seed_archive_clip(
+            engine,
+            settings,
+            store,
+            channel_id=chan_inc,
+            unique_id="incomplete_shop",
+            session_id=sid_inc,
+            started_at=now,
+            start_sec=10.0,
+            end_sec=40.0,
+            cut_status=cut_status,
+            vlm_status=vlm_status,
+            review_status="APPROVED",
+        )
+
+        with TestClient(app) as client:
+            channels = client.get("/api/v1/library/channels").json()
+            assert [row["channel_id"] for row in channels] == [chan_ready]
+            assert client.get(f"/api/v1/library/channels/{chan_inc}/sessions").json() == []
+            assert client.get(f"/api/v1/library/clips?channel_id={chan_inc}").json()["total"] == 0
+            assert client.get("/api/v1/library/clips?vlm_status=PENDING").json()["total"] == 0
+            assert client.get("/api/v1/library/clips?vlm_status=FAILED").json()["total"] == 0
+            for export_req in (
+                {"scope": "selected", "clip_ids": [cid_inc]},
+                {"scope": "session", "session_id": sid_inc},
+                {"scope": "channel", "channel_id": chan_inc},
+            ):
+                resp = client.post("/api/v1/exports", json=export_req)
+                assert resp.status_code == 422
+                assert resp.json()["error_code"] == "EXPORT_EMPTY_SELECTION"
+    finally:
+        engine.dispose()
+
+
+def test_phase4_pure_archive_counts_match_across_channels_sessions_clips_and_exports(tmp_path):
+    engine, settings, store, app = _make_archive_app(tmp_path)
+    try:
+        now = datetime.now(UTC)
+        chan = str(uuid4())
+        sid_completed = str(uuid4())
+        sid_newer_incomplete = str(uuid4())
+        _seed_archive_clip(
+            engine,
+            settings,
+            store,
+            channel_id=chan,
+            unique_id="parity_shop",
+            session_id=sid_completed,
+            started_at=(now - timedelta(hours=1)).isoformat(),
+            start_sec=10.0,
+            end_sec=40.0,
+            cut_status="READY",
+            vlm_status="READY",
+            review_status="APPROVED",
+        )
+        _seed_archive_clip(
+            engine,
+            settings,
+            store,
+            channel_id=chan,
+            unique_id="parity_shop",
+            session_id=sid_completed,
+            started_at=(now - timedelta(hours=1)).isoformat(),
+            start_sec=50.0,
+            end_sec=80.0,
+            cut_status="READY",
+            vlm_status="READY",
+            review_status="REJECTED",
+        )
+        _seed_archive_clip(
+            engine,
+            settings,
+            store,
+            channel_id=chan,
+            unique_id="parity_shop",
+            session_id=sid_completed,
+            started_at=(now - timedelta(hours=1)).isoformat(),
+            start_sec=90.0,
+            end_sec=120.0,
+            cut_status="READY",
+            vlm_status="PENDING",
+            review_status="APPROVED",
+        )
+        _seed_archive_clip(
+            engine,
+            settings,
+            store,
+            channel_id=chan,
+            unique_id="parity_shop",
+            session_id=sid_newer_incomplete,
+            started_at=now.isoformat(),
+            start_sec=10.0,
+            end_sec=40.0,
+            cut_status="READY",
+            vlm_status="FAILED",
+        )
+
+        with TestClient(app) as client:
+            ch_row = client.get("/api/v1/library/channels").json()[0]
+            sess_rows = client.get(f"/api/v1/library/channels/{chan}/sessions").json()
+            clips_page = client.get(f"/api/v1/library/clips?channel_id={chan}").json()
+            export_job = client.post(
+                "/api/v1/exports",
+                json={"scope": "channel", "channel_id": chan, "include_rejected": True},
+            ).json()
+
+            assert ch_row["session_count"] == 1
+            assert ch_row["latest_session_id"] == sid_completed
+            assert ch_row["clip_count"] == 2
+            assert ch_row["approved_count"] == 1
+            assert [s["session_id"] for s in sess_rows] == [sid_completed]
+            assert sess_rows[0]["clip_count"] == 2
+            assert sess_rows[0]["approved_count"] == 1
+            assert clips_page["total"] == 2
+            assert export_job["total_clips"] == 2
+    finally:
+        engine.dispose()

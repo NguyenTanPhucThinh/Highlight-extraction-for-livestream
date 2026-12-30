@@ -83,7 +83,7 @@ export function LibraryPage() {
           <p className="eyebrow">Livestream Extraction</p>
           <h1>Shorts Library</h1>
           <p className="mt-1 text-sm text-muted">
-            Browse extracted shorts by channel and session, or search across your entire catalog.
+            Browse completed shorts by channel and session, or search across your finished archive.
           </p>
         </div>
 

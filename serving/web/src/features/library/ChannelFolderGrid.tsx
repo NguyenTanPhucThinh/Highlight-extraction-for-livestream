@@ -33,7 +33,7 @@ export function ChannelFolderGrid({
     return (
       <Card>
         <p className="rounded-lg bg-canvas p-6 text-center text-sm text-muted">
-          No channels or uploaded videos in the library yet.
+          No completed shorts in the library yet. Monitor active captures in Livestream Sessions.
         </p>
       </Card>
     );
@@ -104,7 +104,6 @@ export function ChannelFolderGrid({
 
                       {!isUnassigned && (
                         <div className="flex shrink-0 flex-wrap items-center gap-1">
-                          <Badge status={channel.live_status} />
                           <Badge status={channel.priority} />
                         </div>
                       )}
@@ -216,7 +215,6 @@ export function ChannelFolderGrid({
                     )}
                   </div>
                 </div>
-                {!isUnassigned && <Badge status={channel.live_status} />}
               </div>
 
               {!isUnassigned && (

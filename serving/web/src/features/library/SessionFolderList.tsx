@@ -3,8 +3,7 @@ import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { apiUrl } from '../../shared/api/client';
 import type { LibrarySessionSummary } from '../../shared/api/types';
-import { dateLabel, durationLabel, formatSessionStatus } from '../../shared/lib/format';
-import { Badge } from '../../shared/ui/badge';
+import { dateLabel, durationLabel } from '../../shared/lib/format';
 import { Button } from '../../shared/ui/button';
 import { Card } from '../../shared/ui/card';
 import { CardGridSkeleton, TableRowsSkeleton } from '../../shared/ui/skeleton';
@@ -63,7 +62,7 @@ export function SessionFolderList({
     return (
       <Card>
         <p className="rounded-lg bg-canvas p-6 text-center text-sm text-muted">
-          No sessions recorded for this folder yet.
+          No completed shorts in this folder yet. Monitor active captures in Livestream Sessions.
         </p>
       </Card>
     );
@@ -120,8 +119,6 @@ export function SessionFolderList({
                           </span>
                         </span>
                       </button>
-
-                      <Badge status={session.status} label={formatSessionStatus(session.status)} />
                     </div>
                   </td>
 
@@ -233,7 +230,6 @@ export function SessionFolderList({
               <SessionCoverThumb url={session.cover_thumbnail_url} alt={title} />
               <div className="min-w-0 flex-1 space-y-1.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <Badge status={session.status} label={formatSessionStatus(session.status)} />
                   <span className="text-xs text-muted">
                     {session.source_mode === 'live' ? 'Live Capture' : 'Uploaded Video'}
                   </span>
