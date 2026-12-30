@@ -16,6 +16,26 @@
   --color-layer-probe: #dbeafe;
   --color-layer-clip: #2563eb;
   --color-layer-activity: #0ea5e9;
+  --color-sidebar: #0f172a;
+  --color-sidebar-active: #1e293b;
+  --color-operator: #7c3aed;
+  --color-confidence-high: #15803d;
+  --color-confidence-high-bg: #dcfce7;
+  --color-confidence-medium: #b45309;
+  --color-confidence-medium-bg: #fef3c7;
+  --color-confidence-low: #b91c1c;
+  --color-confidence-low-bg: #fee2e2;
+  --color-review-unreviewed: #475569;
+  --color-review-unreviewed-bg: #f1f5f9;
+  --color-review-approved: #15803d;
+  --color-review-approved-bg: #dcfce7;
+  --color-review-rejected: #b91c1c;
+  --color-review-rejected-bg: #fee2e2;
+  --color-trace-wait: #94a3b8;
+  --color-trace-processing: #2563eb;
+  --color-trace-retrying: #d97706;
+  --color-trace-failed: #dc2626;
+  --color-trace-skipped: #cbd5e1;
 }
 
 @layer base {

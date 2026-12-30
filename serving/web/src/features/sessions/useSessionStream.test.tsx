@@ -2,7 +2,7 @@ import { act, renderHook } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
 import { useSessionStream } from './useSessionStream';
 
-it('tracks SSE lifecycle, batches channel/session/2-phase clip events, and closes on unmount', () => {
+it('tracks SSE lifecycle, batches channel/session/2-phase/upload/export/review events, and closes on unmount', () => {
   vi.useFakeTimers();
   const connections: TestSource[] = [];
   class TestSource extends EventTarget {
@@ -32,6 +32,9 @@ it('tracks SSE lifecycle, batches channel/session/2-phase clip events, and close
     globalSync: true,
     clipCutEvents: [],
     clipEnrichedEvents: [],
+    uploadEvents: [],
+    exportEvents: [],
+    clipReviewedEvents: [],
   });
 
   act(() => {
@@ -46,6 +49,26 @@ it('tracks SSE lifecycle, batches channel/session/2-phase clip events, and close
         data: '{"session_id":"s1","clip_id":"clip-1","highlight_id":"hl-1","vlm_status":"READY","product_name":"Tee"}',
       }),
     );
+    source.dispatchEvent(
+      new MessageEvent('upload.progress', {
+        data: '{"upload_id":"up-1","status":"UPLOADING","bytes_received":512,"total_bytes":1024}',
+      }),
+    );
+    source.dispatchEvent(
+      new MessageEvent('export.progress', {
+        data: '{"job_id":"exp-1","scope":"session","status":"BUILDING","total_clips":4,"processed_clips":2}',
+      }),
+    );
+    source.dispatchEvent(
+      new MessageEvent('export.ready', {
+        data: '{"job_id":"exp-1","scope":"session","status":"READY","total_clips":4,"processed_clips":4,"download_url":"/api/v1/exports/exp-1/download"}',
+      }),
+    );
+    source.dispatchEvent(
+      new MessageEvent('clip.reviewed', {
+        data: '{"clip_id":"clip-1","session_id":"s1","review_status":"APPROVED","review_note":"Strong hook"}',
+      }),
+    );
     vi.advanceTimersByTime(100);
   });
   expect(refresh).toHaveBeenLastCalledWith({
@@ -55,6 +78,21 @@ it('tracks SSE lifecycle, batches channel/session/2-phase clip events, and close
     clipCutEvents: [{ session_id: 's1', clip_id: 'clip-1', highlight_id: 'hl-1', vlm_status: 'PENDING' }],
     clipEnrichedEvents: [
       { session_id: 's1', clip_id: 'clip-1', highlight_id: 'hl-1', vlm_status: 'READY', product_name: 'Tee' },
+    ],
+    uploadEvents: [{ upload_id: 'up-1', status: 'UPLOADING', bytes_received: 512, total_bytes: 1024 }],
+    exportEvents: [
+      { job_id: 'exp-1', scope: 'session', status: 'BUILDING', total_clips: 4, processed_clips: 2 },
+      {
+        job_id: 'exp-1',
+        scope: 'session',
+        status: 'READY',
+        total_clips: 4,
+        processed_clips: 4,
+        download_url: '/api/v1/exports/exp-1/download',
+      },
+    ],
+    clipReviewedEvents: [
+      { clip_id: 'clip-1', session_id: 's1', review_status: 'APPROVED', review_note: 'Strong hook' },
     ],
   });
 
@@ -68,6 +106,9 @@ it('tracks SSE lifecycle, batches channel/session/2-phase clip events, and close
     globalSync: true,
     clipCutEvents: [],
     clipEnrichedEvents: [],
+    uploadEvents: [],
+    exportEvents: [],
+    clipReviewedEvents: [],
   });
 
   act(() => {

@@ -1,6 +1,13 @@
 import { useEffect, useState } from 'react';
 import { apiUrl } from '../../shared/api/client';
-import type { ClipCutStatus, ClipVlmStatus } from '../../shared/api/types';
+import type {
+  ClipCutStatus,
+  ClipReviewStatus,
+  ClipVlmStatus,
+  ExportScope,
+  ExportStatus,
+  UploadStatus,
+} from '../../shared/api/types';
 
 const events = [
   'channel.status',
@@ -10,6 +17,10 @@ const events = [
   'session.clip_enriched',
   'session.completed',
   'session.failed',
+  'upload.progress',
+  'export.progress',
+  'export.ready',
+  'clip.reviewed',
   'session.resync',
 ];
 
@@ -34,12 +45,45 @@ export interface ClipEnrichedSseEvent {
   image_url?: string | null;
 }
 
+export interface UploadProgressSseEvent {
+  upload_id: string;
+  channel_id?: string | null;
+  status: UploadStatus;
+  bytes_received: number;
+  total_bytes: number;
+  session_id?: string | null;
+  error_message?: string | null;
+}
+
+export interface ExportSseEvent {
+  job_id: string;
+  scope: ExportScope;
+  status: ExportStatus;
+  total_clips: number;
+  processed_clips: number;
+  file_size_bytes?: number | null;
+  expires_at?: string | null;
+  error_message?: string | null;
+  download_url?: string | null;
+}
+
+export interface ClipReviewedSseEvent {
+  clip_id: string;
+  session_id: string;
+  review_status: ClipReviewStatus;
+  review_note?: string | null;
+  reviewed_at?: string | null;
+}
+
 export interface StreamChange {
   sessionIds: string[];
   channelsChanged: boolean;
   globalSync: boolean;
   clipCutEvents: ClipCutSseEvent[];
   clipEnrichedEvents: ClipEnrichedSseEvent[];
+  uploadEvents: UploadProgressSseEvent[];
+  exportEvents: ExportSseEvent[];
+  clipReviewedEvents: ClipReviewedSseEvent[];
 }
 
 export function useSessionStream(onChange: (change: StreamChange) => void) {
@@ -54,6 +98,9 @@ export function useSessionStream(onChange: (change: StreamChange) => void) {
     let globalSync = false;
     let clipCutEvents: ClipCutSseEvent[] = [];
     let clipEnrichedEvents: ClipEnrichedSseEvent[] = [];
+    let uploadEvents: UploadProgressSseEvent[] = [];
+    let exportEvents: ExportSseEvent[] = [];
+    let clipReviewedEvents: ClipReviewedSseEvent[] = [];
 
     function scheduleFlush() {
       if (pending !== undefined) return;
@@ -65,12 +112,18 @@ export function useSessionStream(onChange: (change: StreamChange) => void) {
           globalSync,
           clipCutEvents,
           clipEnrichedEvents,
+          uploadEvents,
+          exportEvents,
+          clipReviewedEvents,
         };
         queuedSessions.clear();
         channelsChanged = false;
         globalSync = false;
         clipCutEvents = [];
         clipEnrichedEvents = [];
+        uploadEvents = [];
+        exportEvents = [];
+        clipReviewedEvents = [];
         onChange(change);
       }, 100);
     }
@@ -97,6 +150,27 @@ export function useSessionStream(onChange: (change: StreamChange) => void) {
       if (event.type === 'session.resync') {
         globalSync = true;
         channelsChanged = true;
+        scheduleFlush();
+        return;
+      }
+      if (event.type === 'upload.progress' && typeof payload.upload_id === 'string') {
+        uploadEvents.push(payload as unknown as UploadProgressSseEvent);
+        if (typeof payload.session_id === 'string') {
+          queuedSessions.add(payload.session_id);
+        }
+        scheduleFlush();
+        return;
+      }
+      if ((event.type === 'export.progress' || event.type === 'export.ready') && typeof payload.job_id === 'string') {
+        exportEvents.push(payload as unknown as ExportSseEvent);
+        scheduleFlush();
+        return;
+      }
+      if (event.type === 'clip.reviewed' && typeof payload.clip_id === 'string') {
+        clipReviewedEvents.push(payload as unknown as ClipReviewedSseEvent);
+        if (typeof payload.session_id === 'string') {
+          queuedSessions.add(payload.session_id);
+        }
         scheduleFlush();
         return;
       }

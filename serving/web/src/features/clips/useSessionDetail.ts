@@ -85,7 +85,11 @@ export function useSessionDetail(
             vlm_model: null,
             vlm_latency_ms: null,
             vlm_error: null,
+            review_status: 'UNREVIEWED',
+            review_note: null,
+            reviewed_at: null,
             product: null,
+            explanation: null,
           };
         }
         const enriched = matchingEnriched.find(

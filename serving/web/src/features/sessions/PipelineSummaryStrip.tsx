@@ -17,23 +17,30 @@ export function PipelineSummaryStrip({
   const watchedChannels = channels.filter(item => item.enabled).length;
 
   const metrics = [
-    { title: 'Active sessions', value: activeCount, Icon: Activity },
-    { title: 'Completed sessions', value: completedCount, Icon: CircleCheck },
-    { title: 'Live / watched', value: `${liveChannels} / ${watchedChannels}`, Icon: Radio },
+    { title: 'Active sessions', value: String(activeCount), detail: 'Currently capturing or processing', Icon: Activity },
+    { title: 'Completed sessions', value: String(completedCount), detail: 'Ready or partially ready', Icon: CircleCheck },
     {
-      title: 'Throughput',
-      value: telemetry ? `${telemetry.throughput_live_min_per_wall_min.toFixed(2)}×` : 'N/A',
+      title: 'Live / watched channels',
+      value: `${liveChannels} / ${watchedChannels}`,
+      detail: 'Channels monitored automatically',
+      Icon: Radio,
+    },
+    {
+      title: 'Processing speed',
+      value: telemetry ? `${telemetry.throughput_live_min_per_wall_min.toFixed(1)}x live speed` : 'Unavailable',
+      detail: telemetry ? `(last ${telemetry.window_minutes}m)` : 'Waiting for telemetry sample',
       Icon: Gauge,
     },
   ];
 
   return (
     <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-      {metrics.map(({ title, value, Icon }) => (
+      {metrics.map(({ title, value, detail, Icon }) => (
         <Card key={title} className="flex items-start justify-between gap-2">
-          <div>
+          <div className="min-w-0">
             <p className="text-xs font-medium text-muted sm:text-sm">{title}</p>
-            <p className="numeric mt-1 text-xl font-semibold sm:text-2xl">{value}</p>
+            <p className="numeric mt-1 text-lg font-semibold sm:text-xl">{value}</p>
+            <p className="mt-0.5 text-xs text-muted">{detail}</p>
           </div>
           <Icon size={18} className="shrink-0 text-accent" aria-hidden="true" />
         </Card>
