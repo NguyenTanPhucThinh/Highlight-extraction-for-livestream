@@ -1,4 +1,5 @@
-import { RotateCcw, Search } from 'lucide-react';
+import { RotateCcw, Search, SlidersHorizontal } from 'lucide-react';
+import { useState } from 'react';
 import type {
   ClipReviewStatus,
   ClipVlmStatus,
@@ -6,6 +7,7 @@ import type {
   LibraryClipsQuery,
   LibrarySortOrder,
 } from '../../shared/api/types';
+import { cn } from '../../shared/lib/utils';
 import { Button } from '../../shared/ui/button';
 import { Card } from '../../shared/ui/card';
 
@@ -66,6 +68,19 @@ export function filtersToQuery(
   };
 }
 
+function countSecondaryFilters(filters: LibraryFilterState): number {
+  return [
+    filters.channel_id,
+    filters.date_from,
+    filters.date_to,
+    filters.review_status,
+    filters.vlm_status,
+    filters.highlight_type,
+    filters.min_confidence,
+    filters.sort !== 'newest' ? filters.sort : '',
+  ].filter(Boolean).length;
+}
+
 export function CrossLibraryFilterBar({
   filters,
   channels,
@@ -77,28 +92,53 @@ export function CrossLibraryFilterBar({
   onChange: (next: LibraryFilterState) => void;
   onClear: () => void;
 }) {
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const active = hasActiveLibraryFilters(filters);
+  const secondaryFilterCount = countSecondaryFilters(filters);
 
   return (
     <Card data-testid="cross-library-filter-bar" className="space-y-3">
       <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="relative sm:col-span-2">
-          <Search size={16} className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-muted" aria-hidden="true" />
-          <input
-            type="search"
-            aria-label="Search shorts"
-            placeholder="Search products, promos, or highlight reasons..."
-            value={filters.q}
-            onChange={event => onChange({ ...filters, q: event.target.value })}
-            className="field w-full pl-9"
-          />
+        <div className="flex items-center gap-2 sm:col-span-2">
+          <div className="relative min-w-0 flex-1">
+            <Search
+              size={16}
+              className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-muted"
+              aria-hidden="true"
+            />
+            <input
+              type="search"
+              aria-label="Search shorts"
+              placeholder="Search products, promos, or highlight reasons..."
+              value={filters.q}
+              onChange={event => onChange({ ...filters, q: event.target.value })}
+              className="field w-full pl-9"
+            />
+          </div>
+
+          <Button
+            type="button"
+            variant="outline"
+            className="min-h-11 shrink-0 gap-1.5 px-3 sm:hidden"
+            aria-expanded={mobileFiltersOpen}
+            aria-controls="library-secondary-filters"
+            onClick={() => setMobileFiltersOpen(open => !open)}
+          >
+            <SlidersHorizontal size={15} aria-hidden="true" />
+            <span>Filters</span>
+            {secondaryFilterCount > 0 && (
+              <span className="numeric rounded-full bg-accent px-1.5 py-0.5 text-[11px] leading-none font-semibold text-white">
+                {secondaryFilterCount}
+              </span>
+            )}
+          </Button>
         </div>
 
         <select
           aria-label="Filter by channel"
           value={filters.channel_id}
           onChange={event => onChange({ ...filters, channel_id: event.target.value })}
-          className="field"
+          className={cn('field', !mobileFiltersOpen && 'hidden sm:block')}
         >
           <option value="">All channels</option>
           {channels.map(channel => (
@@ -114,7 +154,7 @@ export function CrossLibraryFilterBar({
           aria-label="Sort shorts"
           value={filters.sort}
           onChange={event => onChange({ ...filters, sort: event.target.value as LibrarySortOrder })}
-          className="field"
+          className={cn('field', !mobileFiltersOpen && 'hidden sm:block')}
         >
           <option value="newest">Sort: Newest</option>
           <option value="confidence">Sort: Confidence</option>
@@ -123,7 +163,10 @@ export function CrossLibraryFilterBar({
         </select>
       </div>
 
-      <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-6">
+      <div
+        id="library-secondary-filters"
+        className={cn('gap-2.5 sm:grid sm:grid-cols-2 lg:grid-cols-6', mobileFiltersOpen ? 'grid' : 'hidden')}
+      >
         <select
           aria-label="Review status"
           value={filters.review_status}

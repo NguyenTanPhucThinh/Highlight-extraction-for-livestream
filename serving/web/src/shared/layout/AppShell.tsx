@@ -270,8 +270,8 @@ export function AppShell({
 
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="sticky top-0 z-20 border-b border-line bg-surface/95 backdrop-blur-sm">
-          <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-3 px-4 sm:px-8">
-            <div className="flex min-w-0 items-center gap-2">
+          <div className="mx-auto flex min-h-14 max-w-7xl items-center justify-between gap-2 px-3 py-1.5 sm:h-14 sm:gap-3 sm:px-8 sm:py-0">
+            <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
               <Button
                 type="button"
                 variant="ghost"
@@ -281,15 +281,20 @@ export function AppShell({
               >
                 <Menu size={20} aria-hidden="true" />
               </Button>
-              <span className="truncate text-sm font-semibold text-ink lg:hidden">Highlight Workspace</span>
+              <span className="whitespace-nowrap text-sm font-semibold text-ink lg:hidden">Highlight Workspace</span>
             </div>
 
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-muted" role="status">
-                <span className="rounded-full border border-line bg-canvas px-2.5 py-1">
+            <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5 sm:gap-2">
+              <div
+                className="flex min-w-0 flex-wrap items-center justify-end gap-1.5 text-[11px] font-medium text-muted sm:gap-2 sm:text-xs"
+                role="status"
+              >
+                <span className="whitespace-nowrap rounded-full border border-line bg-canvas px-2 py-0.5 sm:px-2.5 sm:py-1">
                   {connectionLabel[connection]}
                 </span>
-                <span className="rounded-full border border-line bg-canvas px-2.5 py-1">{apiStatus}</span>
+                <span className="whitespace-nowrap rounded-full border border-line bg-canvas px-2 py-0.5 sm:px-2.5 sm:py-1">
+                  {apiStatus}
+                </span>
               </div>
               {onOpenUploadDrawer && (
                 <Button

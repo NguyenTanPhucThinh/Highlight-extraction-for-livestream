@@ -132,11 +132,17 @@ describe('LibraryPage', () => {
     await screen.findByTestId('library-channel-grid');
 
     const filterBar = screen.getByTestId('cross-library-filter-bar');
+    const filtersToggle = within(filterBar).getByRole('button', { name: /Filters/i });
+    expect(filtersToggle).toHaveAttribute('aria-expanded', 'false');
+    await user.click(filtersToggle);
+    expect(filtersToggle).toHaveAttribute('aria-expanded', 'true');
+
     await user.type(within(filterBar).getByLabelText('Search shorts'), 'cotton');
     await user.selectOptions(within(filterBar).getByLabelText('Review status'), 'APPROVED');
     await user.selectOptions(within(filterBar).getByLabelText('Highlight type'), 'flash_deal');
     await user.selectOptions(within(filterBar).getByLabelText('Minimum confidence'), '0.8');
     await user.selectOptions(within(filterBar).getByLabelText('Sort shorts'), 'confidence');
+    expect(filtersToggle).toHaveTextContent('4');
 
     expect(searchClipsSpy).toHaveBeenLastCalledWith(
       expect.objectContaining({

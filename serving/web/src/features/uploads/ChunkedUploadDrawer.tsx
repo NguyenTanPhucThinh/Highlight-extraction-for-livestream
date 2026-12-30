@@ -52,6 +52,7 @@ export function ChunkedUploadDrawer({
   const [sidecarBytesUploaded, setSidecarBytesUploaded] = useState(0);
 
   const abortRef = useRef<AbortController | null>(null);
+  const videoInputRef = useRef<HTMLInputElement | null>(null);
   const pauseRequestedRef = useRef(false);
   const cancelRequestedRef = useRef(false);
 
@@ -98,16 +99,7 @@ export function ChunkedUploadDrawer({
     };
   }, [videoFile]);
 
-  function resetAll() {
-    abortRef.current?.abort();
-    abortRef.current = null;
-    pauseRequestedRef.current = false;
-    cancelRequestedRef.current = false;
-    setVideoFile(null);
-    setVideoDurationSec(null);
-    setEventsFile(null);
-    setTranscriptFile(null);
-    setMetadataFile(null);
+  function resetUploadSessionState() {
     setPhase('idle');
     setError('');
     setUploadId(null);
@@ -119,8 +111,34 @@ export function ChunkedUploadDrawer({
     setSidecarBytesUploaded(0);
   }
 
+  function clearVideoFile() {
+    if (phase === 'uploading' || phase === 'completing' || phase === 'paused') return;
+    setVideoFile(null);
+    setVideoDurationSec(null);
+    if (videoInputRef.current) {
+      videoInputRef.current.value = '';
+    }
+    resetUploadSessionState();
+  }
+
+  function resetAll() {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    pauseRequestedRef.current = false;
+    cancelRequestedRef.current = false;
+    setVideoFile(null);
+    setVideoDurationSec(null);
+    if (videoInputRef.current) {
+      videoInputRef.current.value = '';
+    }
+    setEventsFile(null);
+    setTranscriptFile(null);
+    setMetadataFile(null);
+    resetUploadSessionState();
+  }
+
   function validateAndAssignFile(role: UploadFileRole, file: File | null) {
-    if (!file) return;
+    if (!file || phase === 'uploading' || phase === 'completing' || phase === 'paused') return;
     setError('');
     if (role === 'video') {
       if (!hasExtension(file.name, ['.mp4'])) {
@@ -136,6 +154,7 @@ export function ChunkedUploadDrawer({
         return;
       }
       setVideoFile(file);
+      resetUploadSessionState();
       return;
     }
     if (role === 'events') {
@@ -164,6 +183,7 @@ export function ChunkedUploadDrawer({
   function handleDrop(event: DragEvent<HTMLDivElement>) {
     event.preventDefault();
     setDragActive(false);
+    if (phase === 'uploading' || phase === 'completing' || phase === 'paused') return;
     const files = Array.from(event.dataTransfer.files);
     for (const file of files) {
       const lower = file.name.toLowerCase();
@@ -448,7 +468,7 @@ export function ChunkedUploadDrawer({
                 <button
                   type="button"
                   className="inline-flex min-h-11 items-center gap-1 text-xs font-medium text-muted hover:text-red-700"
-                  onClick={() => setVideoFile(null)}
+                  onClick={clearVideoFile}
                 >
                   <Trash2 size={13} aria-hidden="true" /> Clear
                 </button>
@@ -457,6 +477,7 @@ export function ChunkedUploadDrawer({
             <label className="mt-2 block text-xs text-muted">
               <span className="sr-only">Choose MP4 video file</span>
               <input
+                ref={videoInputRef}
                 type="file"
                 aria-label="Primary MP4 video file"
                 accept=".mp4,video/mp4"

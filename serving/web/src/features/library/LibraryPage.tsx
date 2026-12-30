@@ -2,6 +2,7 @@ import { Archive, ChevronRight, X } from 'lucide-react';
 import { useState } from 'react';
 import type { ExportScope } from '../../shared/api/types';
 import { dateLabel } from '../../shared/lib/format';
+import { cn } from '../../shared/lib/utils';
 import { Button } from '../../shared/ui/button';
 import { ExportConfigModal } from '../exports/ExportConfigModal';
 import { ChannelFolderGrid } from './ChannelFolderGrid';
@@ -55,7 +56,7 @@ export function LibraryPage() {
     Boolean(selectedChannel && selectedChannel.channel_id !== 'unassigned') || selectedClipIds.length > 0;
 
   return (
-    <div className="page-stack pb-20" data-testid="library-explorer">
+    <div className={cn('page-stack', selectedClipIds.length > 0 ? 'pb-20' : 'lg:pb-20')} data-testid="library-explorer">
       <div className="page-heading">
         <p className="eyebrow">Livestream Extraction</p>
         <h1>Shorts Library</h1>
@@ -167,7 +168,12 @@ export function LibraryPage() {
       {showChannelExportBar && (
         <div
           data-testid="library-export-bar"
-          className="sticky bottom-4 z-20 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200 bg-surface/95 p-3 shadow-lg backdrop-blur-sm"
+          className={cn(
+            'flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200 bg-surface/95 p-3 backdrop-blur-sm',
+            selectedClipIds.length > 0
+              ? 'sticky bottom-4 z-20 shadow-lg'
+              : 'shadow-sm lg:sticky lg:bottom-4 lg:z-20 lg:shadow-lg',
+          )}
         >
           <div className="flex flex-wrap items-center gap-3 text-sm">
             {selectedClipIds.length > 0 ? (

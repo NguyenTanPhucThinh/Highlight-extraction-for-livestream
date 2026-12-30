@@ -75,8 +75,17 @@ export interface ClipReviewedSseEvent {
   reviewed_at?: string | null;
 }
 
+const RELOAD_SESSION_EVENTS = new Set([
+  'session.progress',
+  'session.seed_detected',
+  'session.completed',
+  'session.failed',
+  'session.clip_cut',
+]);
+
 export interface StreamChange {
   sessionIds: string[];
+  reloadSessionIds: string[];
   channelsChanged: boolean;
   globalSync: boolean;
   clipCutEvents: ClipCutSseEvent[];
@@ -94,6 +103,7 @@ export function useSessionStream(onChange: (change: StreamChange) => void) {
     let pending: number | undefined;
     let polling: number | undefined;
     const queuedSessions = new Set<string>();
+    const queuedReloadSessions = new Set<string>();
     let channelsChanged = false;
     let globalSync = false;
     let clipCutEvents: ClipCutSseEvent[] = [];
@@ -108,6 +118,7 @@ export function useSessionStream(onChange: (change: StreamChange) => void) {
         pending = undefined;
         const change: StreamChange = {
           sessionIds: [...queuedSessions],
+          reloadSessionIds: [...queuedReloadSessions],
           channelsChanged,
           globalSync,
           clipCutEvents,
@@ -117,6 +128,7 @@ export function useSessionStream(onChange: (change: StreamChange) => void) {
           clipReviewedEvents,
         };
         queuedSessions.clear();
+        queuedReloadSessions.clear();
         channelsChanged = false;
         globalSync = false;
         clipCutEvents = [];
@@ -177,6 +189,9 @@ export function useSessionStream(onChange: (change: StreamChange) => void) {
       const sessionId = payload.session_id;
       if (typeof sessionId === 'string') {
         queuedSessions.add(sessionId);
+        if (RELOAD_SESSION_EVENTS.has(event.type)) {
+          queuedReloadSessions.add(sessionId);
+        }
         if (event.type === 'session.clip_cut' && typeof payload.clip_id === 'string') {
           clipCutEvents.push(payload as unknown as ClipCutSseEvent);
         } else if (event.type === 'session.clip_enriched' && typeof payload.clip_id === 'string') {

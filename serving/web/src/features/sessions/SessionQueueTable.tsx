@@ -154,7 +154,9 @@ export function SessionQueueTable({
                 </td>
                 <td className="numeric text-xs lg:py-3">
                   <span>{durationLabel(session.duration_sec)}</span>
-                  <span className="block text-muted">{session.clip_count} shorts</span>
+                  <span className="block text-muted">
+                    {session.clip_count} {session.clip_count === 1 ? 'short' : 'shorts'}
+                  </span>
                 </td>
                 <td className="numeric text-xs text-muted lg:py-3">{dateLabel(session.started_at)}</td>
                 <td className="col-span-2 flex justify-end gap-1 lg:table-cell lg:py-3 lg:text-right">

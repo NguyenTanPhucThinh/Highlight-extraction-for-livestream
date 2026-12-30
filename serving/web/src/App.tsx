@@ -37,6 +37,7 @@ export function App() {
   const onStreamChange = useCallback(
     ({
       sessionIds,
+      reloadSessionIds,
       channelsChanged,
       globalSync,
       clipCutEvents: cuts,
@@ -65,16 +66,10 @@ export function App() {
       if (reviewed.length) {
         setClipReviewedEvents(reviewed);
       }
-      const nonEnrichedSessions = sessionIds.filter(
-        id =>
-          (!enriched.some(item => item.session_id === id) &&
-            !reviewed.some(item => item.session_id === id)) ||
-          cuts.some(item => item.session_id === id),
-      );
-      if (nonEnrichedSessions.length) {
+      if (reloadSessionIds.length) {
         setSessionRevisions(current => {
           const next = { ...current };
-          for (const sessionId of nonEnrichedSessions) {
+          for (const sessionId of reloadSessionIds) {
             next[sessionId] = (next[sessionId] ?? 0) + 1;
           }
           return next;

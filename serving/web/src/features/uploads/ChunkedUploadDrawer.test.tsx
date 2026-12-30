@@ -255,4 +255,83 @@ describe('ChunkedUploadDrawer', () => {
       expect(abortUpload).toHaveBeenCalledWith('up-cancel-1');
     });
   });
+
+  it('resets stale uploadId and error phase when clearing or replacing the video file after a chunk failure', async () => {
+    const user = userEvent.setup();
+    const initUpload = vi
+      .spyOn(api, 'initUpload')
+      .mockResolvedValueOnce({
+        upload_id: 'up-failed-1',
+        channel_id: null,
+        status: 'INITIATED',
+        chunk_size_bytes: 5,
+        total_parts: 2,
+        total_bytes: 10,
+        bytes_received: 0,
+        minio_prefix: 'uploads/up-failed-1/',
+        expires_at: '2027-01-01T00:00:00Z',
+      })
+      .mockResolvedValueOnce({
+        upload_id: 'up-fresh-2',
+        channel_id: null,
+        status: 'INITIATED',
+        chunk_size_bytes: 6,
+        total_parts: 1,
+        total_bytes: 6,
+        bytes_received: 0,
+        minio_prefix: 'uploads/up-fresh-2/',
+        expires_at: '2027-01-01T00:00:00Z',
+      });
+
+    vi.spyOn(api, 'uploadPart')
+      .mockRejectedValueOnce(new Error('Network chunk failure'))
+      .mockResolvedValueOnce({
+        upload_id: 'up-fresh-2',
+        file_role: 'video',
+        part_number: 1,
+        part_bytes: 6,
+        etag: 'etag-fresh',
+        bytes_received: 6,
+        total_bytes: 6,
+        status: 'UPLOADING',
+      });
+
+    const completeUpload = vi.spyOn(api, 'completeUpload').mockResolvedValue({
+      upload_id: 'up-fresh-2',
+      status: 'COMPLETED',
+      session_id: 'sess-fresh-2',
+    });
+
+    render(
+      <MemoryRouter>
+        <ChunkedUploadDrawer open onClose={() => {}} channels={channels} />
+      </MemoryRouter>,
+    );
+
+    const videoInput = screen.getByLabelText('Primary MP4 video file');
+    const firstFile = new File([new Uint8Array(10)], 'first.mp4', { type: 'video/mp4' });
+    await user.upload(videoInput, firstFile);
+    await user.click(screen.getByRole('button', { name: 'Start Upload' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Network chunk failure');
+    expect(screen.getByRole('button', { name: 'Retry Upload' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Cancel Upload' })).toBeInTheDocument();
+
+    // Clearing the video file resets uploadId, error banner, and phase back to idle
+    await user.click(screen.getByRole('button', { name: 'Clear' }));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Cancel Upload' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Start Upload' })).toBeDisabled();
+
+    // Uploading a replacement file starts a fresh upload instead of resuming the stale uploadId
+    const secondFile = new File([new Uint8Array(6)], 'replacement.mp4', { type: 'video/mp4' });
+    await user.upload(videoInput, secondFile);
+    expect(screen.getByRole('button', { name: 'Start Upload' })).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: 'Start Upload' }));
+
+    await waitFor(() => {
+      expect(initUpload).toHaveBeenCalledTimes(2);
+      expect(completeUpload).toHaveBeenCalledWith('up-fresh-2');
+    });
+  });
 });

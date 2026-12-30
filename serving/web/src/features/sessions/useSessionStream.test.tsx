@@ -28,6 +28,7 @@ it('tracks SSE lifecycle, batches channel/session/2-phase/upload/export/review e
   expect(result.current).toBe('live');
   expect(refresh).toHaveBeenLastCalledWith({
     sessionIds: [],
+    reloadSessionIds: [],
     channelsChanged: true,
     globalSync: true,
     clipCutEvents: [],
@@ -73,6 +74,7 @@ it('tracks SSE lifecycle, batches channel/session/2-phase/upload/export/review e
   });
   expect(refresh).toHaveBeenLastCalledWith({
     sessionIds: ['s1'],
+    reloadSessionIds: ['s1'],
     channelsChanged: true,
     globalSync: false,
     clipCutEvents: [{ session_id: 's1', clip_id: 'clip-1', highlight_id: 'hl-1', vlm_status: 'PENDING' }],
@@ -102,6 +104,7 @@ it('tracks SSE lifecycle, batches channel/session/2-phase/upload/export/review e
   });
   expect(refresh).toHaveBeenLastCalledWith({
     sessionIds: [],
+    reloadSessionIds: [],
     channelsChanged: true,
     globalSync: true,
     clipCutEvents: [],
@@ -124,5 +127,71 @@ it('tracks SSE lifecycle, batches channel/session/2-phase/upload/export/review e
 
   unmount();
   expect(source.close).toHaveBeenCalledOnce();
+  vi.useRealTimers();
+});
+
+it('includes session_id in reloadSessionIds when session.clip_enriched and session.completed flush together, and leaves reloadSessionIds empty for pure enrichment/review batches', () => {
+  vi.useFakeTimers();
+  const connections: TestSource[] = [];
+  class TestSource extends EventTarget {
+    onopen = () => {};
+    onerror = () => {};
+    close = vi.fn();
+    constructor(readonly url: string) {
+      super();
+      connections.push(this);
+    }
+  }
+  vi.stubGlobal('EventSource', TestSource);
+  const refresh = vi.fn();
+  const { unmount } = renderHook(() => useSessionStream(refresh));
+  const [source] = connections;
+
+  // Batch 1: pure session.clip_enriched (+ clip.reviewed) -> reloadSessionIds must be empty
+  act(() => {
+    source.dispatchEvent(
+      new MessageEvent('session.clip_enriched', {
+        data: '{"session_id":"s1","clip_id":"clip-1","highlight_id":"hl-1","vlm_status":"READY","product_name":"Tee"}',
+      }),
+    );
+    source.dispatchEvent(
+      new MessageEvent('clip.reviewed', {
+        data: '{"clip_id":"clip-1","session_id":"s1","review_status":"APPROVED"}',
+      }),
+    );
+    vi.advanceTimersByTime(100);
+  });
+  expect(refresh).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      sessionIds: ['s1'],
+      reloadSessionIds: [],
+    }),
+  );
+
+  // Batch 2: session.clip_enriched + session.completed in same 100ms batch -> reloadSessionIds includes s1
+  act(() => {
+    source.dispatchEvent(
+      new MessageEvent('session.clip_enriched', {
+        data: '{"session_id":"s1","clip_id":"clip-2","highlight_id":"hl-2","vlm_status":"READY","product_name":"Serum"}',
+      }),
+    );
+    source.dispatchEvent(
+      new MessageEvent('session.completed', {
+        data: '{"session_id":"s1","status":"READY"}',
+      }),
+    );
+    vi.advanceTimersByTime(100);
+  });
+  expect(refresh).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      sessionIds: ['s1'],
+      reloadSessionIds: ['s1'],
+      clipEnrichedEvents: [
+        { session_id: 's1', clip_id: 'clip-2', highlight_id: 'hl-2', vlm_status: 'READY', product_name: 'Serum' },
+      ],
+    }),
+  );
+
+  unmount();
   vi.useRealTimers();
 });
