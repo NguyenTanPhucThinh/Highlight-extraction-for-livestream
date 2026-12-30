@@ -1070,6 +1070,208 @@ def test_ac3_ac4_tiktok_adapter_device_blocked_rate_limit_and_secret_hygiene(cap
         assert "web.close" in closed
 
 
+def test_phase1_ac1_run_ws_listener_live_end_event_returns_live_ended_without_on_disconnect() -> None:
+    tiktok_mod = _tiktok_mod()
+
+    class _FakeLiveEndEvent:
+        pass
+
+    class _FakeControlEvent:
+        def __init__(self, action: int) -> None:
+            self.action = action
+
+    class _FakeConnectEvent:
+        pass
+
+    teardown_log: list[str] = []
+
+    class _FakeWeb:
+        async def close(self) -> None:
+            teardown_log.append("web.close")
+
+    class _FakeClient:
+        def __init__(self) -> None:
+            self.web = _FakeWeb()
+            self.listeners: dict[type[Any], list[Any]] = {}
+
+        def add_listener(self, event_cls: type[Any], handler: Any) -> None:
+            self.listeners.setdefault(event_cls, []).append(handler)
+
+        async def start(self, *args: Any, **kwargs: Any) -> None:
+            for handler in self.listeners.get(_FakeLiveEndEvent, []):
+                res = handler(_FakeLiveEndEvent())
+                if asyncio.iscoroutine(res):
+                    await res
+
+        async def disconnect(self, *, close_client: bool = True) -> None:
+            teardown_log.append(f"disconnect(close_client={close_client})")
+
+    adapter = tiktok_mod.TikTokLiveAdapter(
+        "synthetic_creator",
+        client_factory=lambda **_: _FakeClient(),
+        event_classes={
+            "live_end": _FakeLiveEndEvent,
+            "control": _FakeControlEvent,
+            "connect": _FakeConnectEvent,
+        },
+    )
+    live_end_calls: list[str] = []
+    disconnect_calls: list[str] = []
+    status = asyncio.run(
+        adapter.run_ws_listener(
+            room_id="123456",
+            on_event=lambda _ev: None,
+            on_live_end=lambda: live_end_calls.append("ended"),
+            on_disconnect=lambda: disconnect_calls.append("disconnected"),
+        )
+    )
+    assert status == "LIVE_ENDED"
+    assert live_end_calls == ["ended"]
+    assert disconnect_calls == []
+    assert teardown_log == ["disconnect(close_client=False)", "web.close"]
+
+    # Optional on_live_end=None also returns LIVE_ENDED cleanly
+    teardown_log.clear()
+    status_no_cb = asyncio.run(
+        adapter.run_ws_listener(
+            room_id="123456",
+            on_event=lambda _ev: None,
+        )
+    )
+    assert status_no_cb == "LIVE_ENDED"
+    assert teardown_log == ["disconnect(close_client=False)", "web.close"]
+
+
+@pytest.mark.parametrize(
+    ("action", "expected_status", "expected_live_end", "expected_disconnect"),
+    [
+        (3, "LIVE_ENDED", 1, 0),
+        (1, "DISCONNECTED", 0, 1),
+    ],
+)
+def test_phase1_ac1_run_ws_listener_control_event_finish_vs_pause(
+    action: int,
+    expected_status: str,
+    expected_live_end: int,
+    expected_disconnect: int,
+) -> None:
+    tiktok_mod = _tiktok_mod()
+
+    class _FakeLiveEndEvent:
+        pass
+
+    class _FakeControlEvent:
+        def __init__(self, act: int) -> None:
+            self.action = act
+
+    class _FakeConnectEvent:
+        pass
+
+    teardown_log: list[str] = []
+
+    class _FakeWeb:
+        async def close(self) -> None:
+            teardown_log.append("web.close")
+
+    class _FakeClient:
+        def __init__(self) -> None:
+            self.web = _FakeWeb()
+            self.listeners: dict[type[Any], list[Any]] = {}
+
+        def add_listener(self, event_cls: type[Any], handler: Any) -> None:
+            self.listeners.setdefault(event_cls, []).append(handler)
+
+        async def start(self, *args: Any, **kwargs: Any) -> None:
+            for handler in self.listeners.get(_FakeConnectEvent, []):
+                res = handler(_FakeConnectEvent())
+                if asyncio.iscoroutine(res):
+                    await res
+            for handler in self.listeners.get(_FakeControlEvent, []):
+                res = handler(_FakeControlEvent(action))
+                if asyncio.iscoroutine(res):
+                    await res
+
+        async def disconnect(self, *, close_client: bool = True) -> None:
+            teardown_log.append(f"disconnect(close_client={close_client})")
+
+    adapter = tiktok_mod.TikTokLiveAdapter(
+        "synthetic_creator",
+        client_factory=lambda **_: _FakeClient(),
+        event_classes={
+            "live_end": _FakeLiveEndEvent,
+            "control": _FakeControlEvent,
+            "connect": _FakeConnectEvent,
+        },
+    )
+    connect_calls: list[str] = []
+    live_end_calls: list[str] = []
+    disconnect_calls: list[str] = []
+
+    status = asyncio.run(
+        adapter.run_ws_listener(
+            room_id="123456",
+            on_event=lambda _ev: None,
+            on_connect=lambda: connect_calls.append("connected"),
+            on_live_end=lambda: live_end_calls.append("ended"),
+            on_disconnect=lambda: disconnect_calls.append("disconnected"),
+        )
+    )
+    assert status == expected_status
+    assert len(connect_calls) == 1
+    assert len(live_end_calls) == expected_live_end
+    assert len(disconnect_calls) == expected_disconnect
+    assert teardown_log == ["disconnect(close_client=False)", "web.close"]
+
+
+def test_phase1_ac1_run_ws_listener_typed_errors_and_teardown() -> None:
+    tiktok_mod = _tiktok_mod()
+    SignatureRateLimitError = type("SignatureRateLimitError", (Exception,), {})
+    AgeRestrictedError = type("AgeRestrictedError", (Exception,), {})
+
+    def _run_case(exc_cls: type[Exception], expected_cls: type[Exception]) -> None:
+        teardown_log: list[str] = []
+
+        class _ErrWeb:
+            async def close(self) -> None:
+                teardown_log.append("web.close")
+
+        class _ErrClient:
+            def __init__(self) -> None:
+                self.web = _ErrWeb()
+
+            def add_listener(self, event_cls: type[Any], handler: Any) -> None:
+                return None
+
+            async def start(self, *args: Any, **kwargs: Any) -> None:
+                raise exc_cls("synthetic failure")
+
+            async def disconnect(self, *, close_client: bool = True) -> None:
+                teardown_log.append(f"disconnect(close_client={close_client})")
+
+        adapter = tiktok_mod.TikTokLiveAdapter(
+            "synthetic_creator",
+            client_factory=lambda **_: _ErrClient(),
+            event_classes={},
+        )
+        live_end_calls: list[str] = []
+        with pytest.raises(expected_cls):
+            asyncio.run(
+                adapter.run_ws_listener(
+                    room_id="123456",
+                    on_event=lambda _ev: None,
+                    on_live_end=lambda: live_end_calls.append("ended"),
+                )
+            )
+        assert live_end_calls == []
+        assert teardown_log == ["disconnect(close_client=False)", "web.close"]
+
+    for exc_cls, expected_cls in (
+        (SignatureRateLimitError, tiktok_mod.RateLimitBackoffError),
+        (AgeRestrictedError, tiktok_mod.AgeRestrictedStreamError),
+    ):
+        _run_case(exc_cls, expected_cls)
+
+
 # ===========================================================================
 # AC 5 & AC 6: Clock Sync, Dedup, ActiveShoppingSnapshot & Zero-PII 5s Counts
 # ===========================================================================
@@ -1449,6 +1651,155 @@ def test_ac4_recorder_device_blocked_degrades_ws_while_continuing_capture(
     assert all(f.has_chat is False for f in art1.event.frames_5s)
     assert (settings.minio_bucket, session_segment_ts_key(sid, 1)) in s3.objects
     assert (settings.minio_bucket, session_audio_flac_key(sid, 1)) in s3.objects
+
+
+def test_phase1_ac2_recorder_mark_ws_connected_restores_state_and_updates_db(
+    synthetic_video_22s: Path, tmp_path: Path
+) -> None:
+    recorder_mod = _recorder_mod()
+    settings = Settings()
+    sid = str(uuid4())
+    seg_dir = tmp_path / "segs_recover"
+    seg_dir.mkdir()
+    cmd = recorder_mod.build_rolling_segment_cmd(synthetic_video_22s, seg_dir / "seg_%05d.ts", seg_duration_sec=10)
+    assert subprocess.run(cmd, capture_output=True, check=False).returncode == 0
+    ts_files = sorted(seg_dir.glob("seg_*.ts"))
+
+    s3 = FakeS3Client()
+    producer = FakeKafkaProducer()
+    db_engine = RecordingFakeEngine()
+    recorder = recorder_mod.RollingSegmentRecorder(
+        session_id=sid,
+        source_mode="live",
+        settings=settings,
+        recording_started_at="2026-12-29T10:00:00Z",
+        s3_client=s3,
+        kafka_producer=producer,
+        db_engine=db_engine,
+        ws_status="CONNECTED",
+        has_chat_enabled=True,
+        work_dir=tmp_path / "work",
+    )
+
+    recorder.mark_ws_degraded("WS_DISCONNECTED")
+    art0 = recorder.process_closed_segment(0, ts_files[0], [], is_final_segment=False)
+    assert art0.event.ws_status == "DEGRADED"
+    assert all(f.has_chat is False for f in art0.event.frames_5s)
+
+    db_engine.executed.clear()
+    recorder.mark_ws_connected()
+    assert recorder.ws_status == "CONNECTED"
+    assert recorder.has_chat_enabled is True
+    assert any(
+        "UPDATE SESSIONS" in sql.upper()
+        and ("CONNECTED" in sql.upper() or params.get("ws_status") == "CONNECTED")
+        and ("ERROR_MESSAGE = NULL" in " ".join(sql.upper().split()) or params.get("error_message") is None)
+        for sql, params in db_engine.executed
+    )
+
+    art1 = recorder.process_closed_segment(1, ts_files[1], [], is_final_segment=False)
+    assert art1.event.ws_status == "CONNECTED"
+    assert all(f.has_chat is True for f in art1.event.frames_5s)
+
+
+def test_phase1_ac2_recorder_mark_ws_connected_propagates_lease_lost_and_swallows_db_error(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    recorder_mod = _recorder_mod()
+    watcher_mod = _watcher_mod()
+
+    class _RaisingBeginEngine:
+        def __init__(self, exc: Exception) -> None:
+            self._exc = exc
+
+        @contextmanager
+        def begin(self) -> Any:
+            raise self._exc
+            yield
+
+    # Single-fault 1: LeaseLost propagates out of mark_ws_connected()
+    rec_lease = recorder_mod.RollingSegmentRecorder(
+        session_id=str(uuid4()),
+        source_mode="live",
+        settings=Settings(),
+        recording_started_at="2026-12-29T10:00:00Z",
+        s3_client=FakeS3Client(),
+        kafka_producer=FakeKafkaProducer(),
+        db_engine=_RaisingBeginEngine(watcher_mod.LeaseLost("lease lost by competing worker")),
+        ws_status="DEGRADED",
+        has_chat_enabled=False,
+        work_dir=tmp_path / "work_lease",
+    )
+    with pytest.raises(watcher_mod.LeaseLost):
+        rec_lease.mark_ws_connected()
+
+    # Single-fault 2: transient DB error is swallowed and logged without crashing
+    rec_db_err = recorder_mod.RollingSegmentRecorder(
+        session_id=str(uuid4()),
+        source_mode="live",
+        settings=Settings(),
+        recording_started_at="2026-12-29T10:00:00Z",
+        s3_client=FakeS3Client(),
+        kafka_producer=FakeKafkaProducer(),
+        db_engine=_RaisingBeginEngine(RuntimeError("transient postgres connection reset")),
+        ws_status="DEGRADED",
+        has_chat_enabled=False,
+        work_dir=tmp_path / "work_db_err",
+    )
+    with caplog.at_level(logging.WARNING):
+        rec_db_err.mark_ws_connected()
+
+    assert rec_db_err.ws_status == "CONNECTED"
+    assert rec_db_err.has_chat_enabled is True
+    assert len(caplog.records) >= 1
+
+
+def test_phase1_ac2_recorder_process_closed_segment_snapshots_ws_state_atomically(
+    synthetic_video_22s: Path, tmp_path: Path
+) -> None:
+    recorder_mod = _recorder_mod()
+    settings = Settings()
+    sid = str(uuid4())
+    seg_dir = tmp_path / "segs_atomic"
+    seg_dir.mkdir()
+    cmd = recorder_mod.build_rolling_segment_cmd(synthetic_video_22s, seg_dir / "seg_%05d.ts", seg_duration_sec=10)
+    assert subprocess.run(cmd, capture_output=True, check=False).returncode == 0
+    ts_files = sorted(seg_dir.glob("seg_*.ts"))
+
+    recorder_holder: list[Any] = []
+
+    class _DegradingDuringUploadS3(FakeS3Client):
+        def __init__(self) -> None:
+            super().__init__()
+            self._triggered = False
+
+        def upload_file(self, Filename: str, Bucket: str, Key: str, ExtraArgs: Mapping[str, Any] | None = None) -> None:
+            if not self._triggered and recorder_holder:
+                self._triggered = True
+                recorder_holder[0].mark_ws_degraded("MID_SEGMENT_DEGRADE")
+            super().upload_file(Filename, Bucket, Key, ExtraArgs=ExtraArgs)
+
+    recorder = recorder_mod.RollingSegmentRecorder(
+        session_id=sid,
+        source_mode="live",
+        settings=settings,
+        recording_started_at="2026-12-29T10:00:00Z",
+        s3_client=_DegradingDuringUploadS3(),
+        kafka_producer=FakeKafkaProducer(),
+        db_engine=RecordingFakeEngine(),
+        ws_status="CONNECTED",
+        has_chat_enabled=True,
+        work_dir=tmp_path / "work_atomic",
+    )
+    recorder_holder.append(recorder)
+
+    art0 = recorder.process_closed_segment(0, ts_files[0], [], is_final_segment=False)
+    assert art0.event.ws_status == "CONNECTED"
+    assert all(f.has_chat is True for f in art0.event.frames_5s)
+
+    art1 = recorder.process_closed_segment(1, ts_files[1], [], is_final_segment=False)
+    assert art1.event.ws_status == "DEGRADED"
+    assert all(f.has_chat is False for f in art1.event.frames_5s)
 
 
 def test_ac7_media_error_and_timeout_single_fault_handling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
