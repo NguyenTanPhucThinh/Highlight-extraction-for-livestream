@@ -935,3 +935,506 @@ def test_ac7_library_endpoints_pagination_verified(trace_stack):
         assert body["limit"] == 1
         assert body["offset"] == 1
         assert len(body["items"]) == 1
+
+
+# ===========================================================================
+# Phase 2 Independent Verification: Single-Fault Isolation, Boundaries & Parity
+# ===========================================================================
+
+
+def test_phase2_trace_single_fault_validation_and_boundaries(trace_stack):
+    engine, _, build_app = trace_stack
+    sid = _insert_session(engine)
+    for idx in range(3):
+        _insert_trace(
+            engine,
+            session_id=sid,
+            entity_type="segment",
+            entity_id=str(idx),
+            stage="collect_segment",
+            service_name="collector",
+            status="SUCCEEDED",
+            seconds_ago=10 - idx,
+        )
+
+    with TestClient(build_app()) as client:
+        # Invalid UUID path param (single fault)
+        _assert_problem(client.get("/api/v1/operator/sessions/not-a-uuid/trace"), 422, "VALIDATION_ERROR")
+
+        # Valid boundaries
+        lim1 = client.get(f"/api/v1/operator/sessions/{sid}/trace?limit=1")
+        assert lim1.status_code == 200
+        b1 = lim1.json()
+        assert b1["has_trace_data"] is True
+        assert b1["total"] == 3
+        assert len(b1["spans"]) == 1
+        assert b1["has_more"] is True
+        assert b1["limit"] == 1
+
+        lim500 = client.get(f"/api/v1/operator/sessions/{sid}/trace?limit=500")
+        assert lim500.status_code == 200
+        b500 = lim500.json()
+        assert len(b500["spans"]) == 3
+        assert b500["has_more"] is False
+        assert b500["limit"] == 500
+
+        past_end = client.get(f"/api/v1/operator/sessions/{sid}/trace?offset=100")
+        assert past_end.status_code == 200
+        bp = past_end.json()
+        assert bp["has_trace_data"] is True
+        assert bp["spans"] == []
+        assert bp["total"] == 3
+        assert bp["has_more"] is False
+
+
+def test_phase2_trace_summary_invalid_uuid_rank_tiebreaker_and_pg_dialect(trace_stack):
+    engine, _, build_app = trace_stack
+    sid = _insert_session(engine)
+
+    # Three highlights with identical confidence=0.85 to verify tie-breaker:
+    # confidence DESC, start_sec ASC, id ASC
+    _s1, hid_early, _c1 = _insert_highlight_and_clip(
+        engine, session_id=sid, run_start_frame=0, seed_frame=1,
+        start_sec=0.0, end_sec=20.0, confidence=0.85,
+    )
+    _s2, hid_tie_a, _c2 = _insert_highlight_and_clip(
+        engine, session_id=sid, run_start_frame=2, seed_frame=3,
+        start_sec=10.0, end_sec=25.0, confidence=0.85,
+    )
+    _s3, hid_tie_b, _c3 = _insert_highlight_and_clip(
+        engine, session_id=sid, run_start_frame=4, seed_frame=5,
+        start_sec=10.0, end_sec=30.0, confidence=0.85,
+    )
+
+    with TestClient(build_app()) as client:
+        _assert_problem(
+            client.get("/api/v1/operator/sessions/not-a-uuid/trace/summary"),
+            422,
+            "VALIDATION_ERROR",
+        )
+        res = client.get(f"/api/v1/operator/sessions/{sid}/trace/summary")
+        assert res.status_code == 200
+        highlights = res.json()["highlights"]
+        expected_tie_order = sorted([hid_tie_a, hid_tie_b])
+        assert [h["highlight_id"] for h in highlights] == [hid_early, *expected_tie_order]
+        assert [h["rank"] for h in highlights] == [1, 2, 3]
+
+    # PostgreSQL dialect SQL compatibility check for trace summary
+    from serving.api.routes.operator import get_session_trace_summary
+
+    executed: list[tuple[str, dict]] = []
+
+    class _FakeResult:
+        def __init__(self, scalar_val=None, rows=None):
+            self._scalar = scalar_val
+            self._rows = rows or []
+
+        def scalar_one_or_none(self):
+            return self._scalar
+
+        def mappings(self):
+            return self
+
+        def all(self):
+            return self._rows
+
+    class _FakeConn:
+        def execute(self, stmt, params=None):
+            sql_text = str(stmt)
+            executed.append((sql_text, dict(params or {})))
+            if "FROM sessions" in sql_text:
+                return _FakeResult(scalar_val=str(sid))
+            return _FakeResult(rows=[])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    fake_resources = SimpleNamespace(
+        db_engine=SimpleNamespace(dialect=SimpleNamespace(name="postgresql"), connect=lambda: _FakeConn())
+    )
+    summary = get_session_trace_summary(uuid4(), fake_resources)
+    assert summary.has_trace_data is False
+    assert summary.total_spans == 0
+    assert len(summary.stages) == 7
+    assert executed
+    for sql_text, _params in executed:
+        assert "julianday" not in sql_text.lower()
+    assert any("ROW_NUMBER() OVER" in sql_text for sql_text, _ in executed)
+
+
+@pytest.mark.parametrize(
+    "url_builder",
+    [
+        lambda _sid, cid: f"/api/v1/operator/sessions/not-a-uuid/highlights/{cid}/lineage",
+        lambda sid, _cid: f"/api/v1/operator/sessions/{sid}/highlights/not-a-uuid/lineage",
+        lambda sid, cid: f"/api/v1/operator/sessions/{sid}/highlights/{cid}/lineage?segment_offset=-1",
+        lambda sid, cid: f"/api/v1/operator/sessions/{sid}/highlights/{cid}/lineage?segment_limit=0",
+        lambda sid, cid: f"/api/v1/operator/sessions/{sid}/highlights/{cid}/lineage?segment_limit=201",
+    ],
+)
+def test_phase2_lineage_single_fault_validation(trace_stack, url_builder):
+    engine, _, build_app = trace_stack
+    sid = _insert_session(engine)
+    _seed_id, _hid, cid = _insert_highlight_and_clip(
+        engine, session_id=sid, run_start_frame=0, seed_frame=1,
+        start_sec=0.0, end_sec=10.0, confidence=0.9,
+    )
+    with TestClient(build_app()) as client:
+        _assert_problem(client.get(url_builder(sid, cid)), 422, "VALIDATION_ERROR")
+
+
+def test_phase2_lineage_boundaries_and_secret_redaction(trace_stack):
+    engine, settings, build_app = trace_stack
+    sid = _insert_session(engine)
+    for idx in range(3):
+        _insert_segment(engine, session_id=sid, segment_index=idx, start_sec=idx * 10.0, end_sec=(idx + 1) * 10.0)
+
+    _seed_id, _hid, cid = _insert_highlight_and_clip(
+        engine, session_id=sid, run_start_frame=0, seed_frame=1,
+        start_sec=0.0, end_sec=30.0, confidence=0.91,
+    )
+
+    secret_traceback = (
+        "Traceback (most recent call last):\n"
+        '  File "worker.py", line 10, in run\n'
+        f"RuntimeError: failed with api_key={settings.vlm_api_key} password={settings.postgres_password} "
+        "token=sk-secret9876543210"
+    )
+    for idx in range(3):
+        _insert_trace(
+            engine,
+            session_id=sid,
+            entity_type="segment",
+            entity_id=str(idx),
+            stage="collect_segment",
+            service_name="collector",
+            status="FAILED" if idx == 0 else "SUCCEEDED",
+            metadata={
+                "api_key": settings.vlm_api_key,
+                "password": settings.postgres_password,
+                "safe_key": "ok",
+            },
+            error_message=secret_traceback if idx == 0 else None,
+            seconds_ago=30 - idx,
+        )
+    _insert_trace(
+        engine,
+        session_id=sid,
+        entity_type="clip",
+        entity_id=cid,
+        stage="clip_cut",
+        service_name="cutter",
+        status="FAILED",
+        metadata={"token": "sk-secret9876543210", "codec": "copy"},
+        error_message=secret_traceback,
+        seconds_ago=5,
+    )
+
+    with TestClient(build_app()) as client:
+        # Boundary segment_limit=1
+        lim1 = client.get(f"/api/v1/operator/sessions/{sid}/highlights/{cid}/lineage?segment_limit=1")
+        assert lim1.status_code == 200
+        b1 = lim1.json()
+        assert b1["segment_limit"] == 1
+        assert len(b1["steps"][0]["spans"]) == 1
+        assert b1["steps"][0]["has_more_spans"] is True
+
+        # Boundary segment_limit=200 + secret/traceback redaction across response
+        lim200 = client.get(f"/api/v1/operator/sessions/{sid}/highlights/{cid}/lineage?segment_limit=200")
+        assert lim200.status_code == 200
+        assert settings.vlm_api_key not in lim200.text
+        assert settings.postgres_password not in lim200.text
+        assert "sk-secret9876543210" not in lim200.text
+        assert "Traceback" not in lim200.text
+
+        b200 = lim200.json()
+        step1 = b200["steps"][0]
+        assert len(step1["spans"]) == 3
+        assert step1["has_more_spans"] is False
+        assert step1["spans"][0]["metadata_json"].get("safe_key") == "ok"
+        assert "api_key" not in step1["spans"][0]["metadata_json"]
+        assert "password" not in step1["spans"][0]["metadata_json"]
+        step6 = b200["steps"][5]
+        assert step6["status"] == "FAILED"
+        assert step6["error_message"] is not None
+        assert "Traceback" not in step6["error_message"]
+        assert settings.vlm_api_key not in step6["error_message"]
+
+
+def test_phase2_lineage_status_precedence_matrix_and_pg_dialect(trace_stack):
+    engine, _, build_app = trace_stack
+    sid = _insert_session(engine)
+    for idx in range(2):
+        _insert_segment(engine, session_id=sid, segment_index=idx, start_sec=idx * 10.0, end_sec=(idx + 1) * 10.0)
+
+    # Create highlight directly with source_seed_id=NULL to verify nullable seed lineage
+    hid = make_highlight_id(sid, 0.0, 20.0)
+    cid = str(uuid4())
+    now = datetime.now(UTC).isoformat()
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO highlights "
+                "(id, session_id, batch_seq, source_seed_id, start_sec, end_sec, confidence, "
+                "expansion_mode, head_version, created_at) "
+                "VALUES (:id, :sid, 0, NULL, 0.0, 20.0, 0.88, 'fixed', 'fallback', :at)"
+            ),
+            {"id": hid, "sid": sid, "at": now},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO clips "
+                "(id, session_id, highlight_id, cut_status, clip_minio_uri, cut_mode, "
+                "actual_start_sec, actual_end_sec, duration_sec, file_size_bytes, cut_latency_ms, "
+                "vlm_status, created_at, updated_at) "
+                "VALUES (:cid, :sid, :hid, 'READY', :uri, 'stream_copy', 0.0, 20.0, 20.0, 512, 50, "
+                "'PENDING', :at, :at)"
+            ),
+            {"cid": cid, "sid": sid, "hid": hid, "uri": f"s3://test-bucket/clips/{sid}/{hid}.mp4", "at": now},
+        )
+
+    # Step 1 (collect_segment): RETRYING > RUNNING
+    _insert_trace(
+        engine, session_id=sid, entity_type="segment", entity_id="0",
+        stage="collect_segment", service_name="collector", status="RETRYING", seconds_ago=60,
+    )
+    _insert_trace(
+        engine, session_id=sid, entity_type="segment", entity_id="1",
+        stage="collect_segment", service_name="collector", status="RUNNING", seconds_ago=59,
+    )
+    # Step 2 (stt_api): RUNNING > PENDING
+    _insert_trace(
+        engine, session_id=sid, entity_type="segment", entity_id="0",
+        stage="stt_api", service_name="stt", status="RUNNING", seconds_ago=58,
+    )
+    _insert_trace(
+        engine, session_id=sid, entity_type="segment", entity_id="1",
+        stage="stt_api", service_name="stt", status="QUEUED", seconds_ago=57,
+    )
+    # Step 3 (feature_encode): PENDING > SUCCEEDED
+    _insert_trace(
+        engine, session_id=sid, entity_type="segment", entity_id="0",
+        stage="feature_encode", service_name="model-service", status="QUEUED", seconds_ago=56,
+    )
+    _insert_trace(
+        engine, session_id=sid, entity_type="segment", entity_id="1",
+        stage="feature_encode", service_name="model-service", status="SUCCEEDED", seconds_ago=55,
+    )
+    # Step 4 (model2_predict): SUCCEEDED > SKIPPED (matched by segment fallback)
+    _insert_trace(
+        engine, session_id=sid, entity_type="segment", entity_id="0",
+        stage="model2_predict", service_name="spark", status="SUCCEEDED", seconds_ago=54,
+    )
+    _insert_trace(
+        engine, session_id=sid, entity_type="segment", entity_id="1",
+        stage="model2_predict", service_name="spark", status="SKIPPED", seconds_ago=53,
+    )
+    # Step 5 (expand_clip): matched by metadata highlight_id when source_seed_id is NULL
+    _insert_trace(
+        engine, session_id=sid, entity_type="seed", entity_id=hid,
+        stage="expand_clip", service_name="spark", status="SUCCEEDED",
+        metadata={"highlight_id": hid}, seconds_ago=52,
+    )
+    # Step 6 (clip_cut): pure SKIPPED
+    _insert_trace(
+        engine, session_id=sid, entity_type="clip", entity_id=cid,
+        stage="clip_cut", service_name="cutter", status="SKIPPED", seconds_ago=51,
+    )
+    # Step 7 (vlm_enrich): no spans -> MISSING
+
+    with TestClient(build_app()) as client:
+        res = client.get(f"/api/v1/operator/sessions/{sid}/highlights/{cid}/lineage")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["has_trace_data"] is True
+        assert body["highlight_summary"]["source_seed_id"] is None
+        assert body["highlight_summary"]["seed_frame"] is None
+        assert body["highlight_summary"]["seed_sec"] is None
+        assert [s["status"] for s in body["steps"]] == [
+            "RETRYING",
+            "RUNNING",
+            "PENDING",
+            "SUCCEEDED",
+            "SUCCEEDED",
+            "SKIPPED",
+            "MISSING",
+        ]
+
+    # PostgreSQL dialect SQL compatibility check for lineage endpoint
+    from serving.api.routes.operator import get_highlight_lineage
+
+    executed: list[tuple[str, dict]] = []
+
+    class _FakeResult:
+        def __init__(self, row=None, rows=None):
+            self._row = row
+            self._rows = rows or []
+
+        def scalar_one_or_none(self):
+            return self._row
+
+        def mappings(self):
+            return self
+
+        def first(self):
+            return self._row
+
+        def one_or_none(self):
+            return self._row
+
+        def all(self):
+            return self._rows
+
+    class _FakeConn:
+        def execute(self, stmt, params=None):
+            sql_text = str(stmt)
+            executed.append((sql_text, dict(params or {})))
+            if "FROM sessions" in sql_text:
+                return _FakeResult(row=str(sid))
+            if "FROM clips cl" in sql_text:
+                return _FakeResult(
+                    row={
+                        "clip_id": cid,
+                        "highlight_id": hid,
+                        "source_seed_id": None,
+                        "rank": 1,
+                        "start_sec": 0.0,
+                        "end_sec": 20.0,
+                        "duration_sec": 20.0,
+                        "confidence": 0.88,
+                        "expansion_mode": "fixed",
+                        "head_version": "fallback",
+                        "cut_status": "READY",
+                        "vlm_status": "PENDING",
+                        "product_name": None,
+                        "price_text": None,
+                        "promo_text": None,
+                        "seed_frame": None,
+                        "seed_sec": None,
+                    }
+                )
+            return _FakeResult(rows=[])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    fake_resources = SimpleNamespace(
+        db_engine=SimpleNamespace(dialect=SimpleNamespace(name="postgresql"), connect=lambda: _FakeConn())
+    )
+    lineage = get_highlight_lineage(uuid4(), uuid4(), fake_resources, segment_offset=0, segment_limit=10)
+    assert lineage.has_trace_data is False
+    assert lineage.steps == []
+    assert executed
+    for sql_text, _params in executed:
+        assert "julianday" not in sql_text.lower()
+
+
+def test_phase2_logs_single_fault_validation_underscore_escape_and_boundaries(trace_stack):
+    engine, _, build_app = trace_stack
+    sid = _insert_session(engine, status="READY")
+    _insert_trace(
+        engine, session_id=sid, entity_type="segment", entity_id="seg-under",
+        stage="collect_segment", service_name="collector", status="FAILED",
+        error_message="err_code_alpha happened", seconds_ago=10,
+    )
+    _insert_trace(
+        engine, session_id=sid, entity_type="segment", entity_id="seg-distract",
+        stage="collect_segment", service_name="collector", status="FAILED",
+        error_message="errXcodeXalpha happened", seconds_ago=9,
+    )
+    _insert_trace(
+        engine, session_id=sid, entity_type="segment", entity_id="seg-info",
+        stage="collect_segment", service_name="collector", status="SUCCEEDED",
+        seconds_ago=8,
+    )
+
+    with TestClient(build_app()) as client:
+        # Single-fault validation errors
+        _assert_problem(client.get("/api/v1/operator/logs?level=bogus"), 422, "VALIDATION_ERROR")
+        _assert_problem(client.get("/api/v1/operator/logs?session_id=not-a-uuid"), 422, "VALIDATION_ERROR")
+        _assert_problem(client.get("/api/v1/operator/logs?limit=0"), 422, "VALIDATION_ERROR")
+        _assert_problem(client.get("/api/v1/operator/logs?limit=501"), 422, "VALIDATION_ERROR")
+        _assert_problem(client.get("/api/v1/operator/logs?offset=-1"), 422, "VALIDATION_ERROR")
+
+        # Isolated underscore wildcard escaping in q
+        under = client.get("/api/v1/operator/logs?q=err_code_alpha")
+        assert under.status_code == 200
+        ub = under.json()
+        assert ub["total"] == 1
+        assert ub["items"][0]["entity_id"] == "seg-under"
+
+        # Single-fault level=info
+        info_only = client.get("/api/v1/operator/logs?level=info")
+        assert info_only.status_code == 200
+        ib = info_only.json()
+        assert ib["total"] == 1
+        assert ib["items"][0]["level"] == "info"
+        assert ib["items"][0]["entity_id"] == "seg-info"
+
+        # Boundary valid limits & offset past end
+        lim1 = client.get("/api/v1/operator/logs?limit=1").json()
+        assert len(lim1["items"]) == 1
+        assert lim1["total"] == 3
+        assert lim1["has_more"] is True
+
+        lim500 = client.get("/api/v1/operator/logs?limit=500").json()
+        assert len(lim500["items"]) == 3
+        assert lim500["has_more"] is False
+
+        past = client.get("/api/v1/operator/logs?offset=3").json()
+        assert past == {"items": [], "total": 3, "has_more": False}
+
+
+def test_phase2_sessions_and_library_entrypoint_parity_validation(trace_stack):
+    engine, _, build_app = trace_stack
+    ch_id = _insert_channel(engine, unique_id="shop_parity")
+    s1 = _insert_session(engine, channel_id=ch_id, status="READY", seconds_ago=20)
+    s2 = _insert_session(engine, channel_id=ch_id, status="READY", seconds_ago=10)
+    _insert_highlight_and_clip(
+        engine, session_id=s1, run_start_frame=0, seed_frame=1, start_sec=0.0, end_sec=10.0, confidence=0.9,
+    )
+    _insert_highlight_and_clip(
+        engine, session_id=s2, run_start_frame=0, seed_frame=1, start_sec=0.0, end_sec=10.0, confidence=0.8,
+    )
+
+    with TestClient(build_app()) as client:
+        # /api/v1/sessions single-fault validation & boundaries
+        _assert_problem(client.get("/api/v1/sessions?limit=0"), 422, "VALIDATION_ERROR")
+        _assert_problem(client.get("/api/v1/sessions?limit=1001"), 422, "VALIDATION_ERROR")
+        _assert_problem(client.get("/api/v1/sessions?offset=-1"), 422, "VALIDATION_ERROR")
+        _assert_problem(client.get("/api/v1/sessions?status=BOGUS"), 422, "VALIDATION_ERROR")
+
+        s_lim1 = client.get("/api/v1/sessions?limit=1")
+        assert s_lim1.status_code == 200
+        assert [r["session_id"] for r in s_lim1.json()] == [s2]
+
+        s_lim1000 = client.get("/api/v1/sessions?limit=1000")
+        assert s_lim1000.status_code == 200
+        assert len(s_lim1000.json()) == 2
+
+        s_past = client.get("/api/v1/sessions?offset=10")
+        assert s_past.status_code == 200
+        assert s_past.json() == []
+
+        # /api/v1/library/channels/{channel_id}/sessions parity checks
+        _assert_problem(client.get("/api/v1/library/channels/not-a-uuid/sessions"), 422, "VALIDATION_ERROR")
+        _assert_problem(client.get(f"/api/v1/library/channels/{uuid4()}/sessions"), 404, "CHANNEL_NOT_FOUND")
+        _assert_problem(client.get(f"/api/v1/library/channels/{ch_id}/sessions?limit=0"), 422, "VALIDATION_ERROR")
+        _assert_problem(client.get(f"/api/v1/library/channels/{ch_id}/sessions?offset=-1"), 422, "VALIDATION_ERROR")
+        assert client.get(f"/api/v1/library/channels/{ch_id}/sessions?offset=10").json() == []
+
+        # /api/v1/library/clips parity checks
+        _assert_problem(client.get("/api/v1/library/clips?limit=0"), 422, "VALIDATION_ERROR")
+        _assert_problem(client.get("/api/v1/library/clips?limit=201"), 422, "VALIDATION_ERROR")
+        _assert_problem(client.get("/api/v1/library/clips?offset=-1"), 422, "VALIDATION_ERROR")
+        _assert_problem(client.get("/api/v1/library/clips?channel_id=not-a-uuid"), 422, "VALIDATION_ERROR")
+        _assert_problem(client.get("/api/v1/library/clips?session_id=not-a-uuid"), 422, "VALIDATION_ERROR")
+        past_clips = client.get(f"/api/v1/library/clips?channel_id={ch_id}&offset=10").json()
+        assert past_clips["items"] == []
+        assert past_clips["total"] == 2
