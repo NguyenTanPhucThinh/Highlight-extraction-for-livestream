@@ -913,3 +913,41 @@ def test_ac11_cutter_exports_and_dockerfile_guardrails() -> None:
     dockerfile = (ROOT / "serving" / "cutter" / "Dockerfile").read_text(encoding="utf-8")
     assert "serving.cutter.worker" in dockerfile
     assert "ffmpeg" in dockerfile
+
+
+def test_cutter_worker_backfills_missing_covering_segments_from_db(
+    engine: Engine, ts_segments_fast_gop, tmp_path: Path,
+) -> None:
+    CutterWorker = _api("worker", "CutterWorker")
+    SegmentInputCache = _api("ffmpeg_cut", "SegmentInputCache")
+
+    now = datetime(2026, 12, 29, 10, 5, 0, tzinfo=UTC)
+    sid, seed_id = _seed_session(engine, seed_created_at=now - timedelta(seconds=12))
+    # Seed all 3 segments in DB, but pass only segments 0 and 2 in highlight.segments
+    _seed_media_segments(engine, sid, ts_segments_fast_gop[:3])
+    store = MemoryS3()
+    for idx, path, _s, _e in ts_segments_fast_gop[:3]:
+        store.put_bytes(build_s3_uri(BUCKET, session_segment_ts_key(sid, idx)), path.read_bytes())
+
+    full_refs = _seg_refs(sid, ts_segments_fast_gop[:3])
+    sparse_refs = [full_refs[0], full_refs[2]]
+    item = _make_highlight(engine, sid, seed_id, 1.0, float(ts_segments_fast_gop[2][3]) - 0.5, sparse_refs, seed_sec=8.0)
+    event = HighlightsReadyEvent(
+        session_id=sid, batch_seq=0, is_final_batch=False, finalized_until_sec=30.0,
+        total_highlights_emitted=1, highlights=[item],
+    )
+    producer = RecordingProducer()
+    worker = CutterWorker(
+        _settings(), engine, store, producer=producer,
+        cache=SegmentInputCache(tmp_path / "cache"), clock=lambda: now,
+    )
+    emitted = worker.handle_event(event)
+    assert len(emitted) == 1
+    assert isinstance(emitted[0], ClipCutEvent)
+    # Segment 1 must have been backfilled from media_segments and downloaded
+    downloaded_keys = {key for _b, key in store.downloads}
+    assert downloaded_keys == {
+        session_segment_ts_key(sid, 0),
+        session_segment_ts_key(sid, 1),
+        session_segment_ts_key(sid, 2),
+    }

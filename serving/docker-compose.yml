@@ -270,7 +270,7 @@ services:
       STT_HALLUCINATION_BLOCKLIST: ${STT_HALLUCINATION_BLOCKLIST:-dang ky kenh,la la school,cam on cac ban da xem}
       MODEL_SERVICE_URL: ${MODEL_SERVICE_URL:-http://model-service:8001}
       ENABLE_SPEECH_EMBEDDING: ${ENABLE_SPEECH_EMBEDDING:-True}
-      FANOUT_WORKERS: ${FANOUT_WORKERS:-2}
+      FANOUT_WORKERS: ${FANOUT_WORKERS:-3}
     build:
       context: ..
       dockerfile: serving/spark/Dockerfile

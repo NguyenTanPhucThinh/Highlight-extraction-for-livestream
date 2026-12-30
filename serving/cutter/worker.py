@@ -38,6 +38,7 @@ from serving.common.events import (
     ClipsReadyEvent,
     DlqClaimCheckPayload,
     HighlightItem,
+    HighlightSegmentRef,
     HighlightsReadyEvent,
     PipelineDlqEvent,
     clip_cut_key,
@@ -78,6 +79,16 @@ _SESSION_SQL = (
 )
 _MEDIA_SEGMENTS_SQL = text(
     "SELECT segment_index, events_jsonl_uri FROM media_segments WHERE session_id = :session_id"
+)
+_COVERING_SEGMENTS_SQL = text(
+    """
+    SELECT segment_index, actual_start_sec, actual_end_sec, video_ts_uri, frames_tar_uri
+    FROM media_segments
+    WHERE session_id = :session_id
+      AND actual_end_sec > :start_sec
+      AND actual_start_sec < :end_sec
+    ORDER BY segment_index
+    """
 )
 _CLIP_ID_SQL = text("SELECT id FROM clips WHERE highlight_id = :highlight_id")
 _SEED_CREATED_AT_SQL = text(
@@ -238,6 +249,34 @@ class CutterWorker:
         rows = conn.execute(_MEDIA_SEGMENTS_SQL, {"session_id": session_id}).all()
         return {int(row.segment_index): str(row.events_jsonl_uri) for row in rows}
 
+    def _load_covering_segments(
+        self,
+        conn: Connection,
+        session_id: str,
+        start_sec: float,
+        end_sec: float,
+    ) -> list[HighlightSegmentRef]:
+        rows = conn.execute(
+            _COVERING_SEGMENTS_SQL,
+            {"session_id": session_id, "start_sec": start_sec, "end_sec": end_sec},
+        ).mappings().all()
+        refs: list[HighlightSegmentRef] = []
+        for row in rows:
+            video_ts_uri = row.get("video_ts_uri")
+            frames_tar_uri = row.get("frames_tar_uri")
+            if not video_ts_uri or not frames_tar_uri:
+                continue
+            refs.append(
+                HighlightSegmentRef(
+                    segment_index=int(row["segment_index"]),
+                    actual_start_sec=float(row["actual_start_sec"]),
+                    actual_end_sec=float(row["actual_end_sec"]),
+                    video_ts_uri=str(video_ts_uri),
+                    frames_tar_uri=str(frames_tar_uri),
+                )
+            )
+        return refs
+
     def _resolve_end_to_end_anchor(
         self,
         conn: Connection,
@@ -320,7 +359,22 @@ class CutterWorker:
         scratch_dir: Path,
     ) -> ClipCutEvent | PipelineDlqEvent:
         session_id = event.session_id
-        ordered_segs = sorted(highlight.segments, key=lambda seg: seg.segment_index)
+        merged_by_index: dict[int, HighlightSegmentRef] = {
+            seg.segment_index: seg for seg in highlight.segments
+        }
+        backfilled_segments = 0
+        try:
+            with self.engine.connect() as conn:
+                db_covering = self._load_covering_segments(
+                    conn, session_id, highlight.start_sec, highlight.end_sec,
+                )
+        except Exception:
+            db_covering = []
+        for ref in db_covering:
+            if ref.segment_index not in merged_by_index:
+                merged_by_index[ref.segment_index] = ref
+                backfilled_segments += 1
+        ordered_segs = [merged_by_index[idx] for idx in sorted(merged_by_index)]
         started_at = _as_utc(self._clock())
         queued_at = _as_utc(event.emitted_at) if event.emitted_at is not None else started_at
         try:
@@ -422,6 +476,7 @@ class CutterWorker:
                         "duration_sec": cut.duration_sec,
                         "file_size_bytes": cut.file_size_bytes,
                         "keyframe_drift_sec": cut.keyframe_drift_sec,
+                        **({"backfilled_segments": backfilled_segments} if backfilled_segments > 0 else {}),
                     },
                 )
 

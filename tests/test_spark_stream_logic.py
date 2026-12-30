@@ -176,6 +176,50 @@ def test_worker_run_once_skips_and_commits_empty_frames_segment():
     assert producer.records == []
 
 
+def test_worker_run_once_emits_degraded_final_tombstones_for_empty_final_segment():
+    event = media(3, final=True).model_copy(update={
+        "actual_start_sec": 30.078,
+        "actual_end_sec": 31.887,
+        "frames_5s": [],
+    })
+    sink, _, store, producer = capture_sink()
+    worker = api("feature_fanout", "FeatureFanoutWorker")(
+        settings(), stt_provider=Speech(), model_client=Models(), s3_client=store, producer=producer, sink=sink,
+    )
+    message = SimpleNamespace(value=lambda: event.model_dump_json().encode(), error=lambda: None)
+    committed = []
+    consumer = SimpleNamespace(poll=lambda timeout: message, commit=lambda *a, **kw: committed.append((a, kw)))
+
+    assert worker.run_once(consumer) == 1
+    assert len(committed) == 1
+    emitted = [FramesReadyEvent.model_validate_json(payload) for topic, _, payload in producer.records
+               if topic == settings().kafka_topic_frames_ready]
+    assert {item.modality for item in emitted} == {"stt", "encode"}
+    assert all(item.is_final_segment is True and item.status == "DEGRADED" for item in emitted)
+    assert all(item.frame_indices == [6] and item.artifact_uri is None for item in emitted)
+
+    # Feeding those degraded final tombstones after segments 0..2 must finalize Spark cleanly
+    current, models = state(), Models()
+    step(current, ready(0) + ready(1) + ready(2), models)
+    final_output = step(current, emitted, models)
+    assert final_output.is_finalized is True
+    assert final_output.highlights_ready_events[-1].is_final_batch is True
+
+
+def test_worker_run_once_skips_and_commits_malformed_json():
+    sink, _, store, producer = capture_sink()
+    worker = api("feature_fanout", "FeatureFanoutWorker")(
+        settings(), stt_provider=Speech(), model_client=Models(), s3_client=store, producer=producer, sink=sink,
+    )
+    message = SimpleNamespace(value=lambda: b"{not-valid-json", error=lambda: None)
+    committed = []
+    consumer = SimpleNamespace(poll=lambda timeout: message, commit=lambda *a, **kw: committed.append((a, kw)))
+
+    assert worker.run_once(consumer) == 0
+    assert len(committed) == 1
+    assert producer.records == []
+
+
 def test_ac3_out_of_order_segments_and_modalities_wait_then_advance_contiguously():
     current, models = state(), Models()
     assert step(current, ready(2), models).timeline_frames == []

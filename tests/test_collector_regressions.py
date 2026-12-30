@@ -739,3 +739,131 @@ def test_connect_tunnel_survives_idle_client_write_direction(monkeypatch):
     received, error = asyncio.run(_run())
     assert received == b"chunk-1|chunk-2|chunk-3|chunk-4|"
     assert error is None
+
+
+def test_disabling_active_channel_requests_graceful_stop_not_lease_lost(tmp_path):
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import create_engine, text
+
+    from serving.collector.watcher import (
+        SKIP_REASON_DISABLED,
+        ChannelWatcher,
+        PostgresChannelStore,
+    )
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'channels.db'}")
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE channels ("
+            "id TEXT PRIMARY KEY, unique_id TEXT, display_name TEXT, priority TEXT, group_name TEXT, "
+            "enabled INTEGER, poll_interval_sec INTEGER, live_status TEXT, skip_reason TEXT, last_error TEXT, "
+            "lease_owner TEXT, lease_expires_at TEXT, active_session_id TEXT, last_checked_at TEXT, "
+            "last_live_at TEXT, updated_at TEXT)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE sessions ("
+            "id TEXT PRIMARY KEY, channel_id TEXT, source_mode TEXT, room_id TEXT, room_title TEXT, "
+            "status TEXT, ws_status TEXT, total_segments INTEGER DEFAULT 0, error_message TEXT, "
+            "ended_at TEXT, updated_at TEXT)"
+        ))
+        expires = (datetime.now(UTC) + timedelta(seconds=60)).isoformat()
+        conn.execute(text(
+            "INSERT INTO channels (id, unique_id, enabled, priority, poll_interval_sec, live_status, "
+            "lease_owner, lease_expires_at, active_session_id) "
+            "VALUES ('ch-1', 'demo', 1, 'normal', 30, 'RECORDING', 'owner-1', :exp, NULL)"
+        ), {"exp": expires})
+
+    store = PostgresChannelStore(engine)
+    watcher = ChannelWatcher(
+        settings=Settings(),
+        store=store,
+        lease_owner="owner-1",
+        id_factory=lambda: "00000000-0000-4000-8000-000000000099",
+        session_runner=lambda *_: None,
+    )
+    leases = store.claim_channels(lease_owner="owner-1", limit=1, lease_ttl_sec=60)
+    assert len(leases) == 1
+    sid = watcher.start_channel_session(leases[0])
+
+    # Disable channel mid-recording
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE channels SET enabled = 0 WHERE id = 'ch-1'"))
+
+    # Active session fence still permits final segment publication while owner holds unexpired lease
+    with store.lock_lease("ch-1", "owner-1", session_id=sid):
+        pass
+
+    lost_calls: list[str] = []
+    disabled_calls: list[str] = []
+
+    def on_disabled(cid: str) -> bool:
+        disabled_calls.append(cid)
+        return True
+
+    lost = watcher.renew_active_leases(on_lost=lost_calls.append, on_disabled=on_disabled)
+    assert lost == []
+    assert lost_calls == []
+    assert disabled_calls == ["ch-1"]
+
+    # After graceful stop completes, release cleanly with SKIP_REASON_DISABLED and no error
+    watcher.handle_channel_disconnect("ch-1", error=None, skip_reason=SKIP_REASON_DISABLED)
+    with engine.connect() as conn:
+        row = conn.execute(text(
+            "SELECT live_status, last_error, skip_reason, active_session_id FROM channels WHERE id = 'ch-1'"
+        )).mappings().one()
+    assert dict(row) == {
+        "live_status": "OFFLINE",
+        "last_error": None,
+        "skip_reason": SKIP_REASON_DISABLED,
+        "active_session_id": None,
+    }
+
+
+def test_start_channel_session_exception_marks_zero_segment_session_failed(tmp_path):
+    from sqlalchemy import create_engine, text
+
+    from serving.collector.watcher import ChannelWatcher, PostgresChannelStore
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'channels_fail.db'}")
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE channels ("
+            "id TEXT PRIMARY KEY, unique_id TEXT, display_name TEXT, priority TEXT, group_name TEXT, "
+            "enabled INTEGER, poll_interval_sec INTEGER, live_status TEXT, skip_reason TEXT, last_error TEXT, "
+            "lease_owner TEXT, lease_expires_at TEXT, active_session_id TEXT, last_checked_at TEXT, "
+            "last_live_at TEXT, updated_at TEXT)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE sessions ("
+            "id TEXT PRIMARY KEY, channel_id TEXT, source_mode TEXT, room_id TEXT, room_title TEXT, "
+            "status TEXT, ws_status TEXT, total_segments INTEGER DEFAULT 0, error_message TEXT, "
+            "ended_at TEXT, updated_at TEXT)"
+        ))
+        conn.execute(text(
+            "INSERT INTO channels (id, unique_id, enabled, priority, poll_interval_sec, live_status) "
+            "VALUES ('ch-2', 'demo2', 1, 'normal', 30, 'OFFLINE')"
+        ))
+
+    def boom(_lease, _session_id):
+        raise RuntimeError("spawn failed")
+
+    store = PostgresChannelStore(engine)
+    watcher = ChannelWatcher(
+        settings=Settings(),
+        store=store,
+        lease_owner="owner-2",
+        id_factory=lambda: "00000000-0000-4000-8000-000000000100",
+        session_runner=boom,
+    )
+    leases = store.claim_channels(lease_owner="owner-2", limit=1, lease_ttl_sec=60)
+    with pytest.raises(RuntimeError, match="spawn failed"):
+        watcher.start_channel_session(leases[0])
+
+    with engine.connect() as conn:
+        row = conn.execute(text(
+            "SELECT status, error_message, ended_at FROM sessions WHERE id = '00000000-0000-4000-8000-000000000100'"
+        )).mappings().one()
+    assert row["status"] == "FAILED"
+    assert row["error_message"] == "RuntimeError"
+    assert row["ended_at"] is not None

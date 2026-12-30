@@ -42,7 +42,15 @@ from .recorder import (
 )
 from .sync import TimedEvent, normalize_event, segment_event_horizon
 from .tiktok import StreamCandidate, TikTokLiveAdapter, extract_stream_candidates
-from .watcher import ChannelLease, ChannelWatcher, LeaseLost, PostgresChannelStore, PreparedCapture, SessionFence
+from .watcher import (
+    SKIP_REASON_DISABLED,
+    ChannelLease,
+    ChannelWatcher,
+    LeaseLost,
+    PostgresChannelStore,
+    PreparedCapture,
+    SessionFence,
+)
 
 logger = logging.getLogger(__name__)
 _IO_TIMEOUT_SEC = 30
@@ -137,7 +145,10 @@ class CollectorWorker:
         """Reload the watchlist and renew leases without blocking on capture."""
         try:
             while not self._stopping.is_set():
-                self.watcher.renew_active_leases(self._signal_lease_lost)
+                self.watcher.renew_active_leases(
+                    self._signal_lease_lost,
+                    on_disabled=self._signal_graceful_stop,
+                )
                 self._sync_requested_stops()
                 active = self.watcher.active_session_ids
                 for channel_id, job in list(self._jobs.items()):
@@ -148,7 +159,15 @@ class CollectorWorker:
                     if error is not None:
                         logger.warning("Live capture stopped: %s", type(error).__name__)
                     if active.get(channel_id) == job.session_id:
-                        self.watcher.handle_channel_disconnect(channel_id, error=error)
+                        skip_reason = None
+                        if error is None and self._store.is_channel_disabled(
+                            channel_id=channel_id,
+                            lease_owner=self.watcher.lease_owner,
+                        ):
+                            skip_reason = SKIP_REASON_DISABLED
+                        self.watcher.handle_channel_disconnect(
+                            channel_id, error=error, skip_reason=skip_reason,
+                        )
                 try:
                     self.watcher.poll_once()
                 except Exception as exc:
@@ -163,6 +182,12 @@ class CollectorWorker:
     def _signal_lease_lost(self, channel_id: str) -> None:
         if job := self._jobs.get(channel_id):
             job.control.lease_lost.set()
+
+    def _signal_graceful_stop(self, channel_id: str) -> bool:
+        if job := self._jobs.get(channel_id):
+            job.control.stop.set()
+            return True
+        return False
 
     async def _probe(self, lease: ChannelLease) -> PreparedCapture | None:
         adapter = TikTokLiveAdapter(
