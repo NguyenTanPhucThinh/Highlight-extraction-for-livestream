@@ -476,13 +476,18 @@ def test_ac10_session_trace_filters_isolated_and_returns_total_ms(operator_stack
         assert base.status_code == 200
         body = base.json()
         assert body["session_id"] == sid
+        assert body["has_trace_data"] is True
         assert body["total"] == 4
+        assert body["has_more"] is False
+        assert body["limit"] == 30
+        assert body["offset"] == 0
         assert len(body["spans"]) == 4
         for span in body["spans"]:
             assert span["total_ms"] == (span["wait_ms"] or 0) + (span["processing_ms"] or 0)
 
         # Single-fault isolated filter checks (vary 1 filter at a time)
         by_etype = client.get(f"/api/v1/operator/sessions/{sid}/trace?entity_type=segment").json()
+        assert by_etype["has_trace_data"] is True
         assert by_etype["total"] == 2
         assert all(s["entity_type"] == "segment" for s in by_etype["spans"])
 
@@ -507,11 +512,15 @@ def test_ac10_session_trace_filters_isolated_and_returns_total_ms(operator_stack
         assert by_q["spans"][0]["entity_id"] == "clip-2"
 
         page = client.get(f"/api/v1/operator/sessions/{sid}/trace?limit=2&offset=1").json()
+        assert page["has_trace_data"] is True
         assert page["total"] == 4
+        assert page["has_more"] is True
+        assert page["limit"] == 2
+        assert page["offset"] == 1
         assert len(page["spans"]) == 2
 
 
-def test_ac10_session_trace_synthesizes_readonly_spans_for_historical_sessions(operator_stack):
+def test_ac10_session_trace_returns_honest_empty_for_historical_sessions(operator_stack):
     engine, settings, _, build_app = operator_stack
     sid = _insert_session(engine, status="READY")
     _seed_segment_highlight_clip(
@@ -522,13 +531,21 @@ def test_ac10_session_trace_synthesizes_readonly_spans_for_historical_sessions(o
         res = client.get(f"/api/v1/operator/sessions/{sid}/trace")
         assert res.status_code == 200
         body = res.json()
-        assert body["total"] >= 3
-        assert all(s["metadata_json"].get("synthesized") is True for s in body["spans"])
+        assert body == {
+            "session_id": sid,
+            "has_trace_data": False,
+            "total": 0,
+            "spans": [],
+            "has_more": False,
+            "limit": 30,
+            "offset": 0,
+        }
 
-        # Filter works on synthesized spans too
         clip_only = client.get(f"/api/v1/operator/sessions/{sid}/trace?entity_type=clip").json()
-        assert clip_only["total"] >= 1
-        assert all(s["entity_type"] == "clip" for s in clip_only["spans"])
+        assert clip_only["has_trace_data"] is False
+        assert clip_only["total"] == 0
+        assert clip_only["spans"] == []
+        assert clip_only["has_more"] is False
 
     # Read-only guarantee: 0 rows written to pipeline_trace_events
     with engine.connect() as conn:
@@ -631,8 +648,10 @@ def test_ac12_operator_services_and_logs_filter_and_redact_secrets(operator_stac
         # Logs unfiltered (newest first)
         logs_res = client.get("/api/v1/operator/logs")
         assert logs_res.status_code == 200
-        items = logs_res.json()["items"]
+        logs_body = logs_res.json()
+        items = logs_body["items"]
         assert len(items) >= 2
+        assert logs_body["has_more"] is False
         assert "secret-vlm-key-value" not in logs_res.text
         assert "Traceback" not in logs_res.text
 
@@ -649,8 +668,10 @@ def test_ac12_operator_services_and_logs_filter_and_redact_secrets(operator_stac
         q_logs = client.get("/api/v1/operator/logs?q=rate%20limited").json()["items"]
         assert q_logs and any("rate limited" in item["message"] for item in q_logs)
 
-        limited = client.get("/api/v1/operator/logs?limit=1").json()["items"]
-        assert len(limited) == 1
+        limited_body = client.get("/api/v1/operator/logs?limit=1").json()
+        assert len(limited_body["items"]) == 1
+        assert limited_body["total"] >= 2
+        assert limited_body["has_more"] is True
 
         _assert_problem(client.get("/api/v1/operator/logs?limit=0"), 422, "VALIDATION_ERROR")
         _assert_problem(client.get("/api/v1/operator/logs?limit=501"), 422, "VALIDATION_ERROR")

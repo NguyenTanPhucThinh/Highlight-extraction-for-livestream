@@ -117,13 +117,32 @@ def list_sessions(
     resources: Resources,
     status: SessionStatus | None = None,
     limit: Annotated[int | None, Query(ge=1, le=1000)] = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[SessionSummary]:
     """List live and replay sessions ordered newest first."""
     where = "WHERE s.status = :status" if status else ""
-    limit_clause = "LIMIT :limit" if limit is not None else ""
-    statement = text(f"{_SESSION_SUMMARY} {where} ORDER BY s.started_at DESC, s.id DESC {limit_clause}")
+    params: dict[str, Any] = {}
+    if status:
+        params["status"] = status
+
     with resources.db_engine.connect() as connection:
-        rows = connection.execute(statement, {"status": status, "limit": limit}).mappings()
+        if limit is not None:
+            pagination_clause = "LIMIT :limit OFFSET :offset"
+            params["limit"] = limit
+            params["offset"] = offset
+        elif offset > 0:
+            if connection.dialect.name == "sqlite":
+                pagination_clause = "LIMIT -1 OFFSET :offset"
+            else:
+                pagination_clause = "OFFSET :offset"
+            params["offset"] = offset
+        else:
+            pagination_clause = ""
+
+        statement = text(
+            f"{_SESSION_SUMMARY} {where} ORDER BY s.started_at DESC, s.id DESC {pagination_clause}"
+        )
+        rows = connection.execute(statement, params).mappings()
         return [SessionSummary.model_validate(row) for row in rows]
 
 

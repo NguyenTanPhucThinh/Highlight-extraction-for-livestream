@@ -19,14 +19,19 @@ from serving.api.errors import ApiError
 from serving.api.operator_sse import stream_operator_events
 from serving.api.routes.clips import requeue_clip_vlm
 from serving.api.routes.health import probe_dependencies
+from serving.api.routes.library import _escape_like
 from serving.api.schemas import (
     DataflowEdge,
     DataflowNode,
     DlqPreviewItem,
     DurationPercentiles,
+    HighlightLineageResponse,
+    HighlightLineageStep,
+    HighlightLineageSummary,
     KafkaConsumerGroupInfo,
     KafkaPartitionInfo,
     KafkaTopicInfo,
+    LineageStepStatusLiteral,
     OperatorDataflowResponse,
     OperatorHealthStatus,
     OperatorKafkaResponse,
@@ -37,8 +42,12 @@ from serving.api.schemas import (
     OperatorRetryResponse,
     OperatorServicesResponse,
     OperatorServiceStatus,
+    SessionTraceHighlightSummary,
     SessionTraceResponse,
+    SessionTraceStageSummary,
+    SessionTraceSummaryResponse,
     SparkCheckpointLagInfo,
+    TraceEntityTypeLiteral,
     TraceSpanItem,
 )
 from serving.common.db import SPARK_CHECKPOINT_LAG_SETTING_KEY, read_system_setting
@@ -65,6 +74,25 @@ _DATAFLOW_NODES: tuple[tuple[str, str, str], ...] = (
     ("spark_p2", "Spark Pipeline 2 (Expand)", "expand_clip"),
     ("cutter", "Zero-Edit Clip Cutter", "clip_cut"),
     ("vlm_worker", "Async VLM Worker", "vlm_enrich"),
+)
+
+_CANONICAL_TRACE_STAGES: tuple[tuple[int, str, str, str, TraceEntityTypeLiteral, bool], ...] = (
+    (1, "collect_segment", "Capture Segments", "collector", "segment", True),
+    (2, "stt_api", "Speech-to-Text", "stt", "segment", True),
+    (3, "feature_encode", "Feature Encoding", "model-service", "segment", True),
+    (4, "model2_predict", "Model2 Seed Detection", "spark", "seed", False),
+    (5, "expand_clip", "Clip Expansion", "spark", "seed", False),
+    (6, "clip_cut", "Zero-Edit Clip Cut", "cutter", "clip", False),
+    (7, "vlm_enrich", "Async VLM Enrichment", "vlm-worker", "clip", False),
+)
+
+_STEP_STATUS_PRECEDENCE: tuple[LineageStepStatusLiteral, ...] = (
+    "FAILED",
+    "RETRYING",
+    "RUNNING",
+    "PENDING",
+    "SUCCEEDED",
+    "SKIPPED",
 )
 
 _SERVICE_NAMES: tuple[str, ...] = (
@@ -492,215 +520,318 @@ def get_operator_dataflow(
     return build_dataflow_response(resources, session_id=session_id, window_minutes=window_minutes)
 
 
-def _synthesize_readonly_spans(conn: Connection, session_id: UUID) -> list[TraceSpanItem]:
-    sid = str(session_id)
+def _safe_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_int_list(raw: Any) -> list[int]:
+    if not isinstance(raw, list | tuple | set):
+        return []
+    result: list[int] = []
+    for item in raw:
+        parsed = _safe_int(item)
+        if parsed is not None:
+            result.append(parsed)
+    return result
+
+
+def _load_session_trace_spans(conn: Connection, session_id: UUID) -> list[TraceSpanItem]:
+    rows = conn.execute(
+        text(
+            "SELECT id, session_id, entity_type, entity_id, stage, service_name, worker_id, "
+            "status, queued_at, started_at, finished_at, wait_ms, processing_ms, retry_count, "
+            "metadata_json, error_message "
+            "FROM pipeline_trace_events "
+            "WHERE session_id = :sid "
+            "ORDER BY COALESCE(started_at, queued_at, created_at) ASC, id ASC"
+        ),
+        {"sid": str(session_id)},
+    ).mappings().all()
+
     spans: list[TraceSpanItem] = []
-    seq = 0
-
-    def next_id() -> int:
-        nonlocal seq
-        seq += 1
-        return seq
-
-    seg_rows = conn.execute(
-        text(
-            "SELECT segment_index, actual_start_sec, actual_end_sec, status, stt_latency_ms, "
-            "encode_latency_ms, error_message, created_at, updated_at "
-            "FROM media_segments WHERE session_id = :sid ORDER BY segment_index ASC"
-        ),
-        {"sid": sid},
-    ).mappings().all()
-    for seg in seg_rows:
-        idx = int(seg["segment_index"])
-        c_at = _parse_dt(seg["created_at"])
-        u_at = _parse_dt(seg["updated_at"]) or c_at
+    for row in rows:
+        w_ms = int(row["wait_ms"]) if row["wait_ms"] is not None else None
+        p_ms = int(row["processing_ms"]) if row["processing_ms"] is not None else None
+        total_ms = (w_ms or 0) + (p_ms or 0)
+        meta = sanitize_trace_metadata(_parse_json_dict(row["metadata_json"]))
         spans.append(
             TraceSpanItem(
-                trace_id=next_id(),
+                trace_id=int(row["id"]),
                 session_id=session_id,
-                entity_type="segment",
-                entity_id=str(idx),
-                stage="collect_segment",
-                service_name="collector",
-                status="FAILED" if seg["status"] == "FAILED" else "SUCCEEDED",
-                queued_at=c_at,
-                started_at=c_at,
-                finished_at=u_at,
-                wait_ms=0,
-                processing_ms=0,
-                total_ms=0,
-                metadata_json={"synthesized": True, "segment_index": idx},
-                error_message=sanitize_error_message(seg["error_message"]),
+                entity_type=row["entity_type"],
+                entity_id=str(row["entity_id"]),
+                stage=str(row["stage"]),
+                service_name=str(row["service_name"]),
+                worker_id=str(row["worker_id"]) if row["worker_id"] is not None else None,
+                status=row["status"],
+                queued_at=_parse_dt(row["queued_at"]),
+                started_at=_parse_dt(row["started_at"]),
+                finished_at=_parse_dt(row["finished_at"]),
+                wait_ms=w_ms,
+                processing_ms=p_ms,
+                total_ms=total_ms,
+                retry_count=int(row["retry_count"] or 0),
+                metadata_json=meta,
+                error_message=sanitize_error_message(row["error_message"]),
             )
         )
-        if seg["stt_latency_ms"] is not None:
-            ms = max(0, int(seg["stt_latency_ms"]))
-            spans.append(
-                TraceSpanItem(
-                    trace_id=next_id(),
-                    session_id=session_id,
-                    entity_type="segment",
-                    entity_id=str(idx),
-                    stage="stt_api",
-                    service_name="stt",
-                    status="SUCCEEDED",
-                    queued_at=c_at,
-                    started_at=c_at,
-                    finished_at=u_at,
-                    wait_ms=0,
-                    processing_ms=ms,
-                    total_ms=ms,
-                    metadata_json={"synthesized": True, "segment_index": idx},
-                )
-            )
-        if seg["encode_latency_ms"] is not None:
-            ms = max(0, int(seg["encode_latency_ms"]))
-            spans.append(
-                TraceSpanItem(
-                    trace_id=next_id(),
-                    session_id=session_id,
-                    entity_type="segment",
-                    entity_id=str(idx),
-                    stage="feature_encode",
-                    service_name="model-service",
-                    status="SUCCEEDED",
-                    queued_at=c_at,
-                    started_at=c_at,
-                    finished_at=u_at,
-                    wait_ms=0,
-                    processing_ms=ms,
-                    total_ms=ms,
-                    metadata_json={"synthesized": True, "segment_index": idx},
-                )
-            )
-
-    seed_rows = conn.execute(
-        text(
-            "SELECT id, seed_frame, model_version, status, created_at "
-            "FROM highlight_seeds WHERE session_id = :sid ORDER BY seed_frame ASC"
-        ),
-        {"sid": sid},
-    ).mappings().all()
-    for seed in seed_rows:
-        c_at = _parse_dt(seed["created_at"])
-        spans.append(
-            TraceSpanItem(
-                trace_id=next_id(),
-                session_id=session_id,
-                entity_type="seed",
-                entity_id=str(seed["id"]),
-                stage="model2_predict",
-                service_name="spark",
-                status="SKIPPED" if seed["status"] in ("SKIPPED_COVERED", "DROPPED_SHORT") else "SUCCEEDED",
-                queued_at=c_at,
-                started_at=c_at,
-                finished_at=c_at,
-                wait_ms=0,
-                processing_ms=0,
-                total_ms=0,
-                metadata_json={
-                    "synthesized": True,
-                    "seed_frame": int(seed["seed_frame"]),
-                    "model_version": seed["model_version"],
-                },
-            )
-        )
-
-    hl_rows = conn.execute(
-        text(
-            "SELECT id, source_seed_id, expansion_mode, head_version, start_sec, end_sec, created_at "
-            "FROM highlights WHERE session_id = :sid ORDER BY start_sec ASC"
-        ),
-        {"sid": sid},
-    ).mappings().all()
-    for hl in hl_rows:
-        c_at = _parse_dt(hl["created_at"])
-        spans.append(
-            TraceSpanItem(
-                trace_id=next_id(),
-                session_id=session_id,
-                entity_type="seed",
-                entity_id=str(hl["source_seed_id"] or hl["id"]),
-                stage="expand_clip",
-                service_name="spark",
-                status="SUCCEEDED",
-                queued_at=c_at,
-                started_at=c_at,
-                finished_at=c_at,
-                wait_ms=0,
-                processing_ms=0,
-                total_ms=0,
-                metadata_json={
-                    "synthesized": True,
-                    "highlight_id": str(hl["id"]),
-                    "expansion_mode": hl["expansion_mode"],
-                    "head_version": hl["head_version"],
-                },
-            )
-        )
-
-    clip_rows = conn.execute(
-        text(
-            "SELECT id, highlight_id, cut_status, cut_error, cut_latency_ms, cut_mode, "
-            "vlm_status, vlm_error, vlm_latency_ms, vlm_model, created_at, updated_at "
-            "FROM clips WHERE session_id = :sid ORDER BY created_at ASC"
-        ),
-        {"sid": sid},
-    ).mappings().all()
-    for clip in clip_rows:
-        c_at = _parse_dt(clip["created_at"])
-        u_at = _parse_dt(clip["updated_at"]) or c_at
-        cut_ms = max(0, int(clip["cut_latency_ms"])) if clip["cut_latency_ms"] is not None else 0
-        spans.append(
-            TraceSpanItem(
-                trace_id=next_id(),
-                session_id=session_id,
-                entity_type="clip",
-                entity_id=str(clip["id"]),
-                stage="clip_cut",
-                service_name="cutter",
-                status="FAILED" if clip["cut_status"] == "FAILED" else "SUCCEEDED",
-                queued_at=c_at,
-                started_at=c_at,
-                finished_at=u_at,
-                wait_ms=0,
-                processing_ms=cut_ms,
-                total_ms=cut_ms,
-                metadata_json={
-                    "synthesized": True,
-                    "clip_id": str(clip["id"]),
-                    "highlight_id": str(clip["highlight_id"]),
-                    "cut_mode": clip["cut_mode"],
-                },
-                error_message=sanitize_error_message(clip["cut_error"]),
-            )
-        )
-        if clip["vlm_status"] in ("READY", "FAILED"):
-            vlm_ms = max(0, int(clip["vlm_latency_ms"])) if clip["vlm_latency_ms"] is not None else 0
-            spans.append(
-                TraceSpanItem(
-                    trace_id=next_id(),
-                    session_id=session_id,
-                    entity_type="clip",
-                    entity_id=str(clip["id"]),
-                    stage="vlm_enrich",
-                    service_name="vlm-worker",
-                    status="FAILED" if clip["vlm_status"] == "FAILED" else "SUCCEEDED",
-                    queued_at=c_at,
-                    started_at=c_at,
-                    finished_at=u_at,
-                    wait_ms=0,
-                    processing_ms=vlm_ms,
-                    total_ms=vlm_ms,
-                    metadata_json={
-                        "synthesized": True,
-                        "clip_id": str(clip["id"]),
-                        "model": clip["vlm_model"],
-                    },
-                    error_message=sanitize_error_message(clip["vlm_error"]),
-                )
-            )
     return spans
+
+
+def _segment_model2_matches_highlight(
+    span: TraceSpanItem,
+    *,
+    covered_seg_tokens: set[str],
+    covered_seg_index_set: set[int],
+    seed_frame: int | None,
+) -> bool:
+    if span.entity_id in covered_seg_tokens:
+        return True
+    meta = span.metadata_json
+    if any(idx in covered_seg_index_set for idx in _extract_int_list(meta.get("segment_indices"))):
+        return True
+    if seed_frame is not None:
+        start_frame = _safe_int(meta.get("start_frame"))
+        end_frame = _safe_int(meta.get("end_frame"))
+        if start_frame is not None and end_frame is not None and start_frame <= seed_frame <= end_frame:
+            return True
+    return False
+
+
+def _aggregate_step_status(matched: list[TraceSpanItem]) -> LineageStepStatusLiteral:
+    if not matched:
+        return "MISSING"
+    latest_by_entity: dict[tuple[str, str], LineageStepStatusLiteral] = {}
+    for span in matched:
+        mapped: LineageStepStatusLiteral = "PENDING" if span.status == "QUEUED" else span.status
+        latest_by_entity[(span.entity_type, span.entity_id)] = mapped
+    statuses = set(latest_by_entity.values())
+    for candidate in _STEP_STATUS_PRECEDENCE:
+        if candidate in statuses:
+            return candidate
+    return "MISSING"
+
+
+def _step_business_context(
+    stage: str,
+    *,
+    total_spans: int,
+    succeeded_count: int,
+    covered_segment_count: int,
+    highlight: Mapping[str, Any],
+    duration_sec: float,
+) -> str:
+    if total_spans == 0:
+        empty_messages = {
+            "collect_segment": "No segment capture trace spans recorded for covered window.",
+            "stt_api": "No speech-to-text trace spans recorded for covered segments.",
+            "feature_encode": "No feature encoding trace spans recorded for covered segments.",
+            "model2_predict": "No Model2 seed detection trace spans recorded.",
+            "expand_clip": "No clip expansion trace spans recorded.",
+            "clip_cut": "No zero-edit clip cut trace spans recorded.",
+            "vlm_enrich": "No async VLM enrichment trace spans recorded.",
+        }
+        return empty_messages.get(stage, "No trace spans recorded.")
+
+    if stage == "collect_segment":
+        return (
+            f"Captured {covered_segment_count} covered segment(s) across "
+            f"{duration_sec:.1f}s highlight window ({succeeded_count}/{total_spans} succeeded)."
+        )
+    if stage == "stt_api":
+        return f"Transcribed {succeeded_count}/{total_spans} segment speech span(s)."
+    if stage == "feature_encode":
+        return f"Encoded multimodal features for {succeeded_count}/{total_spans} segment span(s)."
+    if stage == "model2_predict":
+        seed_frame = _safe_int(highlight.get("seed_frame"))
+        conf = float(highlight["confidence"])
+        if seed_frame is not None:
+            return f"Scored window around seed frame {seed_frame} (confidence {conf:.2f})."
+        return f"Scored highlight window with Model2 (confidence {conf:.2f})."
+    if stage == "expand_clip":
+        return (
+            f"Expanded boundaries [{float(highlight['start_sec']):.1f}s, "
+            f"{float(highlight['end_sec']):.1f}s] via {highlight['expansion_mode']} "
+            f"({highlight['head_version']})."
+        )
+    if stage == "clip_cut":
+        cut_status = str(highlight.get("cut_status") or "PENDING")
+        return f"Zero-edit clip cut status: {cut_status} ({duration_sec:.1f}s)."
+    if stage == "vlm_enrich":
+        vlm_status = str(highlight.get("vlm_status") or "PENDING")
+        product_name = highlight.get("product_name")
+        if product_name:
+            return f"Async VLM ({vlm_status}): product '{product_name}'."
+        return f"Async VLM enrichment status: {vlm_status}."
+    return f"Recorded {total_spans} span(s)."
+
+
+def _match_stage_spans_for_highlight(
+    stage: str,
+    stage_spans: list[TraceSpanItem],
+    *,
+    highlight_id_str: str,
+    seed_id_str: str | None,
+    clip_id_str: str | None,
+    seed_frame: int | None,
+    covered_seg_tokens: set[str],
+    covered_seg_index_set: set[int],
+) -> list[TraceSpanItem]:
+    if stage in ("collect_segment", "stt_api", "feature_encode"):
+        return [
+            s
+            for s in stage_spans
+            if s.entity_type == "segment" and s.entity_id in covered_seg_tokens
+        ]
+    if stage in ("model2_predict", "expand_clip"):
+        seed_entity_ids = {highlight_id_str}
+        if seed_id_str is not None:
+            seed_entity_ids.add(seed_id_str)
+        matched = [
+            s
+            for s in stage_spans
+            if (
+                (s.entity_type == "seed" and s.entity_id in seed_entity_ids)
+                or str(s.metadata_json.get("highlight_id") or "") == highlight_id_str
+                or (seed_id_str is not None and str(s.metadata_json.get("seed_id") or "") == seed_id_str)
+            )
+        ]
+        if stage == "model2_predict" and not matched:
+            matched = [
+                s
+                for s in stage_spans
+                if s.entity_type == "segment"
+                and _segment_model2_matches_highlight(
+                    s,
+                    covered_seg_tokens=covered_seg_tokens,
+                    covered_seg_index_set=covered_seg_index_set,
+                    seed_frame=seed_frame,
+                )
+            ]
+        return matched
+    if stage == "clip_cut":
+        return [
+            s
+            for s in stage_spans
+            if (
+                (clip_id_str is not None and s.entity_type == "clip" and s.entity_id == clip_id_str)
+                or str(s.metadata_json.get("highlight_id") or "") == highlight_id_str
+            )
+        ]
+    if stage == "vlm_enrich":
+        if clip_id_str is None:
+            return []
+        return [s for s in stage_spans if s.entity_type == "clip" and s.entity_id == clip_id_str]
+    return []
+
+
+def _build_highlight_lineage_steps(
+    highlight: Mapping[str, Any],
+    covered_segments: list[Mapping[str, Any]],
+    spans_by_stage: dict[str, list[TraceSpanItem]],
+    *,
+    segment_offset: int = 0,
+    segment_limit: int = 10,
+) -> list[HighlightLineageStep]:
+    highlight_id_str = str(highlight["highlight_id"])
+    seed_id_str = str(highlight["source_seed_id"]) if highlight["source_seed_id"] is not None else None
+    clip_id_str = str(highlight["clip_id"]) if highlight["clip_id"] is not None else None
+    seed_frame = _safe_int(highlight.get("seed_frame"))
+    covered_seg_index_set = {int(seg["segment_index"]) for seg in covered_segments}
+    covered_seg_tokens = {str(seg["segment_index"]) for seg in covered_segments} | {
+        str(seg["id"]) for seg in covered_segments
+    }
+    duration_sec = (
+        float(highlight["duration_sec"])
+        if highlight.get("duration_sec") is not None
+        else round(max(0.0, float(highlight["end_sec"]) - float(highlight["start_sec"])), 3)
+    )
+
+    steps: list[HighlightLineageStep] = []
+    for step_number, stage, label, service_name, entity_type, is_grouped in _CANONICAL_TRACE_STAGES:
+        matched = _match_stage_spans_for_highlight(
+            stage,
+            spans_by_stage.get(stage, []),
+            highlight_id_str=highlight_id_str,
+            seed_id_str=seed_id_str,
+            clip_id_str=clip_id_str,
+            seed_frame=seed_frame,
+            covered_seg_tokens=covered_seg_tokens,
+            covered_seg_index_set=covered_seg_index_set,
+        )
+        status = _aggregate_step_status(matched)
+        total_spans = len(matched)
+        succeeded_count = sum(1 for s in matched if s.status == "SUCCEEDED")
+        failed_count = sum(1 for s in matched if s.status == "FAILED")
+        retrying_count = sum(1 for s in matched if s.status == "RETRYING")
+        skipped_count = sum(1 for s in matched if s.status == "SKIPPED")
+        total_wait_ms = sum(s.wait_ms or 0 for s in matched)
+        total_processing_ms = sum(s.processing_ms or 0 for s in matched)
+        proc_pct = _duration_percentiles([s.processing_ms for s in matched if s.processing_ms is not None])
+
+        started_candidates = [ts for s in matched if (ts := (s.started_at or s.queued_at)) is not None]
+        finished_candidates = [
+            ts for s in matched if (ts := (s.finished_at or s.started_at or s.queued_at)) is not None
+        ]
+        started_at = min(started_candidates) if started_candidates else None
+        finished_at = max(finished_candidates) if finished_candidates else None
+        worker_ids = sorted({s.worker_id for s in matched if s.worker_id})
+
+        error_message: str | None = None
+        if status in ("FAILED", "RETRYING"):
+            err_candidates = [
+                s.error_message for s in matched if s.status in ("FAILED", "RETRYING") and s.error_message
+            ]
+            if err_candidates:
+                error_message = err_candidates[-1]
+
+        if is_grouped:
+            paged_spans = matched[segment_offset : segment_offset + segment_limit]
+            has_more_spans = (segment_offset + len(paged_spans)) < total_spans
+        else:
+            paged_spans = matched
+            has_more_spans = False
+
+        steps.append(
+            HighlightLineageStep(
+                step_number=step_number,
+                stage=stage,
+                label=label,
+                service_name=service_name,
+                entity_type=entity_type,
+                is_grouped=is_grouped,
+                status=status,
+                total_spans=total_spans,
+                succeeded_count=succeeded_count,
+                failed_count=failed_count,
+                retrying_count=retrying_count,
+                skipped_count=skipped_count,
+                total_wait_ms=total_wait_ms,
+                total_processing_ms=total_processing_ms,
+                avg_processing_ms=proc_pct.avg,
+                p95_processing_ms=proc_pct.p95,
+                started_at=started_at,
+                finished_at=finished_at,
+                worker_ids=worker_ids,
+                business_context=_step_business_context(
+                    stage,
+                    total_spans=total_spans,
+                    succeeded_count=succeeded_count,
+                    covered_segment_count=len(covered_segments),
+                    highlight=highlight,
+                    duration_sec=duration_sec,
+                ),
+                error_message=error_message,
+                spans=paged_spans,
+                has_more_spans=has_more_spans,
+            )
+        )
+    return steps
 
 
 @router.get("/sessions/{session_id}/trace", response_model=SessionTraceResponse)
@@ -713,59 +844,19 @@ def get_session_trace(
     status: Literal["QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "RETRYING", "SKIPPED"] | None = None,
     only_slow_or_failed: bool = False,
     q: str | None = None,
-    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+    limit: Annotated[int, Query(ge=1, le=500)] = 30,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> SessionTraceResponse:
-    """Return filtered waterfall trace spans for a session, with read-only historical synthesis."""
+    """Return filtered real waterfall trace spans for a session without fabricating spans."""
     sid_str = str(session_id)
     with resources.db_engine.connect() as conn:
         exists = conn.execute(text("SELECT 1 FROM sessions WHERE id = :sid"), {"sid": sid_str}).scalar_one_or_none()
         if exists is None:
             raise ApiError(404, "SESSION_NOT_FOUND", "The session does not exist.")
 
-        rows = conn.execute(
-            text(
-                "SELECT id, session_id, entity_type, entity_id, stage, service_name, worker_id, "
-                "status, queued_at, started_at, finished_at, wait_ms, processing_ms, retry_count, "
-                "metadata_json, error_message "
-                "FROM pipeline_trace_events "
-                "WHERE session_id = :sid "
-                "ORDER BY COALESCE(started_at, queued_at, created_at) ASC, id ASC"
-            ),
-            {"sid": sid_str},
-        ).mappings().all()
+        all_spans = _load_session_trace_spans(conn, session_id)
 
-        if rows:
-            all_spans: list[TraceSpanItem] = []
-            for row in rows:
-                w_ms = int(row["wait_ms"]) if row["wait_ms"] is not None else None
-                p_ms = int(row["processing_ms"]) if row["processing_ms"] is not None else None
-                total_ms = (w_ms or 0) + (p_ms or 0)
-                meta = sanitize_trace_metadata(_parse_json_dict(row["metadata_json"]))
-                all_spans.append(
-                    TraceSpanItem(
-                        trace_id=int(row["id"]),
-                        session_id=session_id,
-                        entity_type=row["entity_type"],
-                        entity_id=str(row["entity_id"]),
-                        stage=str(row["stage"]),
-                        service_name=str(row["service_name"]),
-                        worker_id=str(row["worker_id"]) if row["worker_id"] is not None else None,
-                        status=row["status"],
-                        queued_at=_parse_dt(row["queued_at"]),
-                        started_at=_parse_dt(row["started_at"]),
-                        finished_at=_parse_dt(row["finished_at"]),
-                        wait_ms=w_ms,
-                        processing_ms=p_ms,
-                        total_ms=total_ms,
-                        retry_count=int(row["retry_count"] or 0),
-                        metadata_json=meta,
-                        error_message=sanitize_error_message(row["error_message"]),
-                    )
-                )
-        else:
-            all_spans = _synthesize_readonly_spans(conn, session_id)
-
+    has_trace_data = len(all_spans) > 0
     stage_totals: dict[str, list[int]] = {}
     for span in all_spans:
         stage_totals.setdefault(span.stage, []).append(span.total_ms)
@@ -808,10 +899,236 @@ def get_session_trace(
                 continue
         filtered.append(span)
 
+    paged_spans = filtered[offset : offset + limit]
+    total = len(filtered)
     return SessionTraceResponse(
         session_id=session_id,
-        total=len(filtered),
-        spans=filtered[offset : offset + limit],
+        has_trace_data=has_trace_data,
+        total=total,
+        spans=paged_spans,
+        has_more=(offset + len(paged_spans)) < total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/sessions/{session_id}/trace/summary", response_model=SessionTraceSummaryResponse)
+def get_session_trace_summary(
+    session_id: UUID,
+    resources: Resources,
+) -> SessionTraceSummaryResponse:
+    """Return Level-1 7-stage funnel summary and per-highlight lineage rollups for a session."""
+    sid_str = str(session_id)
+    with resources.db_engine.connect() as conn:
+        exists = conn.execute(text("SELECT 1 FROM sessions WHERE id = :sid"), {"sid": sid_str}).scalar_one_or_none()
+        if exists is None:
+            raise ApiError(404, "SESSION_NOT_FOUND", "The session does not exist.")
+
+        all_spans = _load_session_trace_spans(conn, session_id)
+        segments = conn.execute(
+            text(
+                "SELECT id, segment_index, actual_start_sec, actual_end_sec "
+                "FROM media_segments WHERE session_id = :sid ORDER BY segment_index ASC"
+            ),
+            {"sid": sid_str},
+        ).mappings().all()
+        hl_rows = conn.execute(
+            text(
+                "SELECT h.id AS highlight_id, h.source_seed_id, h.start_sec, h.end_sec, "
+                "h.confidence, h.expansion_mode, h.head_version, "
+                "ROW_NUMBER() OVER ("
+                "PARTITION BY h.session_id ORDER BY h.confidence DESC, h.start_sec ASC, h.id ASC"
+                ") AS rank, "
+                "hs.seed_frame, hs.seed_sec, "
+                "cl.id AS clip_id, cl.cut_status, cl.vlm_status, cl.duration_sec, "
+                "cl.product_name, cl.price_text, cl.promo_text "
+                "FROM highlights h "
+                "LEFT JOIN highlight_seeds hs ON hs.id = h.source_seed_id "
+                "LEFT JOIN clips cl ON cl.highlight_id = h.id "
+                "WHERE h.session_id = :sid "
+                "ORDER BY rank ASC"
+            ),
+            {"sid": sid_str},
+        ).mappings().all()
+
+    spans_by_stage: dict[str, list[TraceSpanItem]] = {}
+    for span in all_spans:
+        spans_by_stage.setdefault(span.stage, []).append(span)
+
+    stages: list[SessionTraceStageSummary] = []
+    for _step_num, stage, label, service_name, _entity_type, _is_grouped in _CANONICAL_TRACE_STAGES:
+        stage_spans = spans_by_stage.get(stage, [])
+        proc_pct = _duration_percentiles([s.processing_ms for s in stage_spans if s.processing_ms is not None])
+        wait_pct = _duration_percentiles([s.wait_ms for s in stage_spans if s.wait_ms is not None])
+        stages.append(
+            SessionTraceStageSummary(
+                stage=stage,
+                label=label,
+                service_name=service_name,
+                total_count=len(stage_spans),
+                succeeded_count=sum(1 for s in stage_spans if s.status == "SUCCEEDED"),
+                failed_count=sum(1 for s in stage_spans if s.status == "FAILED"),
+                retrying_count=sum(1 for s in stage_spans if s.status == "RETRYING"),
+                skipped_count=sum(1 for s in stage_spans if s.status == "SKIPPED"),
+                p50_ms=proc_pct.p50,
+                p95_ms=proc_pct.p95,
+                avg_ms=proc_pct.avg,
+                avg_wait_ms=wait_pct.avg,
+            )
+        )
+
+    highlights: list[SessionTraceHighlightSummary] = []
+    for row in hl_rows:
+        start_sec = float(row["start_sec"])
+        end_sec = float(row["end_sec"])
+        covered = [
+            seg
+            for seg in segments
+            if float(seg["actual_end_sec"]) > start_sec and float(seg["actual_start_sec"]) < end_sec
+        ]
+        steps = _build_highlight_lineage_steps(row, covered, spans_by_stage)
+        duration_sec = (
+            float(row["duration_sec"])
+            if row["duration_sec"] is not None
+            else round(max(0.0, end_sec - start_sec), 3)
+        )
+        highlights.append(
+            SessionTraceHighlightSummary(
+                highlight_id=UUID(str(row["highlight_id"])),
+                clip_id=UUID(str(row["clip_id"])) if row["clip_id"] is not None else None,
+                source_seed_id=UUID(str(row["source_seed_id"])) if row["source_seed_id"] is not None else None,
+                rank=int(row["rank"]),
+                start_sec=start_sec,
+                end_sec=end_sec,
+                duration_sec=duration_sec,
+                confidence=float(row["confidence"]),
+                expansion_mode=row["expansion_mode"],
+                cut_status=row["cut_status"],
+                vlm_status=row["vlm_status"],
+                product_name=row["product_name"],
+                price_text=row["price_text"],
+                promo_text=row["promo_text"],
+                covered_segment_count=len(covered),
+                has_trace_data=any(step.total_spans > 0 for step in steps),
+                failed_stage_count=sum(1 for step in steps if step.status == "FAILED"),
+                total_processing_ms=sum(step.total_processing_ms for step in steps),
+            )
+        )
+
+    total_spans = len(all_spans)
+    return SessionTraceSummaryResponse(
+        session_id=session_id,
+        has_trace_data=total_spans > 0,
+        total_spans=total_spans,
+        stages=stages,
+        highlights=highlights,
+    )
+
+
+@router.get("/sessions/{session_id}/highlights/{clip_id}/lineage", response_model=HighlightLineageResponse)
+def get_highlight_lineage(
+    session_id: UUID,
+    clip_id: UUID,
+    resources: Resources,
+    segment_offset: Annotated[int, Query(ge=0)] = 0,
+    segment_limit: Annotated[int, Query(ge=1, le=200)] = 10,
+) -> HighlightLineageResponse:
+    """Return Level-2 causal 7-step lineage drill-down for one clip within a session."""
+    sid_str = str(session_id)
+    cid_str = str(clip_id)
+    with resources.db_engine.connect() as conn:
+        exists = conn.execute(text("SELECT 1 FROM sessions WHERE id = :sid"), {"sid": sid_str}).scalar_one_or_none()
+        if exists is None:
+            raise ApiError(404, "SESSION_NOT_FOUND", "The session does not exist.")
+
+        row = conn.execute(
+            text(
+                "WITH ranked_highlights AS ("
+                "    SELECT h.id AS highlight_id, h.session_id, h.source_seed_id, h.start_sec, h.end_sec, "
+                "           h.confidence, h.expansion_mode, h.head_version, "
+                "           ROW_NUMBER() OVER ("
+                "               PARTITION BY h.session_id ORDER BY h.confidence DESC, h.start_sec ASC, h.id ASC"
+                "           ) AS rank "
+                "    FROM highlights h "
+                "    WHERE h.session_id = :sid"
+                ") "
+                "SELECT rh.highlight_id, rh.session_id, rh.source_seed_id, rh.start_sec, rh.end_sec, "
+                "       rh.confidence, rh.expansion_mode, rh.head_version, rh.rank, "
+                "       hs.seed_frame, hs.seed_sec, "
+                "       cl.id AS clip_id, cl.cut_status, cl.vlm_status, cl.duration_sec, "
+                "       cl.product_name, cl.price_text, cl.promo_text "
+                "FROM clips cl "
+                "JOIN ranked_highlights rh ON rh.highlight_id = cl.highlight_id "
+                "LEFT JOIN highlight_seeds hs ON hs.id = rh.source_seed_id "
+                "WHERE cl.id = :cid AND cl.session_id = :sid"
+            ),
+            {"sid": sid_str, "cid": cid_str},
+        ).mappings().one_or_none()
+        if row is None:
+            raise ApiError(404, "CLIP_NOT_FOUND", "The clip does not exist.")
+
+        start_sec = float(row["start_sec"])
+        end_sec = float(row["end_sec"])
+        covered = conn.execute(
+            text(
+                "SELECT id, segment_index, actual_start_sec, actual_end_sec "
+                "FROM media_segments "
+                "WHERE session_id = :sid AND actual_end_sec > :start_sec AND actual_start_sec < :end_sec "
+                "ORDER BY segment_index ASC"
+            ),
+            {"sid": sid_str, "start_sec": start_sec, "end_sec": end_sec},
+        ).mappings().all()
+
+        all_spans = _load_session_trace_spans(conn, session_id)
+
+    spans_by_stage: dict[str, list[TraceSpanItem]] = {}
+    for span in all_spans:
+        spans_by_stage.setdefault(span.stage, []).append(span)
+
+    steps = _build_highlight_lineage_steps(
+        row,
+        covered,
+        spans_by_stage,
+        segment_offset=segment_offset,
+        segment_limit=segment_limit,
+    )
+    has_trace_data = any(step.total_spans > 0 for step in steps)
+    duration_sec = (
+        float(row["duration_sec"])
+        if row["duration_sec"] is not None
+        else round(max(0.0, end_sec - start_sec), 3)
+    )
+    summary = HighlightLineageSummary(
+        highlight_id=UUID(str(row["highlight_id"])),
+        clip_id=clip_id,
+        session_id=session_id,
+        source_seed_id=UUID(str(row["source_seed_id"])) if row["source_seed_id"] is not None else None,
+        rank=int(row["rank"]),
+        start_sec=start_sec,
+        end_sec=end_sec,
+        duration_sec=duration_sec,
+        confidence=float(row["confidence"]),
+        expansion_mode=row["expansion_mode"],
+        head_version=str(row["head_version"]),
+        cut_status=row["cut_status"],
+        vlm_status=row["vlm_status"],
+        product_name=row["product_name"],
+        price_text=row["price_text"],
+        promo_text=row["promo_text"],
+        covered_segment_count=len(covered),
+        covered_segment_indices=[int(seg["segment_index"]) for seg in covered],
+        seed_frame=_safe_int(row["seed_frame"]),
+        seed_sec=float(row["seed_sec"]) if row["seed_sec"] is not None else None,
+    )
+    return HighlightLineageResponse(
+        session_id=session_id,
+        clip_id=clip_id,
+        highlight_id=summary.highlight_id,
+        has_trace_data=has_trace_data,
+        segment_offset=segment_offset,
+        segment_limit=segment_limit,
+        highlight_summary=summary,
+        steps=steps if has_trace_data else [],
     )
 
 
@@ -977,90 +1294,138 @@ def get_operator_logs(
     service: str | None = None,
     session_id: UUID | None = None,
     q: str | None = None,
-    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    limit: Annotated[int, Query(ge=1, le=500)] = 30,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> OperatorLogsResponse:
-    """Query unified sanitized recent pipeline events and error logs newest-first."""
+    """Query unified sanitized pipeline events and failed session logs in SQL newest-first."""
+    dialect = resources.db_engine.dialect.name
+    clauses: list[str] = ["1 = 1"]
+    params: dict[str, Any] = {"limit": limit, "offset": offset}
+
+    if level is not None:
+        params["level"] = level
+        clauses.append("level = :level")
+
+    if service is not None:
+        params["service"] = service
+        clauses.append("service = :service")
+
+    if session_id is not None:
+        params["session_id"] = str(session_id)
+        clauses.append("session_id = :session_id")
+
+    if q is not None and q.strip():
+        escaped = _escape_like(q.strip())
+        if dialect == "postgresql":
+            params["q_like"] = f"%{escaped}%"
+            clauses.append(
+                "("
+                "service ILIKE :q_like ESCAPE '\\' OR "
+                "COALESCE(stage, '') ILIKE :q_like ESCAPE '\\' OR "
+                "COALESCE(entity_id, '') ILIKE :q_like ESCAPE '\\' OR "
+                "message ILIKE :q_like ESCAPE '\\'"
+                ")"
+            )
+        else:
+            params["q_like"] = f"%{escaped.lower()}%"
+            clauses.append(
+                "("
+                "LOWER(service) LIKE :q_like ESCAPE '\\' OR "
+                "LOWER(COALESCE(stage, '')) LIKE :q_like ESCAPE '\\' OR "
+                "LOWER(COALESCE(entity_id, '')) LIKE :q_like ESCAPE '\\' OR "
+                "LOWER(message) LIKE :q_like ESCAPE '\\'"
+                ")"
+            )
+
+    where_sql = " AND ".join(clauses)
+    order_sql = (
+        "julianday(event_at) DESC, event_at DESC, sort_kind DESC, sort_seq DESC, id DESC"
+        if dialect == "sqlite"
+        else "event_at DESC, sort_kind DESC, sort_seq DESC, id DESC"
+    )
+    cte = """
+        WITH log_entries AS (
+            SELECT ('trace-' || CAST(id AS TEXT)) AS id,
+                   COALESCE(finished_at, started_at, queued_at, created_at) AS event_at,
+                   1 AS sort_kind,
+                   id AS sort_seq,
+                   CASE
+                       WHEN status = 'FAILED' THEN 'error'
+                       WHEN status IN ('RETRYING', 'SKIPPED') THEN 'warn'
+                       ELSE 'info'
+                   END AS level,
+                   service_name AS service,
+                   stage AS stage,
+                   CAST(session_id AS TEXT) AS session_id,
+                   entity_type AS entity_type,
+                   entity_id AS entity_id,
+                   status AS status,
+                   error_message AS error_message,
+                   COALESCE(
+                       NULLIF(error_message, ''),
+                       stage || ' ' || LOWER(status) || ' for ' || entity_type || ' ' || entity_id
+                   ) AS message
+            FROM pipeline_trace_events
+            UNION ALL
+            SELECT ('session-' || CAST(id AS TEXT)) AS id,
+                   COALESCE(completed_at, ended_at, updated_at) AS event_at,
+                   0 AS sort_kind,
+                   CAST(0 AS BIGINT) AS sort_seq,
+                   'error' AS level,
+                   'collector' AS service,
+                   'session' AS stage,
+                   CAST(id AS TEXT) AS session_id,
+                   'session' AS entity_type,
+                   CAST(id AS TEXT) AS entity_id,
+                   'FAILED' AS status,
+                   error_message AS error_message,
+                   COALESCE(NULLIF(error_message, ''), 'Session failed') AS message
+            FROM sessions
+            WHERE status = 'FAILED' AND error_message IS NOT NULL
+        )
+    """
+    count_sql = text(f"{cte} SELECT COUNT(*) FROM log_entries WHERE {where_sql}")
+    items_sql = text(
+        f"{cte} "
+        f"SELECT id, event_at, level, service, stage, session_id, entity_type, entity_id, status, error_message "
+        f"FROM log_entries WHERE {where_sql} "
+        f"ORDER BY {order_sql} "
+        f"LIMIT :limit OFFSET :offset"
+    )
+
     with resources.db_engine.connect() as conn:
-        trace_rows = conn.execute(
-            text(
-                "SELECT id, session_id, entity_type, entity_id, stage, service_name, status, "
-                "error_message, metadata_json, COALESCE(finished_at, started_at, queued_at, created_at) AS event_at "
-                "FROM pipeline_trace_events ORDER BY id DESC LIMIT 1000"
-            )
-        ).mappings().all()
-        failed_sessions = conn.execute(
-            text(
-                "SELECT id, error_message, COALESCE(completed_at, ended_at, updated_at) AS event_at "
-                "FROM sessions WHERE status = 'FAILED' AND error_message IS NOT NULL "
-                "ORDER BY event_at DESC LIMIT 100"
-            )
-        ).mappings().all()
+        total = int(conn.execute(count_sql, params).scalar_one())
+        rows = conn.execute(items_sql, params).mappings().all()
 
     items: list[OperatorLogItem] = []
-    for row in trace_rows:
-        st = str(row["status"])
-        if st == "FAILED":
-            row_level: OperatorLogLevel = "error"
-        elif st in ("RETRYING", "SKIPPED"):
-            row_level = "warn"
-        else:
-            row_level = "info"
+    for row in rows:
         err = sanitize_error_message(row["error_message"])
-        msg = err or f"{row['stage']} {st.lower()} for {row['entity_type']} {row['entity_id']}"
+        entity_type_val = str(row["entity_type"])
+        status_val = str(row["status"])
+        if entity_type_val == "session":
+            msg = err or "Session failed"
+        else:
+            msg = err or f"{row['stage']} {status_val.lower()} for {entity_type_val} {row['entity_id']}"
         items.append(
             OperatorLogItem(
-                id=f"trace-{row['id']}",
+                id=str(row["id"]),
                 timestamp=_parse_dt(row["event_at"]) or datetime.now(UTC),
-                level=row_level,
-                service=str(row["service_name"]),
-                stage=str(row["stage"]),
-                session_id=str(row["session_id"]),
-                entity_type=str(row["entity_type"]),
-                entity_id=str(row["entity_id"]),
-                status=st,
+                level=row["level"],
+                service=str(row["service"]),
+                stage=str(row["stage"]) if row["stage"] is not None else None,
+                session_id=str(row["session_id"]) if row["session_id"] is not None else None,
+                entity_type=entity_type_val,
+                entity_id=str(row["entity_id"]) if row["entity_id"] is not None else None,
+                status=status_val,
                 message=msg,
             )
         )
 
-    for srow in failed_sessions:
-        err = sanitize_error_message(srow["error_message"]) or "Session failed"
-        items.append(
-            OperatorLogItem(
-                id=f"session-{srow['id']}",
-                timestamp=_parse_dt(srow["event_at"]) or datetime.now(UTC),
-                level="error",
-                service="collector",
-                stage="session",
-                session_id=str(srow["id"]),
-                entity_type="session",
-                entity_id=str(srow["id"]),
-                status="FAILED",
-                message=err,
-            )
-        )
-
-    items.sort(key=lambda item: item.timestamp, reverse=True)
-    sid_str = str(session_id) if session_id is not None else None
-    q_lower = q.strip().lower() if q and q.strip() else None
-
-    filtered: list[OperatorLogItem] = []
-    for item in items:
-        if level is not None and item.level != level:
-            continue
-        if service is not None and item.service != service:
-            continue
-        if sid_str is not None and item.session_id != sid_str:
-            continue
-        if q_lower is not None:
-            haystack = " ".join(
-                filter(None, [item.service, item.stage, item.entity_id, item.message])
-            ).lower()
-            if q_lower not in haystack:
-                continue
-        filtered.append(item)
-
-    limited = filtered[:limit]
-    return OperatorLogsResponse(items=limited, total=len(filtered))
+    return OperatorLogsResponse(
+        items=items,
+        total=total,
+        has_more=(offset + len(items)) < total,
+    )
 
 
 def _parse_uuid_str(value: str) -> str | None:
