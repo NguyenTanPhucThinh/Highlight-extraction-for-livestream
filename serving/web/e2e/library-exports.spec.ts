@@ -116,6 +116,18 @@ test('3-level Shorts Library drill-down, cross-library filters, inline preview, 
   await captureScreenshot(page, 'library-desktop.png');
   await page.setViewportSize({ width: 390, height: 844 });
   await captureScreenshot(page, 'library-mobile.png');
+  const filterToggle = page.getByTestId('cross-library-filter-bar').getByRole('button', { name: /Filters/i });
+  await expect(filterToggle).toBeVisible();
+  await expect(filterToggle).toHaveAttribute('aria-expanded', 'false');
+  const breadcrumbRect = await page.getByRole('navigation', { name: 'Library breadcrumb' }).boundingBox();
+  const exportBarRect = await page.getByTestId('library-export-bar').boundingBox();
+  expect(breadcrumbRect, 'Library breadcrumb boundingBox should exist on mobile').not.toBeNull();
+  expect(exportBarRect, 'library-export-bar boundingBox should exist on mobile').not.toBeNull();
+  expect(
+    breadcrumbRect!.y + breadcrumbRect!.height <= exportBarRect!.y ||
+      exportBarRect!.y + exportBarRect!.height <= breadcrumbRect!.y,
+    'Library breadcrumb and library-export-bar must not overlap on 390x844',
+  ).toBe(true);
   await page.setViewportSize({ width: 1440, height: 900 });
 
   await clipGrid.getByRole('button', { name: 'Preview' }).click();
