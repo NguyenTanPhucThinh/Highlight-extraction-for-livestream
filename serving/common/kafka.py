@@ -1,5 +1,6 @@
 """Broker clients, delivery, and idempotent topic initialization."""
 
+import json
 import logging
 import subprocess
 import sys
@@ -57,6 +58,7 @@ __all__ = [
     "highlight_seed_key",
     "highlights_ready_key",
     "media_segment_key",
+    "probe_kafka_topology",
     "publish_event",
 ]
 
@@ -131,6 +133,71 @@ def _run_lag_probe(broker: str, groups: tuple[tuple[str, str], ...], timeout_sec
         return int(value) if value.isascii() and value.isdecimal() else None
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return None
+
+
+def _unavailable_topology_payload(settings: Settings, reason: str) -> dict[str, Any]:
+    topics = [spec.name for spec in default_topic_specs(settings)]
+    groups = deployed_consumer_groups(settings)
+    return {
+        "probe_status": "unavailable",
+        "status_reason": reason,
+        "topics": [
+            {
+                "topic": topic_name,
+                "status_reason": reason,
+                "partitions": [],
+                "total_messages": 0,
+                "consumer_groups": [
+                    {"group_id": gid, "committed_offset": None, "lag": None}
+                    for gid, tname in groups
+                    if tname == topic_name
+                ],
+            }
+            for topic_name in topics
+        ],
+        "dlq_count": 0,
+        "dlq_preview": [],
+    }
+
+
+def probe_kafka_topology(
+    settings: Settings,
+    timeout_sec: float = 2.0,
+    dlq_sample_limit: int = 20,
+) -> dict[str, Any]:
+    """Probe 7-topic Kafka topology and sanitized DLQ preview in an isolated subprocess."""
+    groups = deployed_consumer_groups(settings)
+    try:
+        command = [
+            sys.executable,
+            "-m",
+            "serving.common.kafka_lag_probe",
+            "--detailed-json",
+            settings.kafka_bootstrap_servers,
+            str(timeout_sec),
+            f"--dlq-topic={settings.kafka_topic_dlq}",
+            f"--dlq-limit={max(0, int(dlq_sample_limit))}",
+        ]
+        command.extend(f"{group_id}={topic_name}" for group_id, topic_name in groups)
+        result = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3 * timeout_sec + 1,
+            check=False,
+        )
+        if result.returncode:
+            _logger.warning("Kafka topology probe exited with status %d", result.returncode)
+            return _unavailable_topology_payload(settings, "probe_failed")
+        parsed = json.loads(result.stdout.strip() or "{}")
+        if not isinstance(parsed, dict) or "topics" not in parsed:
+            return _unavailable_topology_payload(settings, "invalid_probe_response")
+        return parsed
+    except subprocess.TimeoutExpired:
+        return _unavailable_topology_payload(settings, "probe_timeout")
+    except (OSError, ValueError, json.JSONDecodeError):
+        return _unavailable_topology_payload(settings, "broker_unreachable")
 
 
 @dataclass(frozen=True)

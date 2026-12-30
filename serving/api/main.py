@@ -5,13 +5,19 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from serving.api.deps import HealthChecker, KafkaConsumerFactory, KafkaLagProvider, resource_lifespan
+from serving.api.deps import (
+    HealthChecker,
+    KafkaConsumerFactory,
+    KafkaLagProvider,
+    OperatorKafkaProbe,
+    resource_lifespan,
+)
 from serving.api.errors import register_error_handlers
 from serving.api.replay_manager import ReplayLauncher
-from serving.api.routes import channels, clips, exports, health, library, sessions, telemetry, uploads
+from serving.api.routes import channels, clips, exports, health, library, operator, sessions, telemetry, uploads
 from serving.api.routes import settings as settings_routes
 from serving.common.config import Settings, get_settings
-from serving.common.kafka import create_consumer, get_consumer_lag_total
+from serving.common.kafka import create_consumer, get_consumer_lag_total, probe_kafka_topology
 
 
 def create_app(
@@ -23,6 +29,7 @@ def create_app(
     kafka_producer: Any | None = None,
     kafka_consumer_factory: KafkaConsumerFactory = create_consumer,
     kafka_lag_provider: KafkaLagProvider = get_consumer_lag_total,
+    operator_kafka_probe: OperatorKafkaProbe = probe_kafka_topology,
     health_checker: HealthChecker | None = None,
     replay_launcher: ReplayLauncher | None = None,
     upload_manager: Any | None = None,
@@ -41,6 +48,7 @@ def create_app(
             kafka_producer=kafka_producer,
             kafka_consumer_factory=kafka_consumer_factory,
             kafka_lag_provider=kafka_lag_provider,
+            operator_kafka_probe=operator_kafka_probe,
             health_checker=health_checker,
             replay_launcher=replay_launcher,
             upload_manager=upload_manager,
@@ -65,6 +73,7 @@ def create_app(
     app.include_router(sessions.router)
     app.include_router(clips.router)
     app.include_router(telemetry.router)
+    app.include_router(operator.router)
     return app
 
 

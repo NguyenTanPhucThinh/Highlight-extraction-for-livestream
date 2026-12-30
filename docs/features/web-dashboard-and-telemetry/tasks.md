@@ -42,8 +42,8 @@
 
 ## Phase 4 - Operator Observability, Trace Waterfalls & Targeted Retries
 
-- [ ] Instrument collector, STT/encoder workers, Spark pipelines, cutter, and VLM worker to emit `pipeline_trace_events` (`wait_ms`, `processing_ms`, `retry_count`, `status`, `metadata_json`).
-- [ ] Implement `/api/v1/operator/*` endpoints (`dataflow`, `sessions/{session_id}/trace`, `kafka` 7-topic lag + Spark checkpoint attribution, `services`, `logs`, `retry`, and `/api/v1/operator/stream` SSE).
+- [x] Instrument collector, STT/encoder workers, Spark pipelines, cutter, and VLM worker to emit `pipeline_trace_events` (`wait_ms`, `processing_ms`, `retry_count`, `status`, `metadata_json`).
+- [x] Implement `/api/v1/operator/*` endpoints (`dataflow`, `sessions/{session_id}/trace`, `kafka` 7-topic lag + Spark checkpoint attribution, `services`, `logs`, `retry`, and `/api/v1/operator/stream` SSE).
 
 ---
 

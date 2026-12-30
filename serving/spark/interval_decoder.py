@@ -5,8 +5,11 @@ from __future__ import annotations
 import heapq
 import json
 import math
+import os
+import socket
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime
 from typing import Any
 
 from serving.common.config import Settings
@@ -267,6 +270,7 @@ class StatefulStepOutput:
     highlights_ready_events: list[HighlightsReadyEvent] = field(default_factory=list)
     dlq_events: list[PipelineDlqEvent] = field(default_factory=list)
     metrics: list[dict[str, Any]] = field(default_factory=list)
+    trace_events: list[dict[str, Any]] = field(default_factory=list)
     processed_segments: int = 0
     processed_minutes: float = 0.0
     duration_sec: float | None = None
@@ -398,12 +402,15 @@ class SessionStreamState:
         self, model_client: ModelServiceClient, output: StatefulStepOutput, *, final: bool,
         resolved_seed_lookup: Callable[[str], ResolvedSeedDecision | None] | None = None,
     ) -> None:
+        worker_id = os.getenv("WORKER_ID") or f"spark-{socket.gethostname()}-{os.getpid()}"
         while self.pending_seeds:
             pending = self.pending_seeds[0]
             seed = HighlightSeedEvent.model_validate(pending["event"])
             if not final and self.finalized_until_sec < seed.seed_sec + self.config.lookahead_sec:
                 break
             self.pending_seeds.pop(0)
+            seed_queued_iso = seed.emitted_at.isoformat() if seed.emitted_at is not None else None
+            exp_started_at = datetime.now(UTC)
             existing = resolved_seed_lookup(seed.seed_id) if resolved_seed_lookup is not None else None
             if existing is not None:
                 if existing.status == "EXPANDED" and existing.highlight is not None:
@@ -412,12 +419,68 @@ class SessionStreamState:
                     self.total_highlights_emitted += 1
                     self._seed_status(seed, "EXPANDED", output)
                     self._emit_highlights([item], output, final=False, batch_seq=existing.batch_seq)
+                    output.trace_events.append({
+                        "session_id": self.session_id,
+                        "entity_type": "seed",
+                        "entity_id": seed.seed_id,
+                        "stage": "expand_clip",
+                        "service_name": "spark",
+                        "worker_id": worker_id,
+                        "status": "SUCCEEDED",
+                        "queued_at": seed_queued_iso,
+                        "started_at": exp_started_at.isoformat(),
+                        "finished_at": datetime.now(UTC).isoformat(),
+                        "processing_ms": 0,
+                        "retry_count": 0,
+                        "metadata_json": {
+                            "seed_id": seed.seed_id,
+                            "highlight_id": item.highlight_id,
+                            "expansion_mode": item.expansion_mode,
+                            "head_version": item.head_version,
+                            "duration_sec": round(item.end_sec - item.start_sec, 3),
+                            "recovered_from_db": True,
+                        },
+                    })
                     continue
                 if existing.status in {"SKIPPED_COVERED", "DROPPED_SHORT"}:
                     self._seed_status(seed, existing.status, output)
+                    output.trace_events.append({
+                        "session_id": self.session_id,
+                        "entity_type": "seed",
+                        "entity_id": seed.seed_id,
+                        "stage": "expand_clip",
+                        "service_name": "spark",
+                        "worker_id": worker_id,
+                        "status": "SKIPPED",
+                        "queued_at": seed_queued_iso,
+                        "started_at": exp_started_at.isoformat(),
+                        "finished_at": datetime.now(UTC).isoformat(),
+                        "processing_ms": 0,
+                        "retry_count": 0,
+                        "metadata_json": {"seed_id": seed.seed_id, "reason": existing.status.lower()},
+                    })
                     continue
             if seed.seed_sec < self.last_emitted_end_sec:
                 self._seed_status(seed, "SKIPPED_COVERED", output)
+                output.trace_events.append({
+                    "session_id": self.session_id,
+                    "entity_type": "seed",
+                    "entity_id": seed.seed_id,
+                    "stage": "expand_clip",
+                    "service_name": "spark",
+                    "worker_id": worker_id,
+                    "status": "SKIPPED",
+                    "queued_at": seed_queued_iso,
+                    "started_at": exp_started_at.isoformat(),
+                    "finished_at": datetime.now(UTC).isoformat(),
+                    "processing_ms": 0,
+                    "retry_count": 0,
+                    "metadata_json": {
+                        "seed_id": seed.seed_id,
+                        "reason": "skipped_covered",
+                        "seed_sec": seed.seed_sec,
+                    },
+                })
                 continue
             horizon = min(self.total_frames, seed.seed_frame + self.config.ahead_frames + 1)
             image_snapshot = pending["image_snapshot"]
@@ -432,8 +495,13 @@ class SessionStreamState:
             start = max(0.0, seed.seed_sec - self.config.fallback_before_sec)
             end = min(self.finalized_until_sec, seed.seed_sec + self.config.fallback_after_sec)
             mode, head_version = "fixed", "fixed-fallback"
+            expand_latency_ms = 0
+            expand_retry = int(getattr(model_client, "last_retry_count", 0) or 0)
+            fallback_used = False
             try:
                 expanded = model_client.expand(request)
+                expand_latency_ms = int(expanded.inference_latency_ms)
+                expand_retry = int(getattr(model_client, "last_retry_count", expand_retry) or 0)
                 missing = sum(not self.hot_frames.get(index, {}).get("has_image", False)
                               for index in range(max(0, seed.seed_frame - self.config.back_frames), horizon))
                 count = horizon - max(0, seed.seed_frame - self.config.back_frames)
@@ -443,11 +511,33 @@ class SessionStreamState:
                 output.metrics.append({"stage": "expand_clip", "duration_ms": expanded.inference_latency_ms,
                                        "items_processed": 1})
             except Exception:
+                fallback_used = True
                 output.metrics.append({"stage": "expand_clip", "duration_ms": 0, "items_processed": 1})
             start = max(start, self.last_emitted_end_sec)
             end = min(end, start + self.config.clip_max_duration_sec, self.finalized_until_sec)
             if end - start < self.config.clip_min_duration_sec:
                 self._seed_status(seed, "DROPPED_SHORT", output)
+                output.trace_events.append({
+                    "session_id": self.session_id,
+                    "entity_type": "seed",
+                    "entity_id": seed.seed_id,
+                    "stage": "expand_clip",
+                    "service_name": "spark",
+                    "worker_id": worker_id,
+                    "status": "SKIPPED",
+                    "queued_at": seed_queued_iso,
+                    "started_at": exp_started_at.isoformat(),
+                    "finished_at": datetime.now(UTC).isoformat(),
+                    "processing_ms": expand_latency_ms,
+                    "retry_count": expand_retry,
+                    "metadata_json": {
+                        "seed_id": seed.seed_id,
+                        "reason": "dropped_short",
+                        "expansion_mode": mode,
+                        "duration_sec": round(max(0.0, end - start), 3),
+                        "fallback": fallback_used,
+                    },
+                })
                 continue
             refs = [SegmentMetadata.model_validate(value) for _, value in sorted(self.segment_refs.items())
                     if value["actual_end_sec"] > start and value["actual_start_sec"] < end]
@@ -469,6 +559,30 @@ class SessionStreamState:
             self.total_highlights_emitted += 1
             self._seed_status(seed, "EXPANDED", output)
             self._emit_highlights([item], output, final=False)
+            output.trace_events.append({
+                "session_id": self.session_id,
+                "entity_type": "seed",
+                "entity_id": seed.seed_id,
+                "stage": "expand_clip",
+                "service_name": "spark",
+                "worker_id": worker_id,
+                "status": "SUCCEEDED",
+                "queued_at": seed_queued_iso,
+                "started_at": exp_started_at.isoformat(),
+                "finished_at": datetime.now(UTC).isoformat(),
+                "processing_ms": expand_latency_ms,
+                "retry_count": expand_retry,
+                "metadata_json": {
+                    "seed_id": seed.seed_id,
+                    "highlight_id": item.highlight_id,
+                    "expansion_mode": item.expansion_mode,
+                    "head_version": item.head_version,
+                    "start_sec": item.start_sec,
+                    "end_sec": item.end_sec,
+                    "duration_sec": round(item.end_sec - item.start_sec, 3),
+                    "fallback": fallback_used,
+                },
+            })
 
     def _emit_highlights(
         self, items: list[HighlightItem], output: StatefulStepOutput, *, final: bool, batch_seq: int | None = None,
@@ -620,15 +734,40 @@ class SessionStreamState:
             for idx in prior_indices
             if "model2_input" in self.hot_frames[idx]
         ]
+        worker_id = os.getenv("WORKER_ID") or f"spark-{socket.gethostname()}-{os.getpid()}"
+        m2_queued_at = min((item[0].emitted_at for item in staged if item[0].emitted_at is not None), default=None)
+        m2_started_at = datetime.now(UTC)
         predicted = model_client.predict_model2(Model2PredictRequest(
             session_id=self.session_id, features_uri=self.features_uri,
             context_frames=context_frames, frames=[item[3] for item in staged],
         ))
+        m2_finished_at = datetime.now(UTC)
         expected = [item[3].frame_index for item in staged]
         if predicted.session_id != self.session_id or [item.frame_index for item in predicted.predictions] != expected:
             raise ValueError("model2 response does not match staged frames")
         output.metrics.append({"stage": "model2_predict", "duration_ms": predicted.inference_latency_ms,
                                "items_processed": len(staged)})
+        output.trace_events.append({
+            "session_id": self.session_id,
+            "entity_type": "segment",
+            "entity_id": str(staged[0][0].segment_index),
+            "stage": "model2_predict",
+            "service_name": "spark",
+            "worker_id": worker_id,
+            "status": "SUCCEEDED",
+            "queued_at": m2_queued_at.isoformat() if m2_queued_at is not None else None,
+            "started_at": m2_started_at.isoformat(),
+            "finished_at": m2_finished_at.isoformat(),
+            "processing_ms": int(predicted.inference_latency_ms),
+            "retry_count": int(getattr(model_client, "last_retry_count", 0) or 0),
+            "metadata_json": {
+                "model_version": predicted.model_version,
+                "frame_count": len(staged),
+                "start_frame": expected[0],
+                "end_frame": expected[-1],
+                "segment_indices": sorted({item[0].segment_index for item in staged}),
+            },
+        })
         for (event, frame, vector, model_input), prediction in zip(staged, predicted.predictions, strict=True):
             index = frame.frame_index
             if index < self.total_frames:

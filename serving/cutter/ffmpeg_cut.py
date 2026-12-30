@@ -82,6 +82,7 @@ class CutResult:
     file_size_bytes: int
     cut_latency_ms: int
     keyframe_drift_sec: float
+    retry_count: int = 0
 
 
 def clamp_interval(
@@ -165,13 +166,13 @@ def build_concat_reencode_command(
     ]
 
 
-def _run_command(
+def _run_command_counted(
     command: list[str],
     operation: str,
     timeout: float,
     retries: int,
     error_type: type[CutterError],
-) -> bytes:
+) -> tuple[bytes, int]:
     for attempt in range(1, retries + 2):
         try:
             result = subprocess.run(command, capture_output=True, check=False, timeout=timeout)
@@ -181,8 +182,18 @@ def _run_command(
         else:
             if result.returncode:
                 raise error_type(f"{operation} failed (exit {result.returncode})")
-            return result.stdout
+            return result.stdout, attempt - 1
     raise AssertionError("unreachable media retry loop")
+
+
+def _run_command(
+    command: list[str],
+    operation: str,
+    timeout: float,
+    retries: int,
+    error_type: type[CutterError],
+) -> bytes:
+    return _run_command_counted(command, operation, timeout, retries, error_type)[0]
 
 
 def _probe_clip(clip_path: Path, policy: CutSubprocessPolicy) -> tuple[ClipProbeResult, float, float]:
@@ -263,14 +274,20 @@ def cut_clip_from_segments(
         manifest_path = write_concat_manifest([seg.local_path for seg in ordered], scratch_dir / "concat.txt")
         candidate_path = scratch_dir / "clip.mp4"
 
+        retry_total = 0
+
         def execute_cut(cut_mode: CutMode) -> tuple[ClipProbeResult, float, float]:
+            nonlocal retry_total
             builder = (
                 build_concat_stream_copy_command
                 if cut_mode == "stream_copy"
                 else build_concat_reencode_command
             )
             cmd = builder(manifest_path, candidate_path, local_start, local_end)
-            _run_command(cmd, "FFmpeg concat cut", policy.cut_timeout_sec, policy.timeout_retries, CutterError)
+            _, retries_used = _run_command_counted(
+                cmd, "FFmpeg concat cut", policy.cut_timeout_sec, policy.timeout_retries, CutterError,
+            )
+            retry_total += retries_used
             return _probe_clip(candidate_path, policy)
 
         drift = 0.0
@@ -314,6 +331,7 @@ def cut_clip_from_segments(
         file_size_bytes=output_path.stat().st_size,
         cut_latency_ms=max(0, round((perf_counter() - started) * 1000)),
         keyframe_drift_sec=drift,
+        retry_count=retry_total,
     )
 
 

@@ -6,14 +6,17 @@ import io
 import json
 import logging
 import os
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime
 from time import monotonic
 from typing import Any
 
 import pyarrow.parquet as pq
+from sqlalchemy import Engine
 
 from serving.common.config import Settings, get_settings
+from serving.common.db import SPARK_CHECKPOINT_LAG_SETTING_KEY, upsert_system_setting
 from serving.common.events import FramesReadyEvent, HighlightSeedEvent, HighlightsReadyEvent, PipelineDlqEvent
 from serving.common.storage import create_s3_client, parse_s3_uri
 from serving.common.stt import TranscriptSegment
@@ -200,7 +203,7 @@ def build_streaming_dataframe(
         group.setTimeoutDuration(state.next_timeout_ms(
             now_ms, completed_ttl_sec=runtime.completed_state_ttl_sec, stalled_ttl_sec=runtime.stalled_state_ttl_sec,
         ))
-        if output.timeline_frames or output.highlights_ready_events or output.dlq_events:
+        if output.timeline_frames or output.highlights_ready_events or output.dlq_events or output.trace_events:
             yield pd.DataFrame({"record": [_encode_output(output)]})
 
     return keyed.groupBy("session_id").applyInPandasWithState(
@@ -209,18 +212,130 @@ def build_streaming_dataframe(
     )
 
 
+def _flatten_partition_offsets(raw_offsets: Mapping[str, Any] | None) -> dict[str, int]:
+    if not raw_offsets:
+        return {}
+    flattened: dict[str, int] = {}
+    for key, val in raw_offsets.items():
+        if isinstance(val, Mapping):
+            for part_key, offset_val in val.items():
+                if offset_val is not None:
+                    flattened[str(part_key)] = int(offset_val)
+        elif val is not None:
+            flattened[str(key)] = int(val)
+    return flattened
+
+
+def compute_spark_batch_lag(
+    latest_offsets: Mapping[str, Any] | None,
+    committed_offsets: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Compute per-partition and total Spark batch lag from flat or topic-nested offset maps."""
+    latest = _flatten_partition_offsets(latest_offsets)
+    committed = _flatten_partition_offsets(committed_offsets)
+    if not latest:
+        return {"per_partition_lag": {}, "total_lag": None}
+    per_partition_lag = {
+        part: max(0, latest[part] - committed.get(part, 0))
+        for part in sorted(latest)
+    }
+    return {
+        "per_partition_lag": per_partition_lag,
+        "total_lag": sum(per_partition_lag.values()),
+    }
+
+
+def _parse_offset_map(raw: Any) -> dict[str, int] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        try:
+            raw = json.loads(stripped)
+        except ValueError:
+            return None
+    if not isinstance(raw, Mapping):
+        return None
+    flattened = _flatten_partition_offsets(raw)
+    return flattened if flattened else None
+
+
+def extract_progress_offsets(
+    progress: Mapping[str, Any] | None,
+) -> tuple[dict[str, int] | None, dict[str, int] | None]:
+    """Extract (committed_offsets, latest_offsets) from a Spark StreamingQuery lastProgress dict."""
+    if not progress:
+        return None, None
+    sources = progress.get("sources")
+    if not isinstance(sources, list) or not sources:
+        return None, None
+    first = sources[0]
+    if not isinstance(first, Mapping):
+        return None, None
+    committed = _parse_offset_map(first.get("endOffset"))
+    latest = _parse_offset_map(first.get("latestOffset"))
+    return committed, latest
+
+
+def persist_spark_checkpoint_lag(
+    db_engine: Engine,
+    *,
+    source_topic: str,
+    latest_batch_id: int | None,
+    committed_offsets: Mapping[str, int],
+    estimated_lag: int | None,
+    per_partition_lag: Mapping[str, int] | None = None,
+    last_batch_at: datetime | None = None,
+) -> dict[str, Any]:
+    """Persist Spark checkpoint lag attribution into system_settings."""
+    ts = last_batch_at or datetime.now(UTC)
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=UTC)
+    payload: dict[str, Any] = {
+        "source_topic": source_topic,
+        "latest_batch_id": int(latest_batch_id) if latest_batch_id is not None else None,
+        "committed_offsets": {str(k): int(v) for k, v in committed_offsets.items()},
+        "estimated_lag": int(estimated_lag) if estimated_lag is not None else None,
+        "per_partition_lag": {str(k): int(v) for k, v in (per_partition_lag or {}).items()},
+        "last_batch_at": ts.isoformat(),
+    }
+    upsert_system_setting(db_engine, SPARK_CHECKPOINT_LAG_SETTING_KEY, payload)
+    return payload
+
+
 def run_streaming_job(settings: Settings | None = None) -> None:
     """Run Pipeline 1 + 2; the independent Tier 0B worker has its own module entrypoint."""
     settings = settings or get_settings()
     runtime = SparkRuntimeConfig.from_env(settings)
     spark = build_spark_session(settings, runtime)
     writer = SparkSinkWriter(settings, deployment_mode=runtime.deployment_mode)
+    query_holder: list[Any] = [None]
 
     def write_batch(frame: Any, batch_id: int) -> None:
         started = monotonic()
         outputs = [_decode_output(row.record) for row in frame.toLocalIterator()]
+        progress = getattr(query_holder[0], "lastProgress", None) if query_holder[0] is not None else None
+        committed_offsets, latest_offsets = extract_progress_offsets(progress)
+        lag_info = compute_spark_batch_lag(latest_offsets, committed_offsets)
+        checkpoint_payload = None
+        if committed_offsets is not None or lag_info["total_lag"] is not None:
+            checkpoint_payload = {
+                "source_topic": settings.kafka_topic_frames_ready,
+                "latest_batch_id": int(batch_id),
+                "committed_offsets": committed_offsets or {},
+                "estimated_lag": lag_info["total_lag"],
+                "per_partition_lag": lag_info["per_partition_lag"],
+                "last_batch_at": datetime.now(UTC).isoformat(),
+            }
         process_stateful_microbatch(
-            outputs, sink=writer, batch_id=batch_id, duration_ms=max(0, int((monotonic() - started) * 1000)),
+            outputs,
+            sink=writer,
+            batch_id=batch_id,
+            duration_ms=max(0, int((monotonic() - started) * 1000)),
+            kafka_lag=lag_info["total_lag"],
+            checkpoint_lag_payload=checkpoint_payload,
         )
 
     try:
@@ -229,6 +344,7 @@ def run_streaming_job(settings: Settings | None = None) -> None:
             .option("checkpointLocation", settings.spark_checkpoint_dir)
             .trigger(processingTime=settings.spark_trigger_interval).start()
         )
+        query_holder[0] = query
         query.awaitTermination()
     finally:
         spark.stop()
