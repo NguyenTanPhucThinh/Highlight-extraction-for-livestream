@@ -6,8 +6,11 @@ import type {
   ClipVlmStatus,
   ExpansionMode,
   ExportStatus,
+  OperatorHealthStatus,
+  OperatorLogLevel,
   SeedStatus,
   SessionStatus,
+  TraceStatus,
   UploadStatus,
 } from '../api/types';
 import { cn } from '../lib/utils';
@@ -26,6 +29,9 @@ export type BadgeStatus =
   | ExportStatus
   | ExpansionMode
   | ConfidenceTier
+  | OperatorHealthStatus
+  | TraceStatus
+  | OperatorLogLevel
   | 'ok'
   | 'error';
 
@@ -35,16 +41,22 @@ function paletteFor(status: BadgeStatus): string {
     case 'high_confidence':
       return 'bg-confidence-high-bg text-confidence-high';
     case 'medium_confidence':
+    case 'RETRYING':
+    case 'degraded':
+    case 'warn':
       return 'bg-confidence-medium-bg text-confidence-medium';
     case 'REJECTED':
     case 'low_confidence':
       return 'bg-confidence-low-bg text-confidence-low';
     case 'UNREVIEWED':
+    case 'idle':
+    case 'SKIPPED':
       return 'bg-review-unreviewed-bg text-review-unreviewed';
     case 'READY':
     case 'ok':
     case 'EXPANDED':
     case 'COMPLETED':
+    case 'SUCCEEDED':
       return 'bg-green-50 text-green-800';
     case 'FAILED':
     case 'error':
@@ -56,6 +68,8 @@ function paletteFor(status: BadgeStatus): string {
     case 'learned':
     case 'UPLOADING':
     case 'BUILDING':
+    case 'RUNNING':
+    case 'info':
       return 'bg-blue-50 text-blue-800';
     case 'high':
       return 'bg-amber-50 text-amber-900';
@@ -67,6 +81,7 @@ function paletteFor(status: BadgeStatus): string {
     case 'SKIPPED_COVERED':
     case 'DROPPED_SHORT':
     case 'EXPIRED':
+    case 'QUEUED':
       return 'bg-slate-100 text-slate-700';
     default:
       return 'bg-amber-50 text-amber-800';

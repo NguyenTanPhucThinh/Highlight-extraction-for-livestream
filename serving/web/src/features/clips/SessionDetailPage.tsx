@@ -157,6 +157,7 @@ function SessionDetailView({
               {highlight?.clip && (
                 <ClipReviewControls
                   clip={highlight.clip}
+                  sessionId={session.session_id}
                   rank={highlight.rank}
                   selectedForZip={selectedClipIds.includes(highlight.clip.clip_id)}
                   onToggleSelectZip={toggleSelectClip}

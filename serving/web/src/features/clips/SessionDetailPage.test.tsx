@@ -197,13 +197,17 @@ describe('SessionDetailPage', () => {
       </MemoryRouter>,
     );
 
-    // Header engagement summary + Operator Trace deep link
+    // Header engagement summary + Operator Trace deep links (session + clip level)
     const engagement = await screen.findByTestId('session-engagement-summary');
     expect(engagement).toHaveTextContent('610');
     expect(engagement).toHaveTextContent('220');
-    expect(screen.getByRole('link', { name: /Inspect in Operator Trace/i })).toHaveAttribute(
+    expect(screen.getAllByRole('link', { name: /Inspect in Operator Trace/i })[0]).toHaveAttribute(
       'href',
       `/operator/sessions/${sessionDetail.session_id}/trace`,
+    );
+    expect(screen.getByTestId('clip-inspect-trace-link')).toHaveAttribute(
+      'href',
+      `/operator/sessions/${sessionDetail.session_id}/trace?entity_id=${enrichedDetail.highlights[0].clip!.clip_id}&entity_type=clip`,
     );
 
     // Stage-by-stage progress panel
