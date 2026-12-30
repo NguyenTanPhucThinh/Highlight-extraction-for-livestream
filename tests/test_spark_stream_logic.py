@@ -161,6 +161,21 @@ def test_ac1_worker_handle_event_preserves_function_contract():
     assert result.dlq_events == []
 
 
+def test_worker_run_once_skips_and_commits_empty_frames_segment():
+    event = media().model_copy(update={"frames_5s": []})
+    sink, _, store, producer = capture_sink()
+    worker = api("feature_fanout", "FeatureFanoutWorker")(
+        settings(), stt_provider=Speech(), model_client=Models(), s3_client=store, producer=producer, sink=sink,
+    )
+    message = SimpleNamespace(value=lambda: event.model_dump_json().encode(), error=lambda: None)
+    committed = []
+    consumer = SimpleNamespace(poll=lambda timeout: message, commit=lambda *a, **kw: committed.append((a, kw)))
+
+    assert worker.run_once(consumer) == 0
+    assert len(committed) == 1
+    assert producer.records == []
+
+
 def test_ac3_out_of_order_segments_and_modalities_wait_then_advance_contiguously():
     current, models = state(), Models()
     assert step(current, ready(2), models).timeline_frames == []

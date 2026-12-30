@@ -276,7 +276,17 @@ class FeatureFanoutWorker:
             return 0
         if message.error():
             raise RuntimeError("feature fan-out consumer failed")
-        self.handle_event(MediaSegmentEvent.model_validate_json(message.value()))
+        event = MediaSegmentEvent.model_validate_json(message.value())
+        if not event.frames_5s:
+            logger.warning(
+                "Skipping media segment %s:%s with empty frames_5s (is_final_segment=%s)",
+                event.session_id,
+                event.segment_index,
+                event.is_final_segment,
+            )
+            consumer.commit(message=message, asynchronous=False)
+            return 0
+        self.handle_event(event)
         consumer.commit(message=message, asynchronous=False)
         return 1
 
