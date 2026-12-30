@@ -1423,7 +1423,7 @@ def test_live_replay_runner_honors_stop_event_and_records_source_ref(tmp_path):
     assert [e.is_final_segment for e in result.events_emitted] == [False, True]
 
 
-def test_telemetry_unavailable_lag_and_sse_vlm_failed_partial_completion(stack):
+def test_telemetry_unavailable_lag_and_sse_vlm_failed_partial_completion(stack, monkeypatch):
     engine, settings, _, _, _, app = stack
     session_id = insert_session(engine)
     hl_id = make_highlight_id(session_id, 40.0, 120.0)
@@ -1454,11 +1454,21 @@ def test_telemetry_unavailable_lag_and_sse_vlm_failed_partial_completion(stack):
             assert enriched["image_url"] is None
 
     async def run_pg_partial():
+        reconciled = threading.Event()
+        real_reconcile = sse._reconcile_snapshot
+
+        def track_baseline(*args, **kwargs):
+            frames = real_reconcile(*args, **kwargs)
+            reconciled.set()
+            return frames
+
+        monkeypatch.setattr(sse, "_reconcile_snapshot", track_baseline)
         async with open_sse(app(kafka_consumer_factory=offline)) as frame:
+            assert await asyncio.to_thread(reconciled.wait, 3)
             with engine.begin() as connection:
                 connection.execute(
-                    text("UPDATE sessions SET status = 'PARTIAL' WHERE id = :sid"),
-                    {"sid": session_id},
+                    text("UPDATE sessions SET status = 'PARTIAL', updated_at = :at WHERE id = :sid"),
+                    {"sid": session_id, "at": datetime.now(UTC).isoformat()},
                 )
             completed = await frame("session.completed")
             assert completed["session_id"] == session_id
