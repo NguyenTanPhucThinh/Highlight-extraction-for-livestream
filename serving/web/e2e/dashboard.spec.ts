@@ -259,6 +259,7 @@ test('sidebar navigation, Operator Mode persistence, Live Overview, Channels, Se
   await page.goto('/');
   await expect(page).toHaveTitle('LiveCut - Livestream Highlight Studio');
   await expect(page.locator('head meta[name="theme-color"]')).toHaveAttribute('content', '#0f172a');
+  await expect(page.locator('head link[rel="icon"]')).toHaveAttribute('type', 'image/svg+xml');
   await expect(page.locator('head link[rel="icon"]')).toHaveAttribute('href', '/favicon.svg');
   const faviconResponse = await page.request.get('/favicon.svg');
   expect(faviconResponse.status()).toBe(200);
@@ -266,6 +267,7 @@ test('sidebar navigation, Operator Mode persistence, Live Overview, Channels, Se
 
   const sidebar = page.getByTestId('app-sidebar');
   await expect(page.locator('header')).toBeHidden();
+  await expect(page.getByTestId('mobile-upload-drawer-btn')).toBeHidden();
   await expect(sidebar).toContainText('LiveCut');
   await expect(sidebar).toContainText('STUDIO');
   await expect(sidebar).toContainText('LIVESTREAM EXTRACTION');
@@ -316,6 +318,18 @@ test('sidebar navigation, Operator Mode persistence, Live Overview, Channels, Se
     collapsedAsideBox!.x + collapsedAsideBox!.width,
   );
   expect(brandLinkBox!.y + brandLinkBox!.height).toBeLessThanOrEqual(expandButtonBox!.y);
+  await expect(statusFooter).toHaveAttribute('role', 'status');
+  await expect(statusFooter.locator('[title][aria-label]')).toHaveCount(2);
+  for (const controlLocator of [
+    sidebar.getByTestId('open-upload-drawer-btn'),
+    sidebar.getByTestId('operator-mode-toggle'),
+    statusFooter,
+  ]) {
+    const box = await controlLocator.boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.x).toBeGreaterThanOrEqual(collapsedAsideBox!.x);
+    expect(box!.x + box!.width).toBeLessThanOrEqual(collapsedAsideBox!.x + collapsedAsideBox!.width);
+  }
   await captureScreenshot(page, 'shell-desktop-collapsed.png');
 
   await expandButton.click();
@@ -331,7 +345,12 @@ test('sidebar navigation, Operator Mode persistence, Live Overview, Channels, Se
 
   await captureScreenshot(page, 'overview-desktop.png');
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(page.locator('header')).toBeVisible();
+  const mobileHeader = page.locator('header');
+  await expect(mobileHeader).toBeVisible();
+  await expect(mobileHeader).toContainText('LiveCut');
+  const mobileHeaderBox = await mobileHeader.boundingBox();
+  expect(mobileHeaderBox).not.toBeNull();
+  expect(mobileHeaderBox!.height).toBeLessThanOrEqual(52);
   await captureScreenshot(page, 'shell-mobile.png');
   await captureScreenshot(page, 'overview-mobile.png');
   await page.setViewportSize({ width: 1440, height: 900 });

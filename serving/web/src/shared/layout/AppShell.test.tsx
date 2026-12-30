@@ -176,6 +176,20 @@ describe('AppShell', () => {
     expect(within(footer).getByText('API unavailable')).toBeInTheDocument();
     expect(footer.querySelectorAll('.bg-slate-400')).toHaveLength(1);
     expect(footer.querySelectorAll('.bg-red-400')).toHaveLength(1);
+
+    rerender(
+      <MemoryRouter initialEntries={['/']}>
+        <AppShell connection="live" apiStatus="Checking API">
+          <div>Content</div>
+        </AppShell>
+      </MemoryRouter>,
+    );
+
+    footer = screen.getByTestId('sidebar-status-footer');
+    expect(within(footer).getByText('Live SSE')).toBeInTheDocument();
+    expect(within(footer).getByText('Checking API')).toBeInTheDocument();
+    expect(footer.querySelectorAll('.bg-emerald-400')).toHaveLength(1);
+    expect(footer.querySelectorAll('.bg-amber-400')).toHaveLength(1);
   });
 
   it('auto-reveals SYSTEM OPERATIONS when navigating directly to /operator/* or /telemetry', () => {
