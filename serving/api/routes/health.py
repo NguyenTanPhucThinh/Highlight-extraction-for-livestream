@@ -78,24 +78,28 @@ def _probe_model_service(resources: ApiResources) -> dict[str, DependencyCheck]:
     return checks
 
 
+async def probe_dependencies(resources: ApiResources) -> dict[str, DependencyCheck]:
+    """Probe PostgreSQL, MinIO, Kafka, and served model components cleanly."""
+    if resources.health_checker is not None:
+        return await run_in_threadpool(resources.health_checker, resources)
+    settings = resources.settings
+    infra_probes: dict[str, Callable[[], object]] = {
+        "postgres": lambda: _postgres(resources),
+        "minio": lambda: resources.s3_client.head_bucket(Bucket=settings.minio_bucket),
+        "kafka": lambda: AdminClient(
+            {"bootstrap.servers": settings.kafka_bootstrap_servers},
+        ).list_topics(timeout=1),
+    }
+    infra_results, model_checks = await asyncio.gather(
+        asyncio.gather(*(run_in_threadpool(_probe, probe) for probe in infra_probes.values())),
+        run_in_threadpool(_probe_model_service, resources),
+    )
+    return {**dict(zip(infra_probes, infra_results, strict=True)), **model_checks}
+
+
 @router.get("/api/v1/health")
 async def dependency_health(resources: Resources) -> DetailedHealthResponse:
     """Return dependency readiness including independent model components."""
-    if resources.health_checker is not None:
-        checks = await run_in_threadpool(resources.health_checker, resources)
-    else:
-        settings = resources.settings
-        infra_probes: dict[str, Callable[[], object]] = {
-            "postgres": lambda: _postgres(resources),
-            "minio": lambda: resources.s3_client.head_bucket(Bucket=settings.minio_bucket),
-            "kafka": lambda: AdminClient(
-                {"bootstrap.servers": settings.kafka_bootstrap_servers},
-            ).list_topics(timeout=1),
-        }
-        infra_results, model_checks = await asyncio.gather(
-            asyncio.gather(*(run_in_threadpool(_probe, probe) for probe in infra_probes.values())),
-            run_in_threadpool(_probe_model_service, resources),
-        )
-        checks = {**dict(zip(infra_probes, infra_results, strict=True)), **model_checks}
+    checks = await probe_dependencies(resources)
     status = "ok" if all(check.status == "ok" for check in checks.values()) else "degraded"
     return DetailedHealthResponse(status=status, dependencies=checks)

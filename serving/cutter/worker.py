@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import signal
+import socket
 from collections.abc import Callable
 from contextlib import ExitStack
 from datetime import UTC, datetime
@@ -53,6 +54,7 @@ from serving.common.storage import (
     session_events_jsonl_key,
     validate_uuid_str,
 )
+from serving.common.tracing import record_trace_event
 
 from .ffmpeg_cut import (
     DEFAULT_CUT_POLICY,
@@ -188,6 +190,7 @@ class CutterWorker:
         policy: CutSubprocessPolicy = DEFAULT_CUT_POLICY,
         deployment_mode: str | None = None,
         clock: Callable[[], datetime] | None = None,
+        worker_id: str | None = None,
     ) -> None:
         self.settings = settings
         self.engine = engine
@@ -209,6 +212,7 @@ class CutterWorker:
             raise ValueError(f"unknown cutter deployment mode: {resolved_mode!r}")
         self.deployment_mode = resolved_mode
         self._clock = clock if clock is not None else (lambda: datetime.now(UTC))
+        self.worker_id = worker_id or os.getenv("WORKER_ID") or f"cutter-{socket.gethostname()}-{os.getpid()}"
         self._stopping = Event()
         self._next_sweep = 0.0
 
@@ -317,6 +321,8 @@ class CutterWorker:
     ) -> ClipCutEvent | PipelineDlqEvent:
         session_id = event.session_id
         ordered_segs = sorted(highlight.segments, key=lambda seg: seg.segment_index)
+        started_at = _as_utc(self._clock())
+        queued_at = _as_utc(event.emitted_at) if event.emitted_at is not None else started_at
         try:
             if not ordered_segs:
                 raise CutterError("highlight item has no covering MPEG-TS segments")
@@ -395,6 +401,29 @@ class CutterWorker:
                         "items_processed": 1,
                     },
                 )
+                record_trace_event(
+                    conn,
+                    session_id=session_id,
+                    entity_type="clip",
+                    entity_id=clip_id,
+                    stage=PipelineMetricStage.clip_cut.value,
+                    service_name="cutter",
+                    worker_id=self.worker_id,
+                    status="SUCCEEDED",
+                    queued_at=queued_at,
+                    started_at=started_at,
+                    finished_at=now,
+                    processing_ms=cut.cut_latency_ms,
+                    retry_count=int(getattr(cut, "retry_count", 0) or 0),
+                    metadata_json={
+                        "clip_id": clip_id,
+                        "highlight_id": highlight.highlight_id,
+                        "cut_mode": cut.cut_mode,
+                        "duration_sec": cut.duration_sec,
+                        "file_size_bytes": cut.file_size_bytes,
+                        "keyframe_drift_sec": cut.keyframe_drift_sec,
+                    },
+                )
 
             events_uris: list[str] = []
             for seg in ordered_segs:
@@ -428,7 +457,7 @@ class CutterWorker:
             message = str(exc).strip() or code
             now = _as_utc(self._clock())
             with self.engine.begin() as conn:
-                self._upsert_clip(
+                clip_id = self._upsert_clip(
                     conn,
                     session_id=session_id,
                     highlight_id=highlight.highlight_id,
@@ -443,6 +472,26 @@ class CutterWorker:
                     cut_latency_ms=None,
                     vlm_status=ClipVlmStatus.FAILED.value,
                     now=now,
+                )
+                record_trace_event(
+                    conn,
+                    session_id=session_id,
+                    entity_type="clip",
+                    entity_id=clip_id,
+                    stage=PipelineMetricStage.clip_cut.value,
+                    service_name="cutter",
+                    worker_id=self.worker_id,
+                    status="FAILED",
+                    queued_at=queued_at,
+                    started_at=started_at,
+                    finished_at=now,
+                    retry_count=0,
+                    metadata_json={
+                        "clip_id": clip_id,
+                        "highlight_id": highlight.highlight_id,
+                        "error_code": code,
+                    },
+                    error_message=exc,
                 )
             dlq_event = PipelineDlqEvent(
                 session_id=session_id,

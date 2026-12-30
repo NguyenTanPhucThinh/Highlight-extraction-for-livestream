@@ -30,6 +30,7 @@ TABLE_PIPELINE_METRICS = "pipeline_metrics"
 TABLE_PIPELINE_TRACE_EVENTS = "pipeline_trace_events"
 TABLE_UPLOAD_SESSIONS = "upload_sessions"
 TABLE_EXPORT_JOBS = "export_jobs"
+SPARK_CHECKPOINT_LAG_SETTING_KEY = "operator.spark_checkpoint_lag"
 ALL_TABLES = (
     TABLE_CHANNELS,
     TABLE_SYSTEM_SETTINGS,
@@ -436,6 +437,26 @@ ON CONFLICT (id) DO UPDATE SET
     metadata = EXCLUDED.metadata
 """).bindparams(bindparam("metadata", type_=JSONB))
 
+_UPSERT_HIGHLIGHT_SQLITE = text("""
+INSERT INTO highlights (
+    id, session_id, batch_seq, source_seed_id, start_sec, end_sec,
+    confidence, expansion_mode, head_version, metadata
+)
+VALUES (
+    :id, :session_id, :batch_seq, :source_seed_id, :start_sec, :end_sec,
+    :confidence, :expansion_mode, :head_version, :metadata
+)
+ON CONFLICT (id) DO UPDATE SET
+    batch_seq = EXCLUDED.batch_seq,
+    source_seed_id = EXCLUDED.source_seed_id,
+    start_sec = EXCLUDED.start_sec,
+    end_sec = EXCLUDED.end_sec,
+    confidence = EXCLUDED.confidence,
+    expansion_mode = EXCLUDED.expansion_mode,
+    head_version = EXCLUDED.head_version,
+    metadata = EXCLUDED.metadata
+""")
+
 _UPSERT_CLIP_CUT = text("""
 INSERT INTO clips (
     id, session_id, highlight_id, cut_status, cut_error, clip_minio_uri, cut_mode,
@@ -569,7 +590,16 @@ def upsert_highlight_seed(conn: Connection, payload: Mapping[str, Any]) -> None:
 def upsert_highlight(conn: Connection, payload: Mapping[str, Any]) -> None:
     """Create or update a deterministic UUIDv5 highlight keyed by id."""
     defaults = {"batch_seq": 0, "metadata": {}}
-    conn.execute(_UPSERT_HIGHLIGHT, {**defaults, **payload})
+    params: dict[str, Any] = {**defaults, **payload}
+    meta = params.get("metadata")
+    if _dialect_name(conn) == "sqlite":
+        if meta is not None and not isinstance(meta, str):
+            params["metadata"] = json.dumps(meta, ensure_ascii=False)
+        conn.execute(_UPSERT_HIGHLIGHT_SQLITE, params)
+    else:
+        if isinstance(meta, str):
+            params["metadata"] = json.loads(meta)
+        conn.execute(_UPSERT_HIGHLIGHT, params)
 
 
 def upsert_clip_cut(conn: Connection, payload: Mapping[str, Any]) -> None:
@@ -656,3 +686,53 @@ def insert_trace_event(conn: Connection, payload: Mapping[str, Any]) -> None:
     else:
         params["metadata_json"] = metadata if isinstance(metadata, str) else json.dumps(metadata, ensure_ascii=False)
         conn.execute(_INSERT_PIPELINE_TRACE_EVENT_SQLITE, params)
+
+
+_UPSERT_SYSTEM_SETTING_PG = text("""
+INSERT INTO system_settings (key, value_json, updated_at)
+VALUES (:key, :value_json, NOW())
+ON CONFLICT (key) DO UPDATE SET
+    value_json = EXCLUDED.value_json,
+    updated_at = NOW()
+""").bindparams(bindparam("value_json", type_=JSONB))
+
+_UPSERT_SYSTEM_SETTING_SQLITE = text("""
+INSERT INTO system_settings (key, value_json, updated_at)
+VALUES (:key, :value_json, CURRENT_TIMESTAMP)
+ON CONFLICT (key) DO UPDATE SET
+    value_json = EXCLUDED.value_json,
+    updated_at = CURRENT_TIMESTAMP
+""")
+
+_READ_SYSTEM_SETTING = text("SELECT value_json FROM system_settings WHERE key = :key")
+
+
+def upsert_system_setting(target: Engine | Connection, key: str, value: Any) -> None:
+    """Create or update a JSON setting in system_settings across PostgreSQL and SQLite."""
+    def _write(conn: Connection) -> None:
+        if _dialect_name(conn) == "postgresql":
+            pg_val = json.loads(value) if isinstance(value, str) else value
+            conn.execute(_UPSERT_SYSTEM_SETTING_PG, {"key": key, "value_json": pg_val})
+        else:
+            sqlite_val = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+            conn.execute(_UPSERT_SYSTEM_SETTING_SQLITE, {"key": key, "value_json": sqlite_val})
+
+    if isinstance(target, Engine) or (hasattr(target, "connect") and not hasattr(target, "execute")):
+        with target.begin() as conn:
+            _write(conn)
+    else:
+        _write(target)
+
+
+def read_system_setting(target: Engine | Connection, key: str) -> Any | None:
+    """Read and parse one JSON value from system_settings, returning None when absent."""
+    def _read(conn: Connection) -> Any | None:
+        raw = conn.execute(_READ_SYSTEM_SETTING, {"key": key}).scalar_one_or_none()
+        if raw is None:
+            return None
+        return json.loads(raw) if isinstance(raw, str) else raw
+
+    if isinstance(target, Engine) or (hasattr(target, "connect") and not hasattr(target, "execute")):
+        with target.connect() as conn:
+            return _read(conn)
+    return _read(target)

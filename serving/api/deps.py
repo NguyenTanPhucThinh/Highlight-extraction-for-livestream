@@ -14,11 +14,12 @@ from serving.api.schemas import DependencyCheck
 from serving.api.upload_manager import UploadManager
 from serving.common.config import Settings
 from serving.common.db import create_db_engine
-from serving.common.kafka import create_consumer, create_producer, get_consumer_lag_total
+from serving.common.kafka import create_consumer, create_producer, get_consumer_lag_total, probe_kafka_topology
 from serving.common.storage import create_s3_client
 
 KafkaConsumerFactory = Callable[..., Any]
 KafkaLagProvider = Callable[[Settings], int | None]
+OperatorKafkaProbe = Callable[[Settings], dict[str, Any]]
 HealthChecker = Callable[["ApiResources"], dict[str, DependencyCheck]]
 
 
@@ -36,6 +37,7 @@ class ApiResources:
     export_manager: ExportManager
     kafka_consumer_factory: KafkaConsumerFactory = create_consumer
     kafka_lag_provider: KafkaLagProvider = get_consumer_lag_total
+    operator_kafka_probe: OperatorKafkaProbe = probe_kafka_topology
     health_checker: HealthChecker | None = None
     sse_poll_interval_sec: float = 2.0
 
@@ -49,6 +51,7 @@ def resource_lifespan(
     kafka_producer: Any | None,
     kafka_consumer_factory: KafkaConsumerFactory = create_consumer,
     kafka_lag_provider: KafkaLagProvider = get_consumer_lag_total,
+    operator_kafka_probe: OperatorKafkaProbe = probe_kafka_topology,
     health_checker: HealthChecker | None = None,
     replay_launcher: ReplayLauncher | None = None,
     upload_manager: Any | None = None,
@@ -107,6 +110,7 @@ def resource_lifespan(
                 export_manager=exp_mgr,
                 kafka_consumer_factory=kafka_consumer_factory,
                 kafka_lag_provider=kafka_lag_provider,
+                operator_kafka_probe=operator_kafka_probe,
                 health_checker=health_checker,
                 sse_poll_interval_sec=sse_poll_interval_sec,
             )

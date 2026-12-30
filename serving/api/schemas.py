@@ -9,7 +9,7 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from serving.common.stt import HighlightExplanation
 
@@ -463,6 +463,24 @@ class DeploymentModeStats(BaseModel):
     stage_latency_ms: dict[str, StageLatencyStats] = Field(default_factory=dict)
 
 
+class ThroughputScope(BaseModel):
+    """Descriptive window scope and session counts behind throughput calculations."""
+
+    window_minutes: int
+    active_sessions: int
+    completed_sessions: int
+    live_minutes_processed: float
+    unit: Literal["live_min_per_wall_min"] = "live_min_per_wall_min"
+    explanation: str
+
+
+class StageLatencyGroups(BaseModel):
+    """Latency percentiles grouped into per-stage execution vs end-to-end metrics."""
+
+    per_stage_ms: dict[str, StageLatencyStats]
+    end_to_end_ms: dict[str, StageLatencyStats]
+
+
 class TelemetrySummaryResponse(BaseModel):
     """SE363 10-stage observability summary across live and replay sessions."""
 
@@ -474,8 +492,11 @@ class TelemetrySummaryResponse(BaseModel):
     live_channels: int
     kafka_consumer_lag: int | None
     kafka_lag_source: Literal["broker", "metrics_fallback", "unavailable"]
+    kafka_lag_reason: str | None = None
     throughput_live_min_per_wall_min: float
+    throughput_scope: ThroughputScope | None = None
     stage_latency_ms: dict[str, StageLatencyStats]
+    stage_latency_groups: StageLatencyGroups | None = None
     deployment_mode_breakdown: dict[str, DeploymentModeStats]
     generated_at: datetime
 
@@ -772,3 +793,216 @@ class SessionProgressResponse(BaseModel):
     engagement_summary: SessionEngagementSummary
     latest_error: str | None = None
     retryable_items: list[RetryableItem]
+
+
+OperatorHealthStatus = Literal["ok", "degraded", "error", "idle"]
+TraceEntityTypeLiteral = Literal["segment", "seed", "clip", "session"]
+TraceStatusLiteral = Literal["QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "RETRYING", "SKIPPED"]
+OperatorLogLevel = Literal["info", "warn", "error"]
+OperatorRetryTargetType = Literal["clip_vlm", "clip_cut", "dlq_item", "segment_stage"]
+
+
+class DurationPercentiles(BaseModel):
+    """Average, p50, and p95 duration metrics in milliseconds."""
+
+    avg: float = 0.0
+    p50: float = 0.0
+    p95: float = 0.0
+
+
+class DataflowNode(BaseModel):
+    """Live throughput, latency, queue depth, and error summary for one DAG node."""
+
+    node_id: str
+    label: str
+    stage: str
+    status: OperatorHealthStatus
+    in_count: int
+    out_count: int
+    queue_depth: int
+    error_count: int
+    retry_count: int
+    wait_ms: DurationPercentiles
+    processing_ms: DurationPercentiles
+    p50_ms: float
+    p95_ms: float
+    last_item_at: datetime | None = None
+    worker_ids: list[str] = Field(default_factory=list)
+    model_version: str | None = None
+
+
+class DataflowEdge(BaseModel):
+    """Directed Kafka topic edge connecting two pipeline DAG nodes."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    from_node: str = Field(alias="from", serialization_alias="from")
+    to: str
+    topic: str
+    lag: int | None = None
+
+
+class OperatorDataflowResponse(BaseModel):
+    """Pipeline DAG node and topic-edge observability snapshot."""
+
+    scope: Literal["global", "session"]
+    session_id: UUID | None = None
+    window_minutes: int
+    nodes: list[DataflowNode]
+    edges: list[DataflowEdge]
+    generated_at: datetime
+
+
+class TraceSpanItem(BaseModel):
+    """Single stage execution span for a session entity waterfall."""
+
+    trace_id: int
+    session_id: UUID
+    entity_type: TraceEntityTypeLiteral
+    entity_id: str
+    stage: str
+    service_name: str
+    worker_id: str | None = None
+    status: TraceStatusLiteral
+    queued_at: datetime | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    wait_ms: int | None = None
+    processing_ms: int | None = None
+    total_ms: int
+    retry_count: int = 0
+    metadata_json: dict[str, Any] = Field(default_factory=dict)
+    error_message: str | None = None
+
+
+class SessionTraceResponse(BaseModel):
+    """Filtered per-entity trace waterfall spans for a session."""
+
+    session_id: UUID
+    total: int
+    spans: list[TraceSpanItem]
+
+
+class KafkaPartitionInfo(BaseModel):
+    """Offset bounds and message count for one Kafka partition."""
+
+    partition: int
+    low_offset: int
+    high_offset: int
+    message_count: int = 0
+
+
+class KafkaConsumerGroupInfo(BaseModel):
+    """Committed offset and lag for one consumer group."""
+
+    group_id: str
+    committed_offset: int | None = None
+    lag: int | None = None
+
+
+class KafkaTopicInfo(BaseModel):
+    """Per-topic partition offsets, consumer lag, and status reason."""
+
+    topic: str
+    status_reason: str
+    partitions: list[KafkaPartitionInfo] = Field(default_factory=list)
+    total_messages: int = 0
+    consumer_groups: list[KafkaConsumerGroupInfo] = Field(default_factory=list)
+
+
+class SparkCheckpointLagInfo(BaseModel):
+    """Spark Structured Streaming checkpoint offset lag attribution."""
+
+    source_topic: str
+    latest_batch_id: int | None = None
+    committed_offsets: dict[str, int] = Field(default_factory=dict)
+    estimated_lag: int | None = None
+    per_partition_lag: dict[str, int] = Field(default_factory=dict)
+    last_batch_at: datetime | None = None
+
+
+class DlqPreviewItem(BaseModel):
+    """Sanitized dead-letter queue message metadata preview."""
+
+    topic: str
+    partition: int
+    offset: int
+    timestamp: datetime | None = None
+    source_stage: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    session_id: str | None = None
+    entity_id: str | None = None
+
+
+class OperatorKafkaResponse(BaseModel):
+    """7-topic Kafka topology, Spark checkpoint lag, and bounded DLQ preview."""
+
+    probe_status: Literal["ok", "unavailable"]
+    status_reason: str
+    topics: list[KafkaTopicInfo]
+    spark_checkpoint_lag: SparkCheckpointLagInfo | None = None
+    dlq_count: int = 0
+    dlq_preview: list[DlqPreviewItem] = Field(default_factory=list)
+    generated_at: datetime
+
+
+class OperatorServiceStatus(BaseModel):
+    """Runtime status, configuration summary, and error telemetry for one service."""
+
+    service_name: str
+    status: OperatorHealthStatus
+    latency_ms: float | None = None
+    deployment_mode: str
+    model_version: str | None = None
+    queue_depth: int = 0
+    recent_error_count: int = 0
+    last_error: str | None = None
+    last_activity_at: datetime | None = None
+    config_summary: dict[str, Any] = Field(default_factory=dict)
+
+
+class OperatorServicesResponse(BaseModel):
+    """Health and diagnostic summary across all 7 runtime services."""
+
+    services: list[OperatorServiceStatus]
+    generated_at: datetime
+
+
+class OperatorLogItem(BaseModel):
+    """Unified sanitized pipeline event or error log entry."""
+
+    id: str
+    timestamp: datetime
+    level: OperatorLogLevel
+    service: str
+    stage: str | None = None
+    session_id: str | None = None
+    entity_type: str | None = None
+    entity_id: str | None = None
+    status: str | None = None
+    message: str
+
+
+class OperatorLogsResponse(BaseModel):
+    """Filtered recent pipeline events and alerts."""
+
+    items: list[OperatorLogItem]
+    total: int
+
+
+class OperatorRetryRequest(BaseModel):
+    """Targeted retry request for a failed clip, highlight, segment, or DLQ item."""
+
+    target_type: OperatorRetryTargetType
+    target_id: str = Field(min_length=1, max_length=255)
+    session_id: UUID | None = None
+
+
+class OperatorRetryResponse(BaseModel):
+    """Confirmation of a queued targeted operator retry."""
+
+    accepted: bool
+    target_type: OperatorRetryTargetType
+    target_id: str
+    retry_queued_at: datetime
