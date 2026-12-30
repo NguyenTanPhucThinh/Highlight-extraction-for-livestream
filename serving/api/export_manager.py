@@ -139,8 +139,11 @@ class ExportManager:
             clauses.append("cl.session_id = :scope_session_id")
             params["scope_session_id"] = str(request.session_id)
         elif request.scope == "channel":
-            clauses.append("s.channel_id = :scope_channel_id")
-            params["scope_channel_id"] = str(request.channel_id)
+            if request.channel_id == "unassigned":
+                clauses.append("s.channel_id IS NULL")
+            else:
+                clauses.append("s.channel_id = :scope_channel_id")
+                params["scope_channel_id"] = str(request.channel_id)
 
         if not request.include_rejected:
             clauses.append("cl.review_status != 'REJECTED'")
@@ -304,7 +307,11 @@ class ExportManager:
         now = datetime.now(UTC)
         filter_payload = {
             "session_id": str(request.session_id) if request.session_id else None,
-            "channel_id": str(request.channel_id) if request.channel_id else None,
+            "channel_id": (
+                "unassigned"
+                if request.channel_id == "unassigned"
+                else (str(request.channel_id) if request.channel_id else None)
+            ),
             "clip_ids": [str(cid) for cid in request.clip_ids],
             "filter": request.filter.model_dump(mode="json") if request.filter else None,
         }

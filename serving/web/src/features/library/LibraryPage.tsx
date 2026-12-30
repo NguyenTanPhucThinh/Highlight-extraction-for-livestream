@@ -1,18 +1,27 @@
-import { Archive, ChevronRight, X } from 'lucide-react';
+import { ChevronRight, LayoutGrid, List } from 'lucide-react';
 import { useState } from 'react';
 import type { ExportScope } from '../../shared/api/types';
-import { dateLabel } from '../../shared/lib/format';
 import { cn } from '../../shared/lib/utils';
-import { Button } from '../../shared/ui/button';
+import { useDownloadTray } from '../exports/DownloadTrayContext';
 import { ExportConfigModal } from '../exports/ExportConfigModal';
 import { ChannelFolderGrid } from './ChannelFolderGrid';
 import { ClipPreviewModal } from './ClipPreviewModal';
 import { CrossLibraryFilterBar, DEFAULT_LIBRARY_FILTERS } from './CrossLibraryFilterBar';
+import { LibraryActionBar } from './LibraryActionBar';
 import { LibraryClipGrid } from './LibraryClipGrid';
+import {
+  channelDisplayLabel,
+  readStoredViewMode,
+  resolveLibraryActionTarget,
+  sessionDisplayLabel,
+  writeStoredViewMode,
+  type LibraryViewMode,
+} from './libraryHelpers';
 import { SessionFolderList } from './SessionFolderList';
 import { useLibraryExplorer } from './useLibraryExplorer';
 
 export function LibraryPage() {
+  const { startZipDownload, startDirectFileDownload } = useDownloadTray();
   const {
     channels,
     sessions,
@@ -38,6 +47,7 @@ export function LibraryPage() {
     handleQuickReview,
   } = useLibraryExplorer();
 
+  const [viewMode, setViewMode] = useState<LibraryViewMode>(readStoredViewMode);
   const [exportModal, setExportModal] = useState<{
     open: boolean;
     scope: ExportScope;
@@ -46,23 +56,56 @@ export function LibraryPage() {
     targetLabel: string;
   }>({ open: false, scope: 'selected', targetLabel: '' });
 
-  const channelLabel = selectedChannel
-    ? selectedChannel.channel_id === 'unassigned'
-      ? 'Unassigned Uploads'
-      : selectedChannel.display_name || `@${selectedChannel.unique_id}`
-    : '';
+  function updateViewMode(next: LibraryViewMode) {
+    setViewMode(next);
+    writeStoredViewMode(next);
+  }
 
-  const showChannelExportBar =
-    Boolean(selectedChannel && selectedChannel.channel_id !== 'unassigned') || selectedClipIds.length > 0;
+  const channelLabel = selectedChannel ? channelDisplayLabel(selectedChannel) : '';
+  const sessionLabel = selectedSession ? sessionDisplayLabel(selectedSession) : '';
+  const activeBarTarget = resolveLibraryActionTarget({
+    selectedClipIds,
+    selectedChannel,
+    selectedSession,
+    filterActive,
+  });
 
   return (
-    <div className={cn('page-stack', selectedClipIds.length > 0 ? 'pb-20' : 'lg:pb-20')} data-testid="library-explorer">
-      <div className="page-heading">
-        <p className="eyebrow">Livestream Extraction</p>
-        <h1>Shorts Library</h1>
-        <p className="mt-1 text-sm text-muted">
-          Browse extracted shorts by channel and session, or search across your entire catalog.
-        </p>
+    <div className="page-stack" data-testid="library-explorer">
+      <div className="page-heading flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <p className="eyebrow">Livestream Extraction</p>
+          <h1>Shorts Library</h1>
+          <p className="mt-1 text-sm text-muted">
+            Browse extracted shorts by channel and session, or search across your entire catalog.
+          </p>
+        </div>
+
+        <div
+          data-testid="library-view-toggle"
+          role="group"
+          aria-label="Library view mode"
+          className="inline-flex shrink-0 rounded-lg border border-line bg-surface p-0.5 shadow-xs"
+        >
+          {(['list', 'grid'] as const).map(mode => {
+            const Icon = mode === 'list' ? List : LayoutGrid;
+            return (
+              <button
+                key={mode}
+                type="button"
+                aria-pressed={viewMode === mode}
+                onClick={() => updateViewMode(mode)}
+                className={cn(
+                  'inline-flex min-h-11 items-center gap-1.5 rounded-md px-3 text-xs font-semibold transition-colors',
+                  viewMode === mode ? 'bg-slate-900 text-white' : 'text-muted hover:text-ink',
+                )}
+              >
+                <Icon size={15} aria-hidden="true" />
+                {mode === 'list' ? 'List' : 'Grid'}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       <CrossLibraryFilterBar
@@ -101,9 +144,7 @@ export function LibraryPage() {
         {selectedSession && (
           <>
             <ChevronRight size={15} className="text-muted" aria-hidden="true" />
-            <span className="px-2 font-semibold text-ink">
-              {selectedSession.room_title || dateLabel(selectedSession.started_at)}
-            </span>
+            <span className="px-2 font-semibold text-ink">{sessionLabel}</span>
           </>
         )}
 
@@ -114,6 +155,25 @@ export function LibraryPage() {
           </>
         )}
       </nav>
+
+      {activeBarTarget && (
+        <LibraryActionBar
+          statusLabel={activeBarTarget.statusLabel}
+          primaryLabel={activeBarTarget.primaryLabel}
+          showClear={activeBarTarget.showClear}
+          onClear={clearSelection}
+          onDirectDownload={() => void startZipDownload(activeBarTarget.payload, activeBarTarget.targetLabel)}
+          onOpenOptions={() =>
+            setExportModal({
+              open: true,
+              scope: activeBarTarget.scope,
+              channelId: activeBarTarget.channelId,
+              sessionId: activeBarTarget.sessionId,
+              targetLabel: activeBarTarget.targetLabel,
+            })
+          }
+        />
+      )}
 
       {error && (
         <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-800">
@@ -126,23 +186,41 @@ export function LibraryPage() {
           clips={clips}
           total={totalClips}
           pending={pendingClips}
+          viewMode={viewMode}
           selectedClipIds={selectedClipIds}
           busyClipId={busyClipId}
           onToggleSelectClip={toggleSelectClip}
           onPreviewClip={setPreviewClip}
           onQuickReview={(clip, status) => void handleQuickReview(clip, status)}
+          onDirectDownloadClip={clip => {
+            if (!clip.download_url) return;
+            const clipTitle = clip.product?.product_name || `Highlight #${clip.rank}`;
+            startDirectFileDownload(clip.download_url, `${clipTitle}.mp4`);
+          }}
         />
       ) : selectedChannel ? (
         <SessionFolderList
           sessions={sessions}
           pending={pendingSessions}
+          viewMode={viewMode}
           onSelectSession={session => setSelectedSession(session)}
-          onExportSession={session =>
+          onDirectDownloadSession={session =>
+            void startZipDownload(
+              {
+                scope: 'session',
+                session_id: session.session_id,
+                include_rejected: false,
+                include_thumbnails: false,
+              },
+              sessionDisplayLabel(session),
+            )
+          }
+          onOpenSessionOptions={session =>
             setExportModal({
               open: true,
               scope: 'session',
               sessionId: session.session_id,
-              targetLabel: session.room_title || dateLabel(session.started_at),
+              targetLabel: sessionDisplayLabel(session),
             })
           }
         />
@@ -150,82 +228,31 @@ export function LibraryPage() {
         <ChannelFolderGrid
           channels={channels}
           pending={pendingChannels}
+          viewMode={viewMode}
           onSelectChannel={channel => {
             setSelectedChannel(channel);
             setSelectedSession(null);
           }}
-          onExportChannel={channel =>
+          onDirectDownloadChannel={channel =>
+            void startZipDownload(
+              {
+                scope: 'channel',
+                channel_id: channel.channel_id,
+                include_rejected: false,
+                include_thumbnails: false,
+              },
+              channelDisplayLabel(channel),
+            )
+          }
+          onOpenChannelOptions={channel =>
             setExportModal({
               open: true,
               scope: 'channel',
               channelId: channel.channel_id,
-              targetLabel: channel.display_name || `@${channel.unique_id}`,
+              targetLabel: channelDisplayLabel(channel),
             })
           }
         />
-      )}
-
-      {showChannelExportBar && (
-        <div
-          data-testid="library-export-bar"
-          className={cn(
-            'flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200 bg-surface/95 p-3 backdrop-blur-sm',
-            selectedClipIds.length > 0
-              ? 'sticky bottom-4 z-20 shadow-lg'
-              : 'shadow-sm lg:sticky lg:bottom-4 lg:z-20 lg:shadow-lg',
-          )}
-        >
-          <div className="flex flex-wrap items-center gap-3 text-sm">
-            {selectedClipIds.length > 0 ? (
-              <span className="font-semibold text-ink">
-                {selectedClipIds.length} short{selectedClipIds.length === 1 ? '' : 's'} selected
-              </span>
-            ) : (
-              <span className="text-muted">Viewing {channelLabel}</span>
-            )}
-            {selectedClipIds.length > 0 && (
-              <Button type="button" variant="ghost" onClick={clearSelection}>
-                <X size={14} aria-hidden="true" />
-                Clear Selection
-              </Button>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {selectedChannel && selectedChannel.channel_id !== 'unassigned' && (
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() =>
-                  setExportModal({
-                    open: true,
-                    scope: 'channel',
-                    channelId: selectedChannel.channel_id,
-                    targetLabel: channelLabel,
-                  })
-                }
-              >
-                <Archive size={15} aria-hidden="true" />
-                Export Channel (.zip)
-              </Button>
-            )}
-            {selectedClipIds.length > 0 && (
-              <Button
-                type="button"
-                onClick={() =>
-                  setExportModal({
-                    open: true,
-                    scope: 'selected',
-                    targetLabel: `${selectedClipIds.length} selected short${selectedClipIds.length === 1 ? '' : 's'}`,
-                  })
-                }
-              >
-                <Archive size={15} aria-hidden="true" />
-                Export Selected (.zip)
-              </Button>
-            )}
-          </div>
-        </div>
       )}
 
       <ClipPreviewModal

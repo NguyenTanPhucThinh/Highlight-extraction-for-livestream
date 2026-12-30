@@ -1,10 +1,16 @@
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../../shared/api/client';
 import { sessionDetail, sessionProgress } from '../../test/fixtures';
+import { DownloadTray } from '../exports/DownloadTray';
+import { DownloadTrayProvider } from '../exports/DownloadTrayContext';
 import { SessionDetailPage } from './SessionDetailPage';
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe('SessionDetailPage', () => {
   it('renders 5s timeline, seeds, 2-phase VLM enrichment without remounting video, and failed cut fallback', async () => {
@@ -42,9 +48,12 @@ describe('SessionDetailPage', () => {
 
     const { rerender } = render(
       <MemoryRouter initialEntries={[`/sessions/${sessionDetail.session_id}`]}>
-        <Routes>
-          <Route path="/sessions/:sessionId" element={<SessionDetailPage />} />
-        </Routes>
+        <DownloadTrayProvider>
+          <Routes>
+            <Route path="/sessions/:sessionId" element={<SessionDetailPage />} />
+          </Routes>
+          <DownloadTray />
+        </DownloadTrayProvider>
       </MemoryRouter>,
     );
 
@@ -61,36 +70,39 @@ describe('SessionDetailPage', () => {
     // Phase 2 SSE clip_enriched and clip.reviewed arrive: metadata updates in place WITHOUT remounting <video>
     rerender(
       <MemoryRouter initialEntries={[`/sessions/${sessionDetail.session_id}`]}>
-        <Routes>
-          <Route
-            path="/sessions/:sessionId"
-            element={
-              <SessionDetailPage
-                clipEnrichedEvents={[
-                  {
-                    session_id: sessionDetail.session_id,
-                    clip_id: pendingClip.clip_id,
-                    highlight_id: 'first',
-                    vlm_status: 'READY',
-                    product_name: 'Kem chong nang SPF50',
-                    price_text: '249.000d',
-                    promo_text: 'Tang mini size',
-                    image_url: `/api/v1/clips/${pendingClip.clip_id}/product-image`,
-                  },
-                ]}
-                clipReviewedEvents={[
-                  {
-                    session_id: sessionDetail.session_id,
-                    clip_id: pendingClip.clip_id,
-                    review_status: 'APPROVED',
-                    review_note: 'Reviewed via SSE',
-                    reviewed_at: '2026-12-30T10:15:00Z',
-                  },
-                ]}
-              />
-            }
-          />
-        </Routes>
+        <DownloadTrayProvider>
+          <Routes>
+            <Route
+              path="/sessions/:sessionId"
+              element={
+                <SessionDetailPage
+                  clipEnrichedEvents={[
+                    {
+                      session_id: sessionDetail.session_id,
+                      clip_id: pendingClip.clip_id,
+                      highlight_id: 'first',
+                      vlm_status: 'READY',
+                      product_name: 'Kem chong nang SPF50',
+                      price_text: '249.000d',
+                      promo_text: 'Tang mini size',
+                      image_url: `/api/v1/clips/${pendingClip.clip_id}/product-image`,
+                    },
+                  ]}
+                  clipReviewedEvents={[
+                    {
+                      session_id: sessionDetail.session_id,
+                      clip_id: pendingClip.clip_id,
+                      review_status: 'APPROVED',
+                      review_note: 'Reviewed via SSE',
+                      reviewed_at: '2026-12-30T10:15:00Z',
+                    },
+                  ]}
+                />
+              }
+            />
+          </Routes>
+          <DownloadTray />
+        </DownloadTrayProvider>
       </MemoryRouter>,
     );
 
@@ -188,12 +200,29 @@ describe('SessionDetailPage', () => {
       expires_at: null,
       created_at: '2026-12-30T10:20:00Z',
     });
+    vi.spyOn(api, 'getExportJob').mockResolvedValue({
+      job_id: 'export-session-1',
+      scope: 'session',
+      status: 'PENDING',
+      total_clips: 2,
+      processed_clips: 0,
+      file_size_bytes: null,
+      include_thumbnails: false,
+      include_rejected: false,
+      download_url: null,
+      error_message: null,
+      expires_at: null,
+      created_at: '2026-12-30T10:20:00Z',
+    });
 
     render(
       <MemoryRouter initialEntries={[`/sessions/${sessionDetail.session_id}`]}>
-        <Routes>
-          <Route path="/sessions/:sessionId" element={<SessionDetailPage />} />
-        </Routes>
+        <DownloadTrayProvider>
+          <Routes>
+            <Route path="/sessions/:sessionId" element={<SessionDetailPage />} />
+          </Routes>
+          <DownloadTray />
+        </DownloadTrayProvider>
       </MemoryRouter>,
     );
 
@@ -255,24 +284,17 @@ describe('SessionDetailPage', () => {
       'Highlight explanation is being generated...',
     );
 
-    // Download Session ZIP modal (include_rejected unchecked by default)
+    // Direct Download Session ZIP opens floating DownloadTray without modal
     await user.click(screen.getByRole('button', { name: 'Download Session ZIP' }));
-    const exportModal = screen.getByTestId('export-config-modal');
-    const includeRejectedCheckbox = within(exportModal).getByLabelText(/Include rejected shorts/i) as HTMLInputElement;
-    const includeThumbsCheckbox = within(exportModal).getByLabelText(/Include product thumbnails/i) as HTMLInputElement;
-    expect(includeRejectedCheckbox.checked).toBe(false);
-    expect(includeThumbsCheckbox.checked).toBe(true);
-
-    await user.click(within(exportModal).getByRole('button', { name: 'Start ZIP Export' }));
     expect(createExportSpy).toHaveBeenCalledWith({
       scope: 'session',
       session_id: sessionDetail.session_id,
-      channel_id: null,
-      clip_ids: undefined,
       include_rejected: false,
-      include_thumbnails: true,
+      include_thumbnails: false,
     });
-    expect(await within(exportModal).findByRole('link', { name: /Go to Downloads/i })).toHaveAttribute('href', '/exports');
+    const tray = await screen.findByTestId('download-tray');
+    expect(tray).toHaveTextContent('@shop_live session');
+    expect(screen.queryByTestId('export-config-modal')).not.toBeInTheDocument();
   });
 
   it('displays explicit No data available when engagement metrics are all null', async () => {
@@ -290,9 +312,12 @@ describe('SessionDetailPage', () => {
 
     render(
       <MemoryRouter initialEntries={[`/sessions/${sessionDetail.session_id}`]}>
-        <Routes>
-          <Route path="/sessions/:sessionId" element={<SessionDetailPage />} />
-        </Routes>
+        <DownloadTrayProvider>
+          <Routes>
+            <Route path="/sessions/:sessionId" element={<SessionDetailPage />} />
+          </Routes>
+          <DownloadTray />
+        </DownloadTrayProvider>
       </MemoryRouter>,
     );
 

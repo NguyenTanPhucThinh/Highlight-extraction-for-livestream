@@ -108,12 +108,12 @@ export function Badge({
   return (
     <span
       className={cn(
-        'inline-flex items-center gap-1.5 rounded-full px-2 py-1 text-xs font-semibold capitalize',
+        'inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-1 text-xs font-semibold capitalize',
         paletteFor(status),
         className,
       )}
     >
-      <span className="size-1.5 rounded-full bg-current" />
+      <span className="size-1.5 shrink-0 rounded-full bg-current" />
       {text}
     </span>
   );

@@ -1,7 +1,7 @@
 # Execution Checklist: Product Workspace Dashboard, VLM Explanations, Exports & Operator Observability
 
 > **Specification:** [spec.md](./spec.md)
-> **Status:** In Progress (Baseline v2.0 Refactor Complete; ADR-012 Phases 1-6 Active)
+> **Status:** Complete (Baseline v2.0 Refactor, ADR-012 Phases 1-6, and LiveCut UX Polish Phases 1-2 Complete)
 
 ---
 
@@ -58,3 +58,12 @@
 
 - [x] Implement Operator screens: `/operator`, `/operator/dataflow`, `/operator/trace` + `/operator/sessions/:sessionId/trace`, `/operator/kafka`, `/operator/services`, `/operator/telemetry` (`/telemetry` alias), and `/operator/logs` with pause/resume SSE and targeted retry modals.
 - [x] Run full verification suite (`typecheck`, `lint`, `vitest`, Playwright E2E across User + Operator flows, `pytest`, and `check_guardrails.py`).
+
+---
+
+## LiveCut UX Polish Phases 1 & 2
+
+- [x] Add LiveCut brand mark, collapsible desktop sidebar, and remove redundant standalone `/exports` sidebar tab (`ux-polish-1`, `/exports` & `/downloads` redirect to `/library`).
+- [x] Support `channel_id: "unassigned"` ZIP exports in `serving/api/schemas.py` and `serving/api/export_manager.py` (`s.channel_id IS NULL`).
+- [x] Implement global Google Drive-style `DownloadTrayProvider` & `DownloadTray` with SSE + 1500ms polling fallback, once-only auto-download on `READY`, direct MP4 records, retry, collapse, and dismiss.
+- [x] Upgrade `/library` to a Google Drive-style table-first explorer (`List | Grid` persisted in `localStorage`) with 1-click folder/clip downloads, options modal, and mobile stacked layout.

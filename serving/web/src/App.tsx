@@ -2,7 +2,8 @@ import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { Navigate, Route, Routes } from 'react-router-dom';
 import { ChannelsPage } from './features/channels/ChannelsPage';
 import { SessionDetailPage } from './features/clips/SessionDetailPage';
-import { ExportsPage } from './features/exports/ExportsPage';
+import { DownloadTray } from './features/exports/DownloadTray';
+import { DownloadTrayProvider } from './features/exports/DownloadTrayContext';
 import { LibraryPage } from './features/library/LibraryPage';
 import { DataflowPage } from './features/operator/DataflowPage';
 import { KafkaBrokersPage } from './features/operator/KafkaBrokersPage';
@@ -16,6 +17,7 @@ import {
   type ClipCutSseEvent,
   type ClipEnrichedSseEvent,
   type ClipReviewedSseEvent,
+  type ExportSseEvent,
   type StreamChange,
 } from './features/sessions/useSessionStream';
 import { WorkspacePage } from './features/sessions/WorkspacePage';
@@ -30,7 +32,7 @@ const TelemetryPage = lazy(async () => ({
 export function App() {
   const [sessionListRevision, setSessionListRevision] = useState(0);
   const [channelListRevision, setChannelListRevision] = useState(0);
-  const [exportRefreshVersion, setExportRefreshVersion] = useState(0);
+  const [exportEvents, setExportEvents] = useState<ExportSseEvent[]>([]);
   const [syncRevision, setSyncRevision] = useState(0);
   const [sessionRevisions, setSessionRevisions] = useState<Record<string, number>>({});
   const [clipCutEvents, setClipCutEvents] = useState<ClipCutSseEvent[]>([]);
@@ -56,8 +58,8 @@ export function App() {
       if (sessionIds.length || globalSync) {
         setSessionListRevision(value => value + 1);
       }
-      if (exportEvents.length || globalSync) {
-        setExportRefreshVersion(value => value + 1);
+      if (exportEvents.length) {
+        setExportEvents(exportEvents);
       }
       if (globalSync) {
         setSyncRevision(value => value + 1);
@@ -117,60 +119,63 @@ export function App() {
   );
 
   return (
-    <AppShell connection={connection} apiStatus={apiStatus} onOpenUploadDrawer={openUploadDrawer}>
-      <Routes>
-        <Route
-          path="/"
-          element={
-            <WorkspacePage
-              sessionRefreshVersion={sessionListRevision}
-              channelRefreshVersion={channelListRevision}
-              onOpenUploadDrawer={openUploadDrawer}
-            />
-          }
-        />
-        <Route path="/channels" element={<ChannelsPage channelRefreshVersion={channelListRevision} />} />
-        <Route
-          path="/sessions"
-          element={
-            <SessionsListPage
-              sessionRefreshVersion={sessionListRevision}
-              onOpenUploadDrawer={openUploadDrawer}
-            />
-          }
-        />
-        <Route
-          path="/sessions/:sessionId"
-          element={
-            <SessionDetailPage
-              sessionRevisions={sessionRevisions}
-              syncRevision={syncRevision}
-              clipCutEvents={clipCutEvents}
-              clipEnrichedEvents={clipEnrichedEvents}
-              clipReviewedEvents={clipReviewedEvents}
-            />
-          }
-        />
-        <Route path="/library" element={<LibraryPage />} />
-        <Route path="/exports" element={<ExportsPage exportRefreshVersion={exportRefreshVersion} />} />
-        <Route path="/downloads" element={<Navigate to="/exports" replace />} />
-        <Route path="/telemetry" element={telemetryElement} />
-        <Route path="/operator/telemetry" element={telemetryElement} />
-        <Route path="/operator" element={<OperatorOverviewPage />} />
-        <Route path="/operator/dataflow" element={<DataflowPage />} />
-        <Route path="/operator/trace" element={<SessionTracePage />} />
-        <Route path="/operator/sessions/:sessionId/trace" element={<SessionTracePage />} />
-        <Route path="/operator/kafka" element={<KafkaBrokersPage />} />
-        <Route path="/operator/services" element={<ServicesModelsPage />} />
-        <Route path="/operator/logs" element={<OperatorLogsPage />} />
-        <Route path="*" element={<h1>Page not found</h1>} />
-      </Routes>
+    <DownloadTrayProvider exportEvents={exportEvents}>
+      <AppShell connection={connection} apiStatus={apiStatus} onOpenUploadDrawer={openUploadDrawer}>
+        <Routes>
+          <Route
+            path="/"
+            element={
+              <WorkspacePage
+                sessionRefreshVersion={sessionListRevision}
+                channelRefreshVersion={channelListRevision}
+                onOpenUploadDrawer={openUploadDrawer}
+              />
+            }
+          />
+          <Route path="/channels" element={<ChannelsPage channelRefreshVersion={channelListRevision} />} />
+          <Route
+            path="/sessions"
+            element={
+              <SessionsListPage
+                sessionRefreshVersion={sessionListRevision}
+                onOpenUploadDrawer={openUploadDrawer}
+              />
+            }
+          />
+          <Route
+            path="/sessions/:sessionId"
+            element={
+              <SessionDetailPage
+                sessionRevisions={sessionRevisions}
+                syncRevision={syncRevision}
+                clipCutEvents={clipCutEvents}
+                clipEnrichedEvents={clipEnrichedEvents}
+                clipReviewedEvents={clipReviewedEvents}
+              />
+            }
+          />
+          <Route path="/library" element={<LibraryPage />} />
+          <Route path="/exports" element={<Navigate to="/library" replace />} />
+          <Route path="/downloads" element={<Navigate to="/library" replace />} />
+          <Route path="/telemetry" element={telemetryElement} />
+          <Route path="/operator/telemetry" element={telemetryElement} />
+          <Route path="/operator" element={<OperatorOverviewPage />} />
+          <Route path="/operator/dataflow" element={<DataflowPage />} />
+          <Route path="/operator/trace" element={<SessionTracePage />} />
+          <Route path="/operator/sessions/:sessionId/trace" element={<SessionTracePage />} />
+          <Route path="/operator/kafka" element={<KafkaBrokersPage />} />
+          <Route path="/operator/services" element={<ServicesModelsPage />} />
+          <Route path="/operator/logs" element={<OperatorLogsPage />} />
+          <Route path="*" element={<h1>Page not found</h1>} />
+        </Routes>
 
-      <ChunkedUploadDrawer
-        open={uploadDrawerOpen}
-        onClose={closeUploadDrawer}
-        onUploaded={() => setSessionListRevision(value => value + 1)}
-      />
-    </AppShell>
+        <ChunkedUploadDrawer
+          open={uploadDrawerOpen}
+          onClose={closeUploadDrawer}
+          onUploaded={() => setSessionListRevision(value => value + 1)}
+        />
+        <DownloadTray />
+      </AppShell>
+    </DownloadTrayProvider>
   );
 }

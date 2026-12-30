@@ -1,13 +1,59 @@
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../../shared/api/client';
 import { libraryChannels, libraryClips, librarySessions } from '../../test/fixtures';
+import { DownloadTray } from '../exports/DownloadTray';
+import { DownloadTrayProvider } from '../exports/DownloadTrayContext';
 import { LibraryPage } from './LibraryPage';
 
+function renderLibrary() {
+  return render(
+    <MemoryRouter>
+      <DownloadTrayProvider>
+        <LibraryPage />
+        <DownloadTray />
+      </DownloadTrayProvider>
+    </MemoryRouter>,
+  );
+}
+
+function createMemoryStorage(): Storage {
+  const store = new Map<string, string>();
+  return {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(key: string) {
+      return store.get(key) ?? null;
+    },
+    key(index: number) {
+      return Array.from(store.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+    setItem(key: string, value: string) {
+      store.set(key, String(value));
+    },
+  };
+}
+
+beforeEach(() => {
+  vi.stubGlobal('localStorage', createMemoryStorage());
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
 describe('LibraryPage', () => {
-  it('supports 3-level channel -> session -> clips drill-down, cross-library filters, inline preview, quick review, and ZIP export modal', async () => {
+  it('defaults to Drive table list view, supports Grid toggle + localStorage, 1-click folder/clip downloads, Unassigned ZIP, and cross-library filters', async () => {
     const user = userEvent.setup();
     const channelsWithUnassigned = [
       ...libraryChannels,
@@ -41,13 +87,27 @@ describe('LibraryPage', () => {
       reviewed_at: '2026-12-30T10:30:00Z',
     });
     const exportSpy = vi.spyOn(api, 'createExportJob').mockResolvedValue({
-      job_id: 'export-selected-1',
-      scope: 'selected',
+      job_id: 'export-job-1',
+      scope: 'channel',
       status: 'PENDING',
       total_clips: 1,
       processed_clips: 0,
       file_size_bytes: null,
-      include_thumbnails: true,
+      include_thumbnails: false,
+      include_rejected: false,
+      download_url: null,
+      error_message: null,
+      expires_at: null,
+      created_at: '2026-12-30T10:30:00Z',
+    });
+    vi.spyOn(api, 'getExportJob').mockResolvedValue({
+      job_id: 'export-job-1',
+      scope: 'channel',
+      status: 'PENDING',
+      total_clips: 1,
+      processed_clips: 0,
+      file_size_bytes: null,
+      include_thumbnails: false,
       include_rejected: false,
       download_url: null,
       error_message: null,
@@ -55,16 +115,34 @@ describe('LibraryPage', () => {
       created_at: '2026-12-30T10:30:00Z',
     });
 
-    render(
-      <MemoryRouter>
-        <LibraryPage />
-      </MemoryRouter>,
-    );
+    renderLibrary();
 
-    // Level 1: Channel folders including Unassigned Uploads
-    const channelGrid = await screen.findByTestId('library-channel-grid');
-    expect(channelGrid).toHaveTextContent('Main Shop Live');
-    expect(channelGrid).toHaveTextContent('Unassigned Uploads');
+    // Level 1: Default Drive List table including Unassigned Uploads
+    const channelList = await screen.findByTestId('library-channel-list');
+    expect(channelList).toHaveTextContent('Main Shop Live');
+    expect(channelList).toHaveTextContent('Unassigned Uploads');
+    const viewToggle = screen.getByTestId('library-view-toggle');
+    expect(within(viewToggle).getByRole('button', { name: 'List' })).toHaveAttribute('aria-pressed', 'true');
+
+    // Toggle to Grid mode and verify localStorage persistence
+    await user.click(within(viewToggle).getByRole('button', { name: 'Grid' }));
+    expect(window.localStorage.getItem('library.viewMode')).toBe('grid');
+    expect(await screen.findByTestId('library-channel-grid')).toHaveTextContent('Main Shop Live');
+    await user.click(within(viewToggle).getByRole('button', { name: 'List' }));
+    expect(window.localStorage.getItem('library.viewMode')).toBe('list');
+    await screen.findByTestId('library-channel-list');
+
+    // 1-click Unassigned Uploads ZIP download WITHOUT drilling into Level 2
+    await user.click(screen.getByRole('button', { name: 'Download Unassigned Uploads ZIP' }));
+    expect(exportSpy).toHaveBeenCalledWith({
+      scope: 'channel',
+      channel_id: 'unassigned',
+      include_rejected: false,
+      include_thumbnails: false,
+    });
+    expect(getSessionsSpy).not.toHaveBeenCalled();
+    const tray = await screen.findByTestId('download-tray');
+    expect(tray).toHaveTextContent('Unassigned Uploads');
 
     // Drill down to Level 2: Sessions inside Main Shop Live
     await user.click(screen.getByTestId(`channel-folder-${libraryChannels[0].channel_id}`));
@@ -73,11 +151,13 @@ describe('LibraryPage', () => {
     expect(sessionList).toHaveTextContent('Flash sale cotton tees');
     expect(sessionList).toHaveTextContent('Ao thun cotton form rong');
 
-    // Sticky bar shows Export Channel (.zip)
-    expect(screen.getByTestId('library-export-bar')).toHaveTextContent('Export Channel (.zip)');
+    // Action bar shows Download Channel (.zip) and Download with options...
+    const actionBar = screen.getByTestId('library-export-bar');
+    expect(actionBar).toHaveTextContent('Download Channel (.zip)');
+    expect(actionBar).toHaveTextContent('Download with options...');
 
-    // Drill down to Level 3: Shorts grid inside session
-    await user.click(within(sessionList).getByRole('button', { name: /Open Shorts/i }));
+    // Drill down to Level 3: Shorts Drive table inside session
+    await user.click(within(sessionList).getByTestId(`session-folder-${librarySessions[0].session_id}`));
     expect(searchClipsSpy).toHaveBeenCalledWith(
       expect.objectContaining({
         channel_id: libraryChannels[0].channel_id,
@@ -87,36 +167,40 @@ describe('LibraryPage', () => {
       expect.any(AbortSignal),
     );
 
-    const clipGrid = await screen.findByTestId('library-clip-grid');
-    expect(clipGrid).toHaveTextContent('Ao thun cotton form rong');
-    expect(clipGrid).toHaveTextContent('99.000d');
+    const clipList = await screen.findByTestId('library-clip-list');
+    expect(clipList).toHaveTextContent('Ao thun cotton form rong');
+    expect(clipList).toHaveTextContent('99.000d');
+
+    // Direct MP4 download records in DownloadTray
+    await user.click(within(clipList).getByRole('button', { name: 'Download Ao thun cotton form rong MP4' }));
+    expect(tray).toHaveTextContent('Ao thun cotton form rong.mp4');
+    expect(tray).toHaveTextContent('Downloaded');
 
     // Inline preview modal
-    await user.click(within(clipGrid).getByRole('button', { name: 'Preview' }));
+    await user.click(within(clipList).getByRole('button', { name: 'Preview' }));
     const previewModal = screen.getByTestId('clip-preview-modal');
     expect(within(previewModal).getByTestId('preview-modal-video')).toBeInTheDocument();
     expect(previewModal).toHaveTextContent('Flash Deal');
     await user.click(within(previewModal).getByRole('button', { name: 'Close' }));
 
-    // Quick Reject toggle on clip card
-    await user.click(within(clipGrid).getByRole('button', { name: /Reject Ao thun cotton form rong/i }));
+    // Quick Reject toggle
+    await user.click(within(clipList).getByRole('button', { name: /Reject Ao thun cotton form rong/i }));
     expect(reviewSpy).toHaveBeenCalledWith(libraryClips[0].clip_id, {
       review_status: 'REJECTED',
       review_note: 'Strong flash deal hook',
     });
 
-    // Select clip checkbox and open Export Selected (.zip) modal
-    await user.click(within(clipGrid).getByRole('checkbox', { name: /Select Ao thun cotton form rong/i }));
-    const exportBar = screen.getByTestId('library-export-bar');
-    expect(exportBar).toHaveTextContent('1 short selected');
-    await user.click(within(exportBar).getByRole('button', { name: 'Export Selected (.zip)' }));
+    // Select clip checkbox -> 1-click Download Selected (.zip) + Download with options...
+    await user.click(within(clipList).getByRole('checkbox', { name: /Select Ao thun cotton form rong/i }));
+    expect(screen.getByTestId('library-export-bar')).toHaveTextContent('1 short selected');
+    await user.click(within(screen.getByTestId('library-export-bar')).getByRole('button', { name: 'Download with options...' }));
 
     const exportModal = screen.getByTestId('export-config-modal');
     const includeRejected = within(exportModal).getByLabelText(/Include rejected shorts/i) as HTMLInputElement;
     expect(includeRejected.checked).toBe(false);
     await user.click(within(exportModal).getByRole('button', { name: 'Start ZIP Export' }));
 
-    expect(exportSpy).toHaveBeenCalledWith({
+    expect(exportSpy).toHaveBeenLastCalledWith({
       scope: 'selected',
       session_id: null,
       channel_id: null,
@@ -124,12 +208,21 @@ describe('LibraryPage', () => {
       include_rejected: false,
       include_thumbnails: true,
     });
-    await user.click(within(exportModal).getByRole('button', { name: 'Stay Here' }));
+    expect(screen.queryByTestId('export-config-modal')).not.toBeInTheDocument();
+
+    // 1-click Download Selected (.zip)
+    await user.click(within(screen.getByTestId('library-export-bar')).getByRole('button', { name: 'Download Selected (.zip)' }));
+    expect(exportSpy).toHaveBeenLastCalledWith({
+      scope: 'selected',
+      clip_ids: [libraryClips[0].clip_id],
+      include_rejected: false,
+      include_thumbnails: false,
+    });
 
     // Breadcrumb back to All Channels and apply cross-library filters
     const breadcrumb = screen.getByRole('navigation', { name: 'Library breadcrumb' });
     await user.click(within(breadcrumb).getByRole('button', { name: 'All Channels' }));
-    await screen.findByTestId('library-channel-grid');
+    await screen.findByTestId('library-channel-list');
 
     const filterBar = screen.getByTestId('cross-library-filter-bar');
     const filtersToggle = within(filterBar).getByRole('button', { name: /Filters/i });

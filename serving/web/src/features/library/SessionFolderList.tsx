@@ -1,5 +1,6 @@
-import { Archive, Film } from 'lucide-react';
+import { Download, ExternalLink, Film, Folder, SlidersHorizontal } from 'lucide-react';
 import { useState } from 'react';
+import { Link } from 'react-router-dom';
 import { apiUrl } from '../../shared/api/client';
 import type { LibrarySessionSummary } from '../../shared/api/types';
 import { dateLabel, durationLabel, formatSessionStatus } from '../../shared/lib/format';
@@ -31,13 +32,17 @@ function SessionCoverThumb({ url, alt }: { url: string | null; alt: string }) {
 export function SessionFolderList({
   sessions,
   pending,
+  viewMode = 'list',
   onSelectSession,
-  onExportSession,
+  onDirectDownloadSession,
+  onOpenSessionOptions,
 }: {
   sessions: LibrarySessionSummary[];
   pending: boolean;
+  viewMode?: 'list' | 'grid';
   onSelectSession: (session: LibrarySessionSummary) => void;
-  onExportSession: (session: LibrarySessionSummary) => void;
+  onDirectDownloadSession: (session: LibrarySessionSummary) => void;
+  onOpenSessionOptions: (session: LibrarySessionSummary) => void;
 }) {
   if (pending) {
     return (
@@ -59,10 +64,142 @@ export function SessionFolderList({
     );
   }
 
+  if (viewMode === 'list') {
+    return (
+      <div
+        data-testid="library-session-list"
+        className="overflow-hidden rounded-xl border border-line bg-surface shadow-xs"
+      >
+        <table className="w-full text-left text-sm">
+          <thead className="hidden border-b border-line bg-canvas/80 text-xs font-semibold uppercase tracking-wide text-muted md:table-header-group">
+            <tr>
+              <th className="px-4 py-3">Name</th>
+              <th className="px-4 py-3">Duration</th>
+              <th className="px-4 py-3">Contents</th>
+              <th className="px-4 py-3">Top Product</th>
+              <th className="px-4 py-3">Last Modified</th>
+              <th className="px-4 py-3 text-right">Actions</th>
+            </tr>
+          </thead>
+          <tbody className="block divide-y divide-line md:table-row-group">
+            {sessions.map(session => {
+              const title = session.room_title?.trim() || dateLabel(session.started_at);
+              return (
+                <tr
+                  key={session.session_id}
+                  onClick={() => onSelectSession(session)}
+                  className="block cursor-pointer px-3.5 py-3 transition-colors hover:bg-slate-50/80 md:table-row md:p-0"
+                >
+                  <td className="block min-w-0 md:table-cell md:px-4 md:py-3">
+                    <div className="flex min-w-0 items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        data-testid={`session-folder-${session.session_id}`}
+                        onClick={event => {
+                          event.stopPropagation();
+                          onSelectSession(session);
+                        }}
+                        className="group flex min-h-11 min-w-0 items-center gap-2.5 text-left"
+                      >
+                        <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-blue-50 text-accent">
+                          <Folder size={18} aria-hidden="true" />
+                        </span>
+                        <span className="min-w-0">
+                          <span className="block truncate font-semibold text-ink group-hover:text-accent">
+                            {title}
+                          </span>
+                          <span className="block text-xs text-muted">
+                            {session.source_mode === 'live' ? 'Live Capture' : 'Uploaded Video'}
+                          </span>
+                        </span>
+                      </button>
+
+                      <Badge status={session.status} label={formatSessionStatus(session.status)} />
+                    </div>
+                  </td>
+
+                  <td className="mt-1 inline-block pr-3 text-xs text-muted md:mt-0 md:table-cell md:px-4 md:py-3 md:text-sm">
+                    <span className="numeric">{durationLabel(session.duration_sec)}</span>
+                  </td>
+
+                  <td className="mt-1 inline-block pr-3 text-xs text-muted md:mt-0 md:table-cell md:px-4 md:py-3 md:text-sm">
+                    <span className="numeric font-medium text-ink">{session.clip_count}</span>{' '}
+                    short{session.clip_count === 1 ? '' : 's'} ·{' '}
+                    <span className="numeric font-medium text-ready">{session.approved_count}</span> approved
+                  </td>
+
+                  <td className="mt-0.5 block truncate text-xs text-muted md:mt-0 md:max-w-[14rem] md:table-cell md:px-4 md:py-3 md:text-sm">
+                    {session.top_product_name ? (
+                      <span className="font-medium text-ink">{session.top_product_name}</span>
+                    ) : (
+                      <span>-</span>
+                    )}
+                  </td>
+
+                  <td className="mt-0.5 block text-xs text-muted md:mt-0 md:table-cell md:px-4 md:py-3">
+                    {dateLabel(session.started_at)}
+                  </td>
+
+                  <td
+                    className="mt-2 block md:mt-0 md:table-cell md:px-4 md:py-2.5 md:text-right"
+                    onClick={event => event.stopPropagation()}
+                  >
+                    <div className="flex items-center justify-end gap-1">
+                      {session.clip_count > 0 && (
+                        <>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            aria-label={`Download ${title} ZIP`}
+                            title="Download ZIP"
+                            className="min-h-11 min-w-11 px-2 text-ink"
+                            onClick={event => {
+                              event.stopPropagation();
+                              onDirectDownloadSession(session);
+                            }}
+                          >
+                            <Download size={16} aria-hidden="true" />
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            aria-label={`Export options for ${title}`}
+                            title="Download options"
+                            className="min-h-11 min-w-11 px-2"
+                            onClick={event => {
+                              event.stopPropagation();
+                              onOpenSessionOptions(session);
+                            }}
+                          >
+                            <SlidersHorizontal size={15} aria-hidden="true" />
+                          </Button>
+                        </>
+                      )}
+                      <Button asChild variant="ghost" className="min-h-11 min-w-11 px-2">
+                        <Link
+                          to={`/sessions/${session.session_id}`}
+                          aria-label={`Open session ${title}`}
+                          title="Open session"
+                          onClick={event => event.stopPropagation()}
+                        >
+                          <ExternalLink size={15} aria-hidden="true" />
+                        </Link>
+                      </Button>
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
+
   return (
-    <div data-testid="library-session-list" className="grid gap-3 md:grid-cols-2">
+    <div data-testid="library-session-grid" className="grid gap-3 md:grid-cols-2">
       {sessions.map(session => {
-        const title = session.room_title?.trim() || 'Untitled livestream';
+        const title = session.room_title?.trim() || dateLabel(session.started_at);
         return (
           <Card key={session.session_id} className="flex flex-col justify-between gap-3">
             <div className="flex min-w-0 items-start gap-3">
@@ -76,6 +213,7 @@ export function SessionFolderList({
                 </div>
                 <button
                   type="button"
+                  data-testid={`session-folder-${session.session_id}`}
                   onClick={() => onSelectSession(session)}
                   className="block min-h-11 w-full text-left font-semibold text-ink hover:text-accent"
                 >
@@ -94,14 +232,42 @@ export function SessionFolderList({
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
-              <Button type="button" variant="outline" onClick={() => onSelectSession(session)}>
-                Open Shorts ({session.clip_count})
-              </Button>
-              {session.clip_count > 0 && (
-                <Button type="button" variant="ghost" onClick={() => onExportSession(session)}>
-                  <Archive size={15} aria-hidden="true" />
-                  Export Session (.zip)
+              <div className="flex items-center gap-1">
+                <Button type="button" variant="outline" onClick={() => onSelectSession(session)}>
+                  Open Shorts ({session.clip_count})
                 </Button>
+                <Button asChild variant="ghost" className="min-h-11 min-w-11 px-2">
+                  <Link
+                    to={`/sessions/${session.session_id}`}
+                    aria-label={`Open session ${title}`}
+                    title="Open session"
+                  >
+                    <ExternalLink size={15} aria-hidden="true" />
+                  </Link>
+                </Button>
+              </div>
+              {session.clip_count > 0 && (
+                <div className="flex items-center gap-1">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    aria-label={`Download ${title} ZIP`}
+                    onClick={() => onDirectDownloadSession(session)}
+                  >
+                    <Download size={15} aria-hidden="true" />
+                    Download ZIP
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    aria-label={`Export options for ${title}`}
+                    title="Download options"
+                    className="min-h-11 min-w-11 px-2"
+                    onClick={() => onOpenSessionOptions(session)}
+                  >
+                    <SlidersHorizontal size={15} aria-hidden="true" />
+                  </Button>
+                </div>
               )}
             </div>
           </Card>

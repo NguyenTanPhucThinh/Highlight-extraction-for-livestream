@@ -674,3 +674,106 @@ def test_ac11_export_list_streaming_download_expiry_and_delete(export_stack) -> 
         assert f"exports/{j2}.zip" not in store.objects
         _assert_problem(client.get(f"/api/v1/exports/{j2}"), 404, "EXPORT_NOT_FOUND")
         _assert_problem(client.delete(f"/api/v1/exports/{uuid4()}"), 404, "EXPORT_NOT_FOUND")
+
+
+# ===========================================================================
+# Polish Phase 2: Unassigned Channel ZIP Export
+# ===========================================================================
+
+
+def test_unassigned_channel_zip_export_happy_and_negative_paths(export_stack) -> None:
+    engine, settings, store, build_app = export_stack
+
+    with TestClient(build_app()) as client:
+        # Empty unassigned selection -> 422 EXPORT_EMPTY_SELECTION
+        _assert_problem(
+            client.post(
+                "/api/v1/exports",
+                json={"scope": "channel", "channel_id": "unassigned"},
+            ),
+            422,
+            "EXPORT_EMPTY_SELECTION",
+        )
+        # Invalid channel_id string -> 422 VALIDATION_ERROR
+        _assert_problem(
+            client.post(
+                "/api/v1/exports",
+                json={"scope": "channel", "channel_id": "not-a-uuid"},
+            ),
+            422,
+            "VALIDATION_ERROR",
+        )
+
+    # Seed unassigned ready clip, unassigned rejected clip, and assigned channel ready clip
+    unassigned_sid = str(uuid4())
+    _, _, unassigned_ready_cid = _seed_export_clip(
+        engine,
+        settings,
+        store,
+        channel_id=None,
+        session_id=unassigned_sid,
+        start_sec=10.0,
+        end_sec=40.0,
+        review_status="UNREVIEWED",
+        product_name="Unassigned Product",
+    )
+    _seed_export_clip(
+        engine,
+        settings,
+        store,
+        channel_id=None,
+        session_id=unassigned_sid,
+        start_sec=50.0,
+        end_sec=80.0,
+        review_status="REJECTED",
+        product_name="Rejected Unassigned",
+    )
+    assigned_chan_id = str(uuid4())
+    _seed_export_clip(
+        engine,
+        settings,
+        store,
+        channel_id=assigned_chan_id,
+        unique_id="shop_assigned",
+        start_sec=15.0,
+        end_sec=45.0,
+        review_status="APPROVED",
+        product_name="Assigned Channel Product",
+    )
+
+    with TestClient(build_app()) as client:
+        res = client.post(
+            "/api/v1/exports",
+            json={
+                "scope": "channel",
+                "channel_id": "unassigned",
+                "include_rejected": False,
+                "include_thumbnails": False,
+            },
+        )
+        assert res.status_code == 202
+        created = res.json()
+        assert created["scope"] == "channel"
+        assert created["total_clips"] == 1
+
+        ready = _wait_export_ready(client, created["job_id"])
+        assert ready["status"] == "READY"
+
+        with engine.connect() as conn:
+            raw_filter = conn.execute(
+                text("SELECT filter_json FROM export_jobs WHERE id = :id"),
+                {"id": created["job_id"]},
+            ).scalar_one()
+        stored_filter = json.loads(raw_filter) if isinstance(raw_filter, str) else raw_filter
+        assert stored_filter["channel_id"] == "unassigned"
+
+        dl = client.get(f"/api/v1/exports/{created['job_id']}/download")
+        assert dl.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(dl.content)) as zf:
+            names = zf.namelist()
+            mp4_names = [name for name in names if name.endswith(".mp4")]
+            assert len(mp4_names) == 1
+            assert mp4_names[0].startswith("unassigned/")
+            manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            assert [entry["clip_id"] for entry in manifest] == [unassigned_ready_cid]
+            assert manifest[0]["channel"] == "unassigned"
