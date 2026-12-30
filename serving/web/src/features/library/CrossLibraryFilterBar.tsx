@@ -2,7 +2,6 @@ import { RotateCcw, Search, SlidersHorizontal } from 'lucide-react';
 import { useState } from 'react';
 import type {
   ClipReviewStatus,
-  ClipVlmStatus,
   LibraryChannelSummary,
   LibraryClipsQuery,
   LibrarySortOrder,
@@ -17,7 +16,6 @@ export interface LibraryFilterState {
   date_from: string;
   date_to: string;
   review_status: ClipReviewStatus | '';
-  vlm_status: ClipVlmStatus | '';
   highlight_type: string;
   min_confidence: string;
   sort: LibrarySortOrder;
@@ -29,7 +27,6 @@ export const DEFAULT_LIBRARY_FILTERS: LibraryFilterState = {
   date_from: '',
   date_to: '',
   review_status: '',
-  vlm_status: '',
   highlight_type: '',
   min_confidence: '',
   sort: 'newest',
@@ -42,7 +39,6 @@ export function hasActiveLibraryFilters(filters: LibraryFilterState): boolean {
       filters.date_from ||
       filters.date_to ||
       filters.review_status ||
-      filters.vlm_status ||
       filters.highlight_type ||
       filters.min_confidence,
   );
@@ -60,7 +56,6 @@ export function filtersToQuery(
     date_from: filters.date_from ? `${filters.date_from}T00:00:00Z` : undefined,
     date_to: filters.date_to ? `${filters.date_to}T23:59:59Z` : undefined,
     review_status: filters.review_status || undefined,
-    vlm_status: filters.vlm_status || undefined,
     highlight_type: filters.highlight_type || undefined,
     min_confidence: filters.min_confidence ? Number(filters.min_confidence) : undefined,
     sort: filters.sort,
@@ -74,7 +69,6 @@ function countSecondaryFilters(filters: LibraryFilterState): number {
     filters.date_from,
     filters.date_to,
     filters.review_status,
-    filters.vlm_status,
     filters.highlight_type,
     filters.min_confidence,
     filters.sort !== 'newest' ? filters.sort : '',
@@ -165,7 +159,7 @@ export function CrossLibraryFilterBar({
 
       <div
         id="library-secondary-filters"
-        className={cn('gap-2.5 sm:grid sm:grid-cols-2 lg:grid-cols-6', mobileFiltersOpen ? 'grid' : 'hidden')}
+        className={cn('gap-2.5 sm:grid sm:grid-cols-2 lg:grid-cols-5', mobileFiltersOpen ? 'grid' : 'hidden')}
       >
         <select
           aria-label="Review status"
@@ -177,18 +171,6 @@ export function CrossLibraryFilterBar({
           <option value="UNREVIEWED">Unreviewed</option>
           <option value="APPROVED">Approved</option>
           <option value="REJECTED">Rejected</option>
-        </select>
-
-        <select
-          aria-label="AI details status"
-          value={filters.vlm_status}
-          onChange={event => onChange({ ...filters, vlm_status: event.target.value as ClipVlmStatus | '' })}
-          className="field"
-        >
-          <option value="">AI Details: All</option>
-          <option value="READY">Ready</option>
-          <option value="PENDING">Pending</option>
-          <option value="FAILED">Failed</option>
         </select>
 
         <select

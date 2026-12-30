@@ -49,23 +49,42 @@ def list_library_channels(resources: Resources) -> list[LibraryChannelSummary]:
                        c.priority,
                        c.group_name,
                        c.live_status,
-                       (SELECT COUNT(*) FROM sessions s WHERE s.channel_id = c.id) AS session_count,
+                       (
+                           SELECT COUNT(DISTINCT s.id)
+                           FROM sessions s
+                           JOIN clips cl ON cl.session_id = s.id
+                           WHERE s.channel_id = c.id
+                             AND cl.cut_status = 'READY'
+                             AND cl.vlm_status = 'READY'
+                       ) AS session_count,
                        (
                            SELECT COUNT(*)
                            FROM clips cl
                            JOIN sessions s ON s.id = cl.session_id
                            WHERE s.channel_id = c.id
+                             AND cl.cut_status = 'READY'
+                             AND cl.vlm_status = 'READY'
                        ) AS clip_count,
                        (
                            SELECT COUNT(*)
                            FROM clips cl
                            JOIN sessions s ON s.id = cl.session_id
-                           WHERE s.channel_id = c.id AND cl.review_status = 'APPROVED'
+                           WHERE s.channel_id = c.id
+                             AND cl.cut_status = 'READY'
+                             AND cl.vlm_status = 'READY'
+                             AND cl.review_status = 'APPROVED'
                        ) AS approved_count,
                        (
                            SELECT s.id
                            FROM sessions s
                            WHERE s.channel_id = c.id
+                             AND EXISTS (
+                                 SELECT 1
+                                 FROM clips cl
+                                 WHERE cl.session_id = s.id
+                                   AND cl.cut_status = 'READY'
+                                   AND cl.vlm_status = 'READY'
+                             )
                            ORDER BY s.started_at DESC, s.id DESC
                            LIMIT 1
                        ) AS latest_session_id,
@@ -73,10 +92,25 @@ def list_library_channels(resources: Resources) -> list[LibraryChannelSummary]:
                            SELECT s.started_at
                            FROM sessions s
                            WHERE s.channel_id = c.id
+                             AND EXISTS (
+                                 SELECT 1
+                                 FROM clips cl
+                                 WHERE cl.session_id = s.id
+                                   AND cl.cut_status = 'READY'
+                                   AND cl.vlm_status = 'READY'
+                             )
                            ORDER BY s.started_at DESC, s.id DESC
                            LIMIT 1
                        ) AS latest_session_at
                 FROM channels c
+                WHERE EXISTS (
+                    SELECT 1
+                    FROM clips cl
+                    JOIN sessions s ON s.id = cl.session_id
+                    WHERE s.channel_id = c.id
+                      AND cl.cut_status = 'READY'
+                      AND cl.vlm_status = 'READY'
+                )
             """),
         ).mappings().all()
 
@@ -88,17 +122,29 @@ def list_library_channels(resources: Resources) -> list[LibraryChannelSummary]:
                            FROM clips cl
                            JOIN sessions s ON s.id = cl.session_id
                            WHERE s.channel_id IS NULL
+                             AND cl.cut_status = 'READY'
+                             AND cl.vlm_status = 'READY'
                        ) AS clip_count,
                        (
                            SELECT COUNT(*)
                            FROM clips cl
                            JOIN sessions s ON s.id = cl.session_id
-                           WHERE s.channel_id IS NULL AND cl.review_status = 'APPROVED'
+                           WHERE s.channel_id IS NULL
+                             AND cl.cut_status = 'READY'
+                             AND cl.vlm_status = 'READY'
+                             AND cl.review_status = 'APPROVED'
                        ) AS approved_count,
                        (
                            SELECT s.id
                            FROM sessions s
                            WHERE s.channel_id IS NULL
+                             AND EXISTS (
+                                 SELECT 1
+                                 FROM clips cl
+                                 WHERE cl.session_id = s.id
+                                   AND cl.cut_status = 'READY'
+                                   AND cl.vlm_status = 'READY'
+                             )
                            ORDER BY s.started_at DESC, s.id DESC
                            LIMIT 1
                        ) AS latest_session_id,
@@ -106,11 +152,25 @@ def list_library_channels(resources: Resources) -> list[LibraryChannelSummary]:
                            SELECT s.started_at
                            FROM sessions s
                            WHERE s.channel_id IS NULL
+                             AND EXISTS (
+                                 SELECT 1
+                                 FROM clips cl
+                                 WHERE cl.session_id = s.id
+                                   AND cl.cut_status = 'READY'
+                                   AND cl.vlm_status = 'READY'
+                             )
                            ORDER BY s.started_at DESC, s.id DESC
                            LIMIT 1
                        ) AS latest_session_at
-                FROM sessions
-                WHERE channel_id IS NULL
+                FROM sessions s
+                WHERE s.channel_id IS NULL
+                  AND EXISTS (
+                      SELECT 1
+                      FROM clips cl
+                      WHERE cl.session_id = s.id
+                        AND cl.cut_status = 'READY'
+                        AND cl.vlm_status = 'READY'
+                  )
             """),
         ).mappings().one()
 
@@ -218,11 +278,20 @@ def list_channel_sessions(
                        s.status,
                        s.started_at,
                        s.duration_sec,
-                       (SELECT COUNT(*) FROM clips cl WHERE cl.session_id = s.id) AS clip_count,
                        (
                            SELECT COUNT(*)
                            FROM clips cl
-                           WHERE cl.session_id = s.id AND cl.review_status = 'APPROVED'
+                           WHERE cl.session_id = s.id
+                             AND cl.cut_status = 'READY'
+                             AND cl.vlm_status = 'READY'
+                       ) AS clip_count,
+                       (
+                           SELECT COUNT(*)
+                           FROM clips cl
+                           WHERE cl.session_id = s.id
+                             AND cl.cut_status = 'READY'
+                             AND cl.vlm_status = 'READY'
+                             AND cl.review_status = 'APPROVED'
                        ) AS approved_count,
                        (
                            SELECT rc.clip_id
@@ -246,6 +315,13 @@ def list_channel_sessions(
                        ) AS top_product_name
                 FROM sessions s
                 WHERE {where_clause}
+                  AND EXISTS (
+                      SELECT 1
+                      FROM clips cl
+                      WHERE cl.session_id = s.id
+                        AND cl.cut_status = 'READY'
+                        AND cl.vlm_status = 'READY'
+                  )
                 ORDER BY s.started_at DESC, s.id DESC
                 LIMIT :limit OFFSET :offset
             """),
@@ -292,7 +368,7 @@ def list_library_clips(
 ) -> LibraryClipsPage:
     """Search, filter, sort, and paginate clips across all channels and sessions."""
     dialect = resources.db_engine.dialect.name
-    clauses: list[str] = ["1 = 1"]
+    clauses: list[str] = ["cl.cut_status = 'READY'", "cl.vlm_status = 'READY'"]
     params: dict[str, Any] = {"limit": limit, "offset": offset}
 
     if channel_id is not None:
@@ -404,6 +480,9 @@ def list_library_clips(
                        ORDER BY h.confidence DESC, h.start_sec ASC, h.id ASC
                    ) AS rank
             FROM highlights h
+            JOIN clips cl_rank ON cl_rank.highlight_id = h.id
+            WHERE cl_rank.cut_status = 'READY'
+              AND cl_rank.vlm_status = 'READY'
         )
     """
 
