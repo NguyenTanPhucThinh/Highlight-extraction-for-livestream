@@ -609,10 +609,133 @@ export interface TraceSpanItem {
   error_message: string | null;
 }
 
+export type LineageStepStatus =
+  | 'SUCCEEDED'
+  | 'FAILED'
+  | 'RETRYING'
+  | 'RUNNING'
+  | 'PENDING'
+  | 'SKIPPED'
+  | 'MISSING';
+
+export interface SessionsListQuery {
+  status?: SessionStatus;
+  limit?: number;
+  offset?: number;
+}
+
 export interface SessionTraceResponse {
   session_id: string;
+  has_trace_data: boolean;
   total: number;
   spans: TraceSpanItem[];
+  has_more: boolean;
+  limit: number;
+  offset: number;
+}
+
+export interface SessionTraceStageSummary {
+  stage: string;
+  label: string;
+  service_name: string;
+  total_count: number;
+  succeeded_count: number;
+  failed_count: number;
+  retrying_count: number;
+  skipped_count: number;
+  p50_ms: number;
+  p95_ms: number;
+  avg_ms: number;
+  avg_wait_ms: number;
+}
+
+export interface SessionTraceHighlightSummary {
+  highlight_id: string;
+  clip_id: string | null;
+  source_seed_id: string | null;
+  rank: number;
+  start_sec: number;
+  end_sec: number;
+  duration_sec: number;
+  confidence: number;
+  expansion_mode: ExpansionMode;
+  cut_status: ClipCutStatus | null;
+  vlm_status: ClipVlmStatus | null;
+  product_name: string | null;
+  price_text: string | null;
+  promo_text: string | null;
+  covered_segment_count: number;
+  has_trace_data: boolean;
+  failed_stage_count: number;
+  total_processing_ms: number;
+}
+
+export interface SessionTraceSummaryResponse {
+  session_id: string;
+  has_trace_data: boolean;
+  total_spans: number;
+  stages: SessionTraceStageSummary[];
+  highlights: SessionTraceHighlightSummary[];
+}
+
+export interface HighlightLineageSummary {
+  highlight_id: string;
+  clip_id: string;
+  session_id: string;
+  source_seed_id: string | null;
+  rank: number;
+  start_sec: number;
+  end_sec: number;
+  duration_sec: number;
+  confidence: number;
+  expansion_mode: ExpansionMode;
+  head_version: string;
+  cut_status: ClipCutStatus;
+  vlm_status: ClipVlmStatus;
+  product_name: string | null;
+  price_text: string | null;
+  promo_text: string | null;
+  covered_segment_count: number;
+  covered_segment_indices: number[];
+  seed_frame: number | null;
+  seed_sec: number | null;
+}
+
+export interface HighlightLineageStep {
+  step_number: number;
+  stage: string;
+  label: string;
+  service_name: string;
+  entity_type: TraceEntityType;
+  is_grouped: boolean;
+  status: LineageStepStatus;
+  total_spans: number;
+  succeeded_count: number;
+  failed_count: number;
+  retrying_count: number;
+  skipped_count: number;
+  total_wait_ms: number;
+  total_processing_ms: number;
+  avg_processing_ms: number;
+  p95_processing_ms: number;
+  started_at: string | null;
+  finished_at: string | null;
+  worker_ids: string[];
+  business_context: string;
+  error_message: string | null;
+  spans: TraceSpanItem[];
+  has_more_spans: boolean;
+}
+
+export interface HighlightLineageResponse {
+  session_id: string;
+  clip_id: string;
+  highlight_id: string;
+  has_trace_data: boolean;
+  segment_offset: number;
+  segment_limit: number;
+  highlight_summary: HighlightLineageSummary;
+  steps: HighlightLineageStep[];
 }
 
 export interface OperatorTraceQuery {
@@ -712,6 +835,7 @@ export interface OperatorLogItem {
 export interface OperatorLogsResponse {
   items: OperatorLogItem[];
   total: number;
+  has_more: boolean;
 }
 
 export interface OperatorLogsQuery {
@@ -720,6 +844,7 @@ export interface OperatorLogsQuery {
   session_id?: string;
   q?: string;
   limit?: number;
+  offset?: number;
 }
 
 export interface OperatorRetryRequest {

@@ -7,6 +7,7 @@ import { Badge } from '../../shared/ui/badge';
 import { Button } from '../../shared/ui/button';
 import { Card } from '../../shared/ui/card';
 import { Progress } from '../../shared/ui/progress';
+import { TableRowsSkeleton } from '../../shared/ui/skeleton';
 
 function sessionChannelLabel(session: SessionSummary): string {
   if (session.unique_id) return `@${session.unique_id}`;
@@ -27,6 +28,10 @@ export function SessionQueueTable({
   title = 'Active and recent sessions',
   emptyMessage,
   headerAction,
+  hasMore = false,
+  loadingMore = false,
+  onLoadMore,
+  countLabel,
 }: {
   sessions: SessionSummary[];
   pending: boolean;
@@ -36,6 +41,10 @@ export function SessionQueueTable({
   title?: string;
   emptyMessage?: string;
   headerAction?: React.ReactNode;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
+  countLabel?: string;
 }) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const activeStatuses = new Set(['RECORDING', 'STREAMING']);
@@ -195,14 +204,38 @@ export function SessionQueueTable({
               </tr>
             );
           })}
+          {loadingMore && (
+            <TableRowsSkeleton asTableRows rows={2} columns={6} label="Loading more sessions..." />
+          )}
         </tbody>
       </table>
       {!sessions.length && (
-        <p className="rounded-lg bg-canvas p-5 text-center text-sm text-muted">
-          {pending
-            ? 'Loading sessions...'
-            : emptyMessage ?? 'No sessions yet. Add a watched channel or import an existing video.'}
-        </p>
+        pending ? (
+          <TableRowsSkeleton rows={5} columns={5} label="Loading sessions..." />
+        ) : (
+          <p className="rounded-lg bg-canvas p-5 text-center text-sm text-muted">
+            {emptyMessage ?? 'No sessions yet. Add a watched channel or import an existing video.'}
+          </p>
+        )
+      )}
+      {sessions.length > 0 && (hasMore || countLabel) && (
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-3">
+          <span className="numeric text-xs text-muted">
+            {countLabel ?? `Showing ${sessions.length} sessions`}
+          </span>
+          {hasMore && onLoadMore && (
+            <Button
+              type="button"
+              variant="outline"
+              data-testid="load-more-sessions"
+              disabled={loadingMore}
+              onClick={onLoadMore}
+              className="min-h-11"
+            >
+              {loadingMore ? 'Loading more...' : 'Load more'}
+            </Button>
+          )}
+        </div>
       )}
     </Card>
   );

@@ -13,11 +13,17 @@ import {
   type LibraryFilterState,
 } from './CrossLibraryFilterBar';
 
+const LIBRARY_SESSIONS_BATCH = 20;
+const LIBRARY_CLIPS_BATCH = 24;
+
 export function useLibraryExplorer() {
   const [channels, setChannels] = useState<LibraryChannelSummary[]>([]);
   const [sessions, setSessions] = useState<LibrarySessionSummary[]>([]);
+  const [hasMoreSessions, setHasMoreSessions] = useState(false);
+  const [loadingMoreSessions, setLoadingMoreSessions] = useState(false);
   const [clips, setClips] = useState<LibraryClipItem[]>([]);
   const [totalClips, setTotalClips] = useState(0);
+  const [loadingMoreClips, setLoadingMoreClips] = useState(false);
 
   const [selectedChannel, setSelectedChannel] = useState<LibraryChannelSummary | null>(null);
   const [selectedSession, setSelectedSession] = useState<LibrarySessionSummary | null>(null);
@@ -59,10 +65,15 @@ export function useLibraryExplorer() {
     const controller = new AbortController();
     setPendingSessions(true);
     api
-      .getLibraryChannelSessions(selectedChannel.channel_id, { limit: 100 }, controller.signal)
+      .getLibraryChannelSessions(
+        selectedChannel.channel_id,
+        { limit: LIBRARY_SESSIONS_BATCH + 1, offset: 0 },
+        controller.signal,
+      )
       .then(result => {
         if (!controller.signal.aborted) {
-          setSessions(result);
+          setHasMoreSessions(result.length > LIBRARY_SESSIONS_BATCH);
+          setSessions(result.slice(0, LIBRARY_SESSIONS_BATCH));
           setError('');
         }
       })
@@ -85,7 +96,7 @@ export function useLibraryExplorer() {
       selectedSession?.session_id ?? null,
     );
     api
-      .searchLibraryClips(query, controller.signal)
+      .searchLibraryClips({ ...query, limit: LIBRARY_CLIPS_BATCH, offset: 0 }, controller.signal)
       .then(page => {
         if (!controller.signal.aborted) {
           setClips(page.items);
@@ -101,6 +112,55 @@ export function useLibraryExplorer() {
       });
     return () => controller.abort();
   }, [filters, selectedChannel, selectedSession, filterActive]);
+
+  const loadMoreSessions = useCallback(async () => {
+    if (!selectedChannel || loadingMoreSessions || !hasMoreSessions) return;
+    setLoadingMoreSessions(true);
+    setError('');
+    try {
+      const result = await api.getLibraryChannelSessions(selectedChannel.channel_id, {
+        limit: LIBRARY_SESSIONS_BATCH + 1,
+        offset: sessions.length,
+      });
+      setHasMoreSessions(result.length > LIBRARY_SESSIONS_BATCH);
+      const batch = result.slice(0, LIBRARY_SESSIONS_BATCH);
+      setSessions(current => {
+        const seen = new Set(current.map(s => s.session_id));
+        return [...current, ...batch.filter(s => !seen.has(s.session_id))];
+      });
+    } catch (reason) {
+      setError(errorMessage(reason));
+    } finally {
+      setLoadingMoreSessions(false);
+    }
+  }, [hasMoreSessions, loadingMoreSessions, selectedChannel, sessions.length]);
+
+  const loadMoreClips = useCallback(async () => {
+    if ((!selectedSession && !filterActive) || loadingMoreClips || clips.length >= totalClips) return;
+    setLoadingMoreClips(true);
+    setError('');
+    try {
+      const query = filtersToQuery(
+        filters,
+        selectedChannel?.channel_id ?? null,
+        selectedSession?.session_id ?? null,
+      );
+      const page = await api.searchLibraryClips({
+        ...query,
+        limit: LIBRARY_CLIPS_BATCH,
+        offset: clips.length,
+      });
+      setClips(current => {
+        const seen = new Set(current.map(c => c.clip_id));
+        return [...current, ...page.items.filter(c => !seen.has(c.clip_id))];
+      });
+      setTotalClips(page.total);
+    } catch (reason) {
+      setError(errorMessage(reason));
+    } finally {
+      setLoadingMoreClips(false);
+    }
+  }, [clips.length, filterActive, filters, loadingMoreClips, selectedChannel, selectedSession, totalClips]);
 
   const toggleSelectClip = useCallback((clipId: string) => {
     setSelectedClipIds(current =>
@@ -150,8 +210,14 @@ export function useLibraryExplorer() {
   return {
     channels,
     sessions,
+    hasMoreSessions,
+    loadingMoreSessions,
+    loadMoreSessions,
     clips,
     totalClips,
+    hasMoreClips: clips.length < totalClips,
+    loadingMoreClips,
+    loadMoreClips,
     selectedChannel,
     setSelectedChannel,
     selectedSession,

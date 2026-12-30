@@ -8,6 +8,7 @@ import { SessionQueueTable } from './SessionQueueTable';
 
 type StatusFilter = 'all' | 'active' | 'ready' | 'failed';
 type SourceFilter = 'all' | 'live' | 'replay';
+const SESSIONS_BATCH_SIZE = 20;
 
 export function SessionsListPage({
   sessionRefreshVersion = 0,
@@ -18,6 +19,8 @@ export function SessionsListPage({
 }) {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [pending, setPending] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
   const [error, setError] = useState('');
   const [busySessionId, setBusySessionId] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -26,14 +29,17 @@ export function SessionsListPage({
   const [localRev, setLocalRev] = useState(0);
 
   const bump = useCallback(() => setLocalRev(v => v + 1), []);
+  const serverStatus = statusFilter === 'failed' ? 'FAILED' : undefined;
 
   useEffect(() => {
     const controller = new AbortController();
+    setPending(true);
     api
-      .sessions(controller.signal)
+      .sessions({ status: serverStatus, limit: SESSIONS_BATCH_SIZE + 1, offset: 0 }, controller.signal)
       .then(rows => {
         if (!controller.signal.aborted) {
-          setSessions(rows);
+          setHasMore(rows.length > SESSIONS_BATCH_SIZE);
+          setSessions(rows.slice(0, SESSIONS_BATCH_SIZE));
           setError('');
         }
       })
@@ -44,7 +50,30 @@ export function SessionsListPage({
         if (!controller.signal.aborted) setPending(false);
       });
     return () => controller.abort();
-  }, [sessionRefreshVersion, localRev]);
+  }, [serverStatus, sessionRefreshVersion, localRev]);
+
+  async function handleLoadMore() {
+    if (loadingMore || !hasMore) return;
+    setLoadingMore(true);
+    setError('');
+    try {
+      const rows = await api.sessions({
+        status: serverStatus,
+        limit: SESSIONS_BATCH_SIZE + 1,
+        offset: sessions.length,
+      });
+      setHasMore(rows.length > SESSIONS_BATCH_SIZE);
+      const batch = rows.slice(0, SESSIONS_BATCH_SIZE);
+      setSessions(current => {
+        const seen = new Set(current.map(item => item.session_id));
+        return [...current, ...batch.filter(item => !seen.has(item.session_id))];
+      });
+    } catch (reason) {
+      setError(errorMessage(reason));
+    } finally {
+      setLoadingMore(false);
+    }
+  }
 
   async function handleStop(session: SessionSummary) {
     setBusySessionId(session.session_id);
@@ -171,6 +200,10 @@ export function SessionsListPage({
         sessions={filtered}
         pending={pending}
         busySessionId={busySessionId}
+        hasMore={hasMore}
+        loadingMore={loadingMore}
+        countLabel={`Showing ${filtered.length} sessions`}
+        onLoadMore={() => void handleLoadMore()}
         onStop={session => void handleStop(session)}
         onDelete={session => void handleDelete(session)}
         emptyMessage="No sessions match the selected filters."

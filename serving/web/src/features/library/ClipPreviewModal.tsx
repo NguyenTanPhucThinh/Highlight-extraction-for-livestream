@@ -107,7 +107,7 @@ export function ClipPreviewModal({
             <Button asChild variant="outline">
               <Link
                 data-testid="clip-inspect-trace-link"
-                to={`/operator/sessions/${clip.session_id}/trace?entity_id=${encodeURIComponent(clip.clip_id)}&entity_type=clip`}
+                to={`/operator/sessions/${clip.session_id}/trace?view=highlight&clip_id=${encodeURIComponent(clip.clip_id)}`}
                 onClick={onClose}
               >
                 Inspect in Operator Trace

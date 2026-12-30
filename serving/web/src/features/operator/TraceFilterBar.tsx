@@ -30,6 +30,7 @@ export function TraceFilterBar({
   onOnlySlowOrFailedChange,
   onQueryTextChange,
   onRefresh,
+  showSessionSelect = true,
 }: {
   sessions: SessionSummary[];
   activeSessionId: string;
@@ -47,28 +48,31 @@ export function TraceFilterBar({
   onOnlySlowOrFailedChange: (checked: boolean) => void;
   onQueryTextChange: (value: string) => void;
   onRefresh: () => void;
+  showSessionSelect?: boolean;
 }) {
   return (
     <Card className="grid gap-3 md:grid-cols-2 lg:grid-cols-4">
-      <label className="grid min-w-0 gap-1 text-xs font-medium text-muted">
-        Session
-        <select
-          className="field min-w-0"
-          aria-label="Session"
-          value={activeSessionId}
-          onChange={e => onSessionSelect(e.target.value)}
-        >
-          {!activeSessionId && <option value="">Select a session...</option>}
-          {activeSessionId && !sessions.some(s => s.session_id === activeSessionId) && (
-            <option value={activeSessionId}>{activeSessionId}</option>
-          )}
-          {sessions.map(s => (
-            <option key={s.session_id} value={s.session_id}>
-              {s.unique_id ? `@${s.unique_id}` : s.room_title || 'Session'} ({s.session_id.slice(0, 8)})
-            </option>
-          ))}
-        </select>
-      </label>
+      {showSessionSelect && (
+        <label className="grid min-w-0 gap-1 text-xs font-medium text-muted">
+          Session
+          <select
+            className="field min-w-0"
+            aria-label="Session"
+            value={activeSessionId}
+            onChange={e => onSessionSelect(e.target.value)}
+          >
+            {!activeSessionId && <option value="">Select a session...</option>}
+            {activeSessionId && !sessions.some(s => s.session_id === activeSessionId) && (
+              <option value={activeSessionId}>{activeSessionId}</option>
+            )}
+            {sessions.map(s => (
+              <option key={s.session_id} value={s.session_id}>
+                {s.unique_id ? `@${s.unique_id}` : s.room_title || 'Session'} ({s.session_id.slice(0, 8)})
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
 
       <label className="grid min-w-0 gap-1 text-xs font-medium text-muted">
         Entity Type
@@ -158,12 +162,14 @@ export function TraceFilterBar({
         Errors & Slow Only
       </label>
 
-      <div className="flex items-end">
-        <Button type="button" variant="outline" className="w-full" onClick={onRefresh}>
-          <RefreshCw size={15} aria-hidden="true" />
-          Refresh
-        </Button>
-      </div>
+      {showSessionSelect && (
+        <div className="flex items-end">
+          <Button type="button" variant="outline" className="w-full" onClick={onRefresh}>
+            <RefreshCw size={15} aria-hidden="true" />
+            Refresh
+          </Button>
+        </div>
+      )}
     </Card>
   );
 }

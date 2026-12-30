@@ -5,6 +5,7 @@ import type { OperatorKafkaResponse } from '../../shared/api/types';
 import { dateLabel } from '../../shared/lib/format';
 import { Button } from '../../shared/ui/button';
 import { Card } from '../../shared/ui/card';
+import { TableRowsSkeleton } from '../../shared/ui/skeleton';
 import { DlqPreviewPanel } from './DlqPreviewPanel';
 import { KafkaTopicLagTable } from './KafkaTopicLagTable';
 import { OperatorStreamControl } from './OperatorStreamControl';
@@ -99,9 +100,7 @@ export function KafkaBrokersPage() {
       )}
 
       {loading && !kafka ? (
-        <p role="status" className="text-sm text-muted">
-          Probing Kafka brokers and topics...
-        </p>
+        <TableRowsSkeleton rows={7} columns={4} label="Loading Kafka brokers and topics..." />
       ) : kafka ? (
         <>
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">

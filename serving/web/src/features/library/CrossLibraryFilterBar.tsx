@@ -64,7 +64,7 @@ export function filtersToQuery(
     highlight_type: filters.highlight_type || undefined,
     min_confidence: filters.min_confidence ? Number(filters.min_confidence) : undefined,
     sort: filters.sort,
-    limit: 60,
+    limit: 24,
   };
 }
 

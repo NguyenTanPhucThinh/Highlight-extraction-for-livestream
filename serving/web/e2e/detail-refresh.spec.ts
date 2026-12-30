@@ -394,7 +394,7 @@ test('Phase 5 session detail shows stage progress, separated cards, evidence see
   );
   await expect(page.getByTestId('clip-inspect-trace-link')).toHaveAttribute(
     'href',
-    `/operator/sessions/${sessionDetail.session_id}/trace?entity_id=${enrichedDetail.highlights[0].clip!.clip_id}&entity_type=clip`,
+    `/operator/sessions/${sessionDetail.session_id}/trace?view=highlight&clip_id=${enrichedDetail.highlights[0].clip!.clip_id}`,
   );
 
   // Separated Product vs Why This Highlight + Evidence seek + Uncertainties

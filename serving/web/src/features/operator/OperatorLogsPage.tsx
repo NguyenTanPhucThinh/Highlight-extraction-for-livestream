@@ -1,16 +1,18 @@
-import { ExternalLink, RotateCcw } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
 import { api, errorMessage } from '../../shared/api/client';
 import type { OperatorLogItem, OperatorLogLevel } from '../../shared/api/types';
 import { dateLabel } from '../../shared/lib/format';
-import { Badge } from '../../shared/ui/badge';
 import { Button } from '../../shared/ui/button';
 import { Card } from '../../shared/ui/card';
+import { Skeleton, TableRowsSkeleton } from '../../shared/ui/skeleton';
 import { OperatorLogFilterBar } from './OperatorLogFilterBar';
+import { OperatorLogRow } from './OperatorLogRow';
 import { OperatorStreamControl } from './OperatorStreamControl';
 import { resolveLogRetryTarget } from './operatorUtils';
 import { useOperatorStream } from './useOperatorStream';
+
+const LOGS_BATCH_SIZE = 30;
 
 export function OperatorLogsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -21,7 +23,9 @@ export function OperatorLogsPage() {
 
   const [items, setItems] = useState<OperatorLogItem[]>([]);
   const [total, setTotal] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
   const [retryFeedback, setRetryFeedback] = useState<Record<string, string>>({});
   const [retryingId, setRetryingId] = useState<string | null>(null);
@@ -38,7 +42,8 @@ export function OperatorLogsPage() {
             service: service || undefined,
             session_id: sessionId.trim() || undefined,
             q: queryText.trim() || undefined,
-            limit: 100,
+            limit: LOGS_BATCH_SIZE,
+            offset: 0,
           },
           signal,
         )
@@ -46,6 +51,7 @@ export function OperatorLogsPage() {
           if (signal?.aborted) return;
           setItems(res.items);
           setTotal(res.total);
+          setHasMore(res.has_more);
           setLoading(false);
         })
         .catch(err => {
@@ -62,6 +68,32 @@ export function OperatorLogsPage() {
     loadLogs(controller.signal);
     return () => controller.abort();
   }, [loadLogs, revision]);
+
+  async function handleLoadMore() {
+    if (loadingMore || !hasMore) return;
+    setLoadingMore(true);
+    setError('');
+    try {
+      const res = await api.getOperatorLogs({
+        level: (level || undefined) as OperatorLogLevel | undefined,
+        service: service || undefined,
+        session_id: sessionId.trim() || undefined,
+        q: queryText.trim() || undefined,
+        limit: LOGS_BATCH_SIZE,
+        offset: items.length,
+      });
+      setItems(current => {
+        const seen = new Set(current.map(row => row.id));
+        return [...current, ...res.items.filter(row => !seen.has(row.id))];
+      });
+      setTotal(res.total);
+      setHasMore(res.has_more);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setLoadingMore(false);
+    }
+  }
 
   function updateParam(key: string, value: string) {
     const next = new URLSearchParams(searchParams);
@@ -138,22 +170,10 @@ export function OperatorLogsPage() {
         service={service}
         sessionId={sessionId}
         queryText={queryText}
-        onLevelChange={val => {
-          setLevel(val);
-          updateParam('level', val);
-        }}
-        onServiceChange={val => {
-          setService(val);
-          updateParam('service', val);
-        }}
-        onSessionIdChange={val => {
-          setSessionId(val);
-          updateParam('session_id', val);
-        }}
-        onQueryTextChange={val => {
-          setQueryText(val);
-          updateParam('q', val);
-        }}
+        onLevelChange={val => { setLevel(val); updateParam('level', val); }}
+        onServiceChange={val => { setService(val); updateParam('service', val); }}
+        onSessionIdChange={val => { setSessionId(val); updateParam('session_id', val); }}
+        onQueryTextChange={val => { setQueryText(val); updateParam('q', val); }}
         onRefresh={() => setRevision(v => v + 1)}
       />
 
@@ -166,92 +186,51 @@ export function OperatorLogsPage() {
       <Card className="space-y-3">
         <div className="surface-heading">
           <h2>Recent Pipeline Events</h2>
-          <span className="numeric text-xs text-muted">{total} matching event(s)</span>
+          <span className="numeric text-xs text-muted">
+            Showing {items.length} of {total} events
+          </span>
         </div>
 
         {loading && items.length === 0 ? (
-          <p role="status" className="text-sm text-muted">
-            Loading pipeline logs...
-          </p>
+          <TableRowsSkeleton rows={6} columns={3} label="Loading pipeline logs..." />
         ) : items.length === 0 ? (
           <p className="text-sm text-muted">No pipeline logs match the current filters.</p>
         ) : (
-          <div className="divide-y divide-line">
-            {items.map(item => {
-              const retryTarget = resolveLogRetryTarget(item);
-              const feedback = retryFeedback[item.id];
-              return (
-                <div
+          <>
+            <div className="divide-y divide-line">
+              {items.map(item => (
+                <OperatorLogRow
                   key={item.id}
-                  data-testid="operator-log-row"
-                  className="flex flex-col gap-2 py-3 sm:flex-row sm:items-start sm:justify-between"
-                >
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <Badge status={item.level} />
-                      <span className="font-mono font-semibold text-ink">{item.service}</span>
-                      {item.stage && (
-                        <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-muted">
-                          {item.stage}
-                        </span>
-                      )}
-                      {item.status && <Badge status={item.status as 'FAILED'} />}
-                      <time className="numeric text-muted" dateTime={item.timestamp}>
-                        {dateLabel(item.timestamp)}
-                      </time>
-                    </div>
+                  item={item}
+                  feedback={retryFeedback[item.id]}
+                  retrying={retryingId === item.id}
+                  onRetry={row => void handleRetry(row)}
+                />
+              ))}
 
-                    <p className="text-sm text-ink [overflow-wrap:anywhere]">{item.message}</p>
-
-                    {feedback && (
-                      <p role="status" className="text-xs font-medium text-operator">
-                        {feedback}
-                      </p>
-                    )}
-                  </div>
-
-                  <div className="flex shrink-0 flex-wrap items-center gap-2">
-                    {item.session_id && (
-                      <>
-                        <Button asChild variant="outline">
-                          <Link
-                            to={`/operator/sessions/${item.session_id}/trace${
-                              item.entity_id
-                                ? `?entity_id=${encodeURIComponent(item.entity_id)}${
-                                    item.entity_type ? `&entity_type=${encodeURIComponent(item.entity_type)}` : ''
-                                  }`
-                                : ''
-                            }`}
-                          >
-                            Trace
-                            <ExternalLink size={13} aria-hidden="true" />
-                          </Link>
-                        </Button>
-                        <Button asChild variant="outline">
-                          <Link to={`/sessions/${item.session_id}`}>
-                            Session
-                            <ExternalLink size={13} aria-hidden="true" />
-                          </Link>
-                        </Button>
-                      </>
-                    )}
-                    {retryTarget && (
-                      <Button
-                        type="button"
-                        variant="outline"
-                        data-testid="operator-retry-btn"
-                        disabled={retryingId === item.id}
-                        onClick={() => void handleRetry(item)}
-                      >
-                        <RotateCcw size={14} aria-hidden="true" />
-                        {retryingId === item.id ? 'Retrying...' : 'Retry'}
-                      </Button>
-                    )}
-                  </div>
+              {loadingMore && (
+                <div role="status" aria-label="Loading more pipeline logs..." className="space-y-2 py-3">
+                  <Skeleton className="h-12 w-full" />
+                  <Skeleton className="h-12 w-full" />
                 </div>
-              );
-            })}
-          </div>
+              )}
+            </div>
+
+            {hasMore && (
+              <div className="flex justify-end border-t border-line pt-3">
+                <Button
+                  type="button"
+                  variant="outline"
+                  data-testid="load-more-logs"
+                  disabled={loadingMore}
+                  onClick={() => void handleLoadMore()}
+                  className="min-h-11"
+                >
+                  {loadingMore ? 'Loading more...' : 'Load more'}
+                </Button>
+              </div>
+            )}
+          </>
         )}
       </Card>
     </div>

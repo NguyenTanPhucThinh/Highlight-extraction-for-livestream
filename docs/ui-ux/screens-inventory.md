@@ -25,7 +25,7 @@ The application uses a persistent left navigation sidebar split into two clearly
    - Logs & Alerts (`/operator/logs`)
 
 Bidirectional deep links connect both worlds:
-- From any session or clip in User views, an **Inspect in Operator Trace** link opens `/operator/sessions/:sessionId/trace?entity_id=<clip_id>` when Operator Mode is active.
+- From any session or clip in User views, an **Inspect in Operator Trace** link opens `/operator/sessions/:sessionId/trace?view=highlight&clip_id=<clip_id>` when Operator Mode is active (with legacy `?entity_type=clip&entity_id=<clip_id>` support preserved).
 - From any Operator trace, log alert, or DAG node, clicking a `session_id` opens `/sessions/:sessionId` to inspect the underlying media and extracted shorts.
 
 ---
@@ -50,7 +50,7 @@ Bidirectional deep links connect both worlds:
 | :--- | :--- | :--- | :--- |
 | `/operator` | **Operator Overview** | Single-glance infrastructure health: active workers, Kafka consumer lag summary, DLQ alert count, recent failures, and direct `REPLAY_DATA_DIR` fixture replay launcher for dev/SE363 demos | `OperatorKpiGrid`, `ActiveAlertBanner`, `DevReplayLauncherCard`, `LiveOperatorStreamToggle` |
 | `/operator/dataflow` | **Data Flow DAG** | Interactive pipeline DAG (`collector -> stt -> encoder -> spark_p1 -> spark_p2 -> cutter -> vlm_worker`) showing per-node in/out counts, queue depth, error/retry counts, `p50`/`p95` latencies, and loaded model versions | `PipelineDagCanvas`, `DagStageDetailDrawer`, `SessionScopeSelector` |
-| `/operator/trace` & `/operator/sessions/:sessionId/trace` | **Session Trace Waterfall** | Inspect per-entity (`segment`, `seed`, `clip`, `session`) timeline spans from `pipeline_trace_events`, distinguishing `wait_ms` vs `processing_ms`, retry badges, and stage failure reasons | `TraceFilterBar`, `TraceWaterfallTimeline`, `TraceSpanInspector` |
+| `/operator/trace` & `/operator/sessions/:sessionId/trace` | **Session Trace Waterfall** | Inspect the 2-level trace experience (`SessionFunnelBar` 7-stage funnel, `Highlights` causal 7-step lineage waterfall with expandable grouped segment steps, `By Stage` lazy accordions, `All Spans` paginated waterfall, Hybrid Business + Technical Inspector, and honest missing-trace state when `has_trace_data` is false) | `SessionFunnelBar`, `HighlightLineagePanel`, `StageAccordionPanel`, `TraceFilterBar`, `TraceWaterfallTimeline`, `TraceSpanInspector` |
 | `/operator/kafka` | **Brokers & Queues** | Multi-topic diagnostics across all 7 v2 Kafka topics (`livestream.media.segments` through `livestream.pipeline.dlq`), partition offsets, consumer group lag, Spark checkpoint lag attribution, and DLQ inspection | `KafkaTopicLagTable`, `SparkCheckpointAttributionCard`, `DlqCountSummary` |
 | `/operator/services` | **Services & Models** | Per-service readiness, version, loaded model metadata (`encoder`, `model2`, `expansion`, `vlm_worker`), worker counts, uptime/restarts, and last error | `ServiceInventoryGrid`, `LoadedModelVersionsTable` |
 | `/operator/telemetry` (`/telemetry`) | **System Telemetry** | SE363 10-stage `p50`/`p95` latency charts, `live_min_per_wall_min` throughput comparison (`served_ai` vs `embedded_ai`), and window controls | `LatencyPercentileChart`, `ThroughputBarChart`, `KafkaLagGauge`, `DeploymentModeBreakdown` |

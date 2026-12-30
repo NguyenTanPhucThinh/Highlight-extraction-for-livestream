@@ -7,6 +7,7 @@ import { formatSkipReason } from '../../shared/lib/format';
 import { Badge } from '../../shared/ui/badge';
 import { Button } from '../../shared/ui/button';
 import { Card } from '../../shared/ui/card';
+import { CardGridSkeleton, TableRowsSkeleton } from '../../shared/ui/skeleton';
 import { LatestShortsStrip } from './LatestShortsStrip';
 import { PipelineSummaryStrip } from './PipelineSummaryStrip';
 import { SessionQueueTable } from './SessionQueueTable';
@@ -191,11 +192,15 @@ export function WorkspacePage({
               );
             })}
           </div>
+        ) : pendingChannels ? (
+          <CardGridSkeleton
+            cards={3}
+            columnsClassName="sm:grid-cols-2 lg:grid-cols-3"
+            label="Loading live channels..."
+          />
         ) : (
           <p className="rounded-lg bg-canvas p-4 text-sm text-muted">
-            {pendingChannels
-              ? 'Checking watched channels...'
-              : 'All watched channels are currently offline. Captures start automatically as soon as a channel goes live.'}
+            All watched channels are currently offline. Captures start automatically as soon as a channel goes live.
           </p>
         )}
       </Card>
@@ -237,6 +242,8 @@ export function WorkspacePage({
                 );
               })}
             </ul>
+          ) : pendingChannels ? (
+            <TableRowsSkeleton rows={3} columns={2} label="Loading watched channels..." />
           ) : (
             <p className="rounded-lg bg-canvas p-4 text-sm text-muted">
               No watched channels yet. Add a TikTok channel to begin monitoring.

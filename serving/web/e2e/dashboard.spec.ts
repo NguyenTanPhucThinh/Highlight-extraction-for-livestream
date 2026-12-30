@@ -143,7 +143,7 @@ test('sidebar navigation, Operator Mode persistence, Live Overview, Channels, Se
     await route.fulfill({ json: collectorCap });
   });
 
-  await page.route('**/api/v1/sessions', route => route.fulfill({ json: sessionRows }));
+  await page.route(/\/api\/v1\/sessions(\?.*)?$/, route => route.fulfill({ json: sessionRows }));
   await page.route(`**/api/v1/sessions/${sessionId}`, route => route.fulfill({ json: sessionDetail }));
   await page.route(`**/api/v1/sessions/${sessionId}/progress`, route => route.fulfill({ json: sessionProgress }));
   await page.route(`**/api/v1/sessions/${uploadedSessionId}`, route =>
@@ -300,24 +300,39 @@ test('sidebar navigation, Operator Mode persistence, Live Overview, Channels, Se
   await captureScreenshot(page, 'shell-desktop-scrolled.png', { fullPage: false });
   await page.evaluate(() => window.scrollTo(0, 0));
 
-  await sidebar.getByRole('button', { name: 'Collapse sidebar' }).click();
+  const liveOverviewLink = sidebar.getByRole('link', { name: 'Live Overview' });
+  const expandedNavY = (await liveOverviewLink.boundingBox())?.y ?? 0;
+
+  await sidebar.getByTestId('sidebar-collapse-toggle').click();
   await expect(sidebar).toBeVisible();
-  const expandButton = sidebar.getByRole('button', { name: 'Expand sidebar' });
+  const expandButton = sidebar.getByTestId('sidebar-collapse-toggle');
+  await expect(expandButton).toHaveAccessibleName('Expand sidebar');
   await expect(expandButton).toBeVisible();
   await expect.poll(async () => (await sidebar.boundingBox())?.width ?? 0).toBeLessThanOrEqual(78);
+  const collapsedNavY = (await liveOverviewLink.boundingBox())?.y ?? 0;
+  expect(Math.abs(collapsedNavY - expandedNavY), 'Live Overview nav Y shift <= 2px').toBeLessThanOrEqual(2);
   const collapsedAsideBox = await sidebar.boundingBox();
+  const brandBarBox = await sidebar.getByTestId('sidebar-brand-bar').boundingBox();
   const brandLinkBox = await sidebar.getByTestId('sidebar-brand-link').boundingBox();
+  const navBox = await sidebar.getByRole('navigation', { name: 'Main navigation' }).boundingBox();
   const expandButtonBox = await expandButton.boundingBox();
+  const statusFooterBox = await statusFooter.boundingBox();
   expect(collapsedAsideBox).not.toBeNull();
+  expect(brandBarBox).not.toBeNull();
   expect(brandLinkBox).not.toBeNull();
+  expect(navBox).not.toBeNull();
   expect(expandButtonBox).not.toBeNull();
+  expect(statusFooterBox).not.toBeNull();
+  expect(brandBarBox!.height).toBe(64);
   expect(collapsedAsideBox!.width).toBeGreaterThanOrEqual(74);
-  expect(collapsedAsideBox!.width).toBeLessThanOrEqual(78);
+  expect(collapsedAsideBox!.width).toBeLessThanOrEqual(76);
   expect(expandButtonBox!.x).toBeGreaterThanOrEqual(collapsedAsideBox!.x);
   expect(expandButtonBox!.x + expandButtonBox!.width).toBeLessThanOrEqual(
     collapsedAsideBox!.x + collapsedAsideBox!.width,
   );
+  expect(navBox!.y + navBox!.height).toBeLessThanOrEqual(expandButtonBox!.y + 1);
   expect(brandLinkBox!.y + brandLinkBox!.height).toBeLessThanOrEqual(expandButtonBox!.y);
+  expect(expandButtonBox!.y + expandButtonBox!.height).toBeLessThanOrEqual(statusFooterBox!.y + 2);
   await expect(statusFooter).toHaveAttribute('role', 'status');
   await expect(statusFooter.locator('[title][aria-label]')).toHaveCount(2);
   for (const controlLocator of [
@@ -330,7 +345,7 @@ test('sidebar navigation, Operator Mode persistence, Live Overview, Channels, Se
     expect(box!.x).toBeGreaterThanOrEqual(collapsedAsideBox!.x);
     expect(box!.x + box!.width).toBeLessThanOrEqual(collapsedAsideBox!.x + collapsedAsideBox!.width);
   }
-  await captureScreenshot(page, 'shell-desktop-collapsed.png');
+  await captureScreenshot(page, 'sidebar-collapsed-bottom-toggle.png', { fullPage: false });
 
   await expandButton.click();
   await expect.poll(async () => (await sidebar.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(250);
@@ -467,4 +482,61 @@ test('sidebar navigation, Operator Mode persistence, Live Overview, Channels, Se
   await drawer.getByRole('button', { name: 'Start Upload' }).click();
   await expect(page).toHaveURL(new RegExp(`/sessions/${uploadedSessionId}$`));
   expect(errors).toEqual([]);
+});
+
+test('delayed /sessions responses render role=status skeletons and Load more pagination appends items cleanly', async ({
+  page,
+}) => {
+  const allSessions = Array.from({ length: 21 }, (_, idx) => ({
+    ...sessionDetail,
+    session_id: `00000000-0000-4000-8000-${String(idx + 1).padStart(12, '0')}`,
+    room_title: `Paginated Session #${idx + 1}`,
+    unique_id: `shop_${idx + 1}`,
+  }));
+
+  let releaseInitial!: () => void;
+  const initialGate = new Promise<void>(resolve => {
+    releaseInitial = resolve;
+  });
+  let releaseNextPage!: () => void;
+  const nextPageGate = new Promise<void>(resolve => {
+    releaseNextPage = resolve;
+  });
+
+  await page.route('**/api/v1/health', route => route.fulfill({ json: health }));
+  await page.route('**/api/v1/sessions/stream', route => route.fulfill({ status: 204 }));
+  await page.route(/\/api\/v1\/sessions(\?.*)?$/, async route => {
+    const url = new URL(route.request().url());
+    const offset = Number(url.searchParams.get('offset') || '0');
+    const limit = Number(url.searchParams.get('limit') || '21');
+    if (offset === 0) {
+      await initialGate;
+      await route.fulfill({ json: allSessions.slice(0, limit) });
+      return;
+    }
+    await nextPageGate;
+    await route.fulfill({ json: allSessions.slice(offset, offset + limit) });
+  });
+
+  await page.goto('/sessions');
+  const skeleton = page.getByRole('status', { name: /Loading sessions/i });
+  await expect(skeleton).toBeVisible();
+  await expect(page.getByText('Loading...')).toHaveCount(0);
+
+  releaseInitial();
+  await expect(page.getByText('Showing 20 sessions')).toBeVisible();
+  await expect(page.getByTestId('session-queue-table').locator('tbody tr')).toHaveCount(20);
+
+  const loadMoreBtn = page.getByTestId('load-more-sessions');
+  await expect(loadMoreBtn).toBeVisible();
+  await loadMoreBtn.click();
+
+  await expect(page.getByRole('status', { name: /Loading more sessions/i })).toBeVisible();
+  releaseNextPage();
+
+  await expect(page.getByText('Showing 21 sessions')).toBeVisible();
+  await expect(page.getByTestId('session-queue-table').locator('tbody tr')).toHaveCount(21);
+  await expect(page.getByText('@shop_21')).toBeVisible();
+  await expect(loadMoreBtn).toHaveCount(0);
+  await verifyLayout(page);
 });

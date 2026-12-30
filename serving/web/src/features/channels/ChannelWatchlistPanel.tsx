@@ -10,6 +10,7 @@ import { formatSkipReason } from '../../shared/lib/format';
 import { Badge } from '../../shared/ui/badge';
 import { Button } from '../../shared/ui/button';
 import { Card } from '../../shared/ui/card';
+import { TableRowsSkeleton } from '../../shared/ui/skeleton';
 import { AddChannelForm } from './AddChannelForm';
 
 export function ChannelWatchlistPanel({
@@ -241,13 +242,13 @@ export function ChannelWatchlistPanel({
             );
           })}
         </ul>
+      ) : pending ? (
+        <TableRowsSkeleton rows={4} columns={3} label="Loading watchlist..." />
       ) : (
         <p className="rounded-lg bg-canvas p-4 text-center text-sm text-muted">
-          {pending
-            ? 'Loading watchlist...'
-            : channels.length
-              ? 'No channels match the selected group or priority filter.'
-              : 'No watched channels yet. Add a TikTok @handle above.'}
+          {channels.length
+            ? 'No channels match the selected group or priority filter.'
+            : 'No watched channels yet. Add a TikTok @handle above.'}
         </p>
       )}
     </Card>

@@ -6,6 +6,7 @@ import { dateLabel } from '../../shared/lib/format';
 import { Badge } from '../../shared/ui/badge';
 import { Button } from '../../shared/ui/button';
 import { Card } from '../../shared/ui/card';
+import { CardGridSkeleton } from '../../shared/ui/skeleton';
 import { formatMs, formatSafeValue } from './operatorUtils';
 
 export function ServicesModelsPage() {
@@ -110,9 +111,11 @@ export function ServicesModelsPage() {
       )}
 
       {loading && !servicesData ? (
-        <p role="status" className="text-sm text-muted">
-          Loading service inventory...
-        </p>
+        <CardGridSkeleton
+          cards={7}
+          columnsClassName="md:grid-cols-2 xl:grid-cols-3"
+          label="Loading service inventory..."
+        />
       ) : (
         <>
           <section className="space-y-3" aria-label="Runtime services">

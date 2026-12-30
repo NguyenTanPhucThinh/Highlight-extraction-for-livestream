@@ -1,9 +1,87 @@
 import type {
   DlqPreviewItem,
+  HighlightLineageResponse,
   OperatorLogItem,
   OperatorRetryRequest,
   TraceSpanItem,
 } from '../../shared/api/types';
+
+export type TraceViewTab = 'highlight' | 'stage' | 'all';
+
+export interface TraceUrlState {
+  view: TraceViewTab;
+  clipId: string | null;
+  stage: string;
+  entityType: string;
+  entityId: string;
+  status: string;
+  onlySlowOrFailed: boolean;
+  queryText: string;
+}
+
+export function resolveTraceUrlState(searchParams: URLSearchParams): TraceUrlState {
+  const viewParam = searchParams.get('view');
+  const clipIdParam = searchParams.get('clip_id');
+  const entityType = searchParams.get('entity_type') ?? '';
+  const entityId = searchParams.get('entity_id') ?? '';
+  const stage = searchParams.get('stage') ?? '';
+  const status = searchParams.get('status') ?? '';
+  const onlySlowOrFailed = searchParams.get('only_slow_or_failed') === 'true';
+  const queryText = searchParams.get('q') ?? '';
+
+  let view: TraceViewTab = 'highlight';
+  let clipId: string | null = clipIdParam;
+
+  if (viewParam === 'highlight') {
+    view = 'highlight';
+    clipId = clipIdParam || (entityType === 'clip' && entityId ? entityId : null);
+  } else if (viewParam === 'stage') {
+    view = 'stage';
+  } else if (viewParam === 'all') {
+    view = 'all';
+  } else if (clipIdParam || (entityType === 'clip' && entityId)) {
+    view = 'highlight';
+    clipId = clipIdParam || entityId || null;
+  } else if (stage) {
+    view = 'stage';
+  } else if (onlySlowOrFailed || queryText || status || entityType || entityId) {
+    view = 'all';
+  }
+
+  return {
+    view,
+    clipId,
+    stage,
+    entityType,
+    entityId,
+    status,
+    onlySlowOrFailed,
+    queryText,
+  };
+}
+
+export function mergeLineageSegments(
+  current: HighlightLineageResponse,
+  next: HighlightLineageResponse,
+): HighlightLineageResponse {
+  const nextByStep = new Map(next.steps.map(step => [step.step_number, step]));
+  return {
+    ...current,
+    segment_offset: next.segment_offset,
+    segment_limit: next.segment_limit,
+    steps: current.steps.map(step => {
+      if (!step.is_grouped) return step;
+      const incoming = nextByStep.get(step.step_number);
+      if (!incoming) return step;
+      const seen = new Set(step.spans.map(s => s.trace_id));
+      return {
+        ...step,
+        spans: [...step.spans, ...incoming.spans.filter(s => !seen.has(s.trace_id))],
+        has_more_spans: incoming.has_more_spans,
+      };
+    }),
+  };
+}
 
 export function resolveSpanRetryTarget(span: TraceSpanItem): OperatorRetryRequest | null {
   if (span.status !== 'FAILED' && span.status !== 'RETRYING') {

@@ -38,7 +38,7 @@ for (const [layout, width, height, isMobile] of [
       await page.route('**/api/v1/sessions/stream', route => route.fulfill({ status: 204 }));
       await page.route('**/api/v1/channels', route => route.fulfill({ json: channels }));
       await page.route('**/api/v1/settings/collector', route => route.fulfill({ json: collectorSettings }));
-      await page.route('**/api/v1/sessions', route => route.fulfill({ json: [ready, active] }));
+      await page.route(/\/api\/v1\/sessions(\?.*)?$/, route => route.fulfill({ json: [ready, active] }));
       await page.route(`**/api/v1/sessions/${sessionDetail.session_id}`, route => route.fulfill({ json: ready }));
       await page.route(`**/api/v1/sessions/${sessionDetail.session_id}/progress`, route =>
         route.fulfill({ json: sessionProgress }),
@@ -78,6 +78,12 @@ for (const [layout, width, height, isMobile] of [
       }
       await expect(sidebar.getByRole('link', { name: 'Downloads' })).toHaveCount(0);
       await verifyTouchTarget(page.getByTestId('open-upload-drawer-btn'), 'Import Existing Video button');
+      if (!isMobile) {
+        await verifyTouchTarget(sidebar.getByTestId('sidebar-collapse-toggle'), 'Collapse sidebar toggle');
+        await sidebar.getByTestId('sidebar-collapse-toggle').click();
+        await verifyTouchTarget(sidebar.getByTestId('sidebar-collapse-toggle'), 'Expand sidebar toggle');
+        await sidebar.getByTestId('sidebar-collapse-toggle').click();
+      }
 
       if (isMobile) {
         await page.getByRole('button', { name: 'Close navigation menu' }).click();

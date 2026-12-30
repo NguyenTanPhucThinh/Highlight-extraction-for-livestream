@@ -7,6 +7,7 @@ import { dateLabel, durationLabel, formatSessionStatus } from '../../shared/lib/
 import { Badge } from '../../shared/ui/badge';
 import { Button } from '../../shared/ui/button';
 import { Card } from '../../shared/ui/card';
+import { CardGridSkeleton, TableRowsSkeleton } from '../../shared/ui/skeleton';
 
 function SessionCoverThumb({ url, alt }: { url: string | null; alt: string }) {
   const [failed, setFailed] = useState(false);
@@ -32,6 +33,9 @@ function SessionCoverThumb({ url, alt }: { url: string | null; alt: string }) {
 export function SessionFolderList({
   sessions,
   pending,
+  hasMore = false,
+  loadingMore = false,
+  onLoadMore,
   viewMode = 'list',
   onSelectSession,
   onDirectDownloadSession,
@@ -39,18 +43,19 @@ export function SessionFolderList({
 }: {
   sessions: LibrarySessionSummary[];
   pending: boolean;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
   viewMode?: 'list' | 'grid';
   onSelectSession: (session: LibrarySessionSummary) => void;
   onDirectDownloadSession: (session: LibrarySessionSummary) => void;
   onOpenSessionOptions: (session: LibrarySessionSummary) => void;
 }) {
   if (pending) {
-    return (
-      <Card>
-        <p role="status" className="text-sm text-muted">
-          Loading sessions...
-        </p>
-      </Card>
+    return viewMode === 'grid' ? (
+      <CardGridSkeleton cards={4} columnsClassName="md:grid-cols-2" label="Loading sessions..." />
+    ) : (
+      <TableRowsSkeleton rows={4} columns={6} label="Loading sessions..." />
     );
   }
 
@@ -66,22 +71,24 @@ export function SessionFolderList({
 
   if (viewMode === 'list') {
     return (
-      <div
-        data-testid="library-session-list"
-        className="overflow-hidden rounded-xl border border-line bg-surface shadow-xs"
-      >
-        <table className="w-full text-left text-sm">
-          <thead className="hidden border-b border-line bg-canvas/80 text-xs font-semibold uppercase tracking-wide text-muted md:table-header-group">
-            <tr>
-              <th className="px-4 py-3">Name</th>
-              <th className="px-4 py-3">Duration</th>
-              <th className="px-4 py-3">Contents</th>
-              <th className="px-4 py-3">Top Product</th>
-              <th className="px-4 py-3">Last Modified</th>
-              <th className="px-4 py-3 text-right">Actions</th>
-            </tr>
-          </thead>
-          <tbody className="block divide-y divide-line md:table-row-group">
+      <div className="space-y-3">
+        <p className="numeric text-xs font-medium text-muted">Showing {sessions.length} sessions</p>
+        <div
+          data-testid="library-session-list"
+          className="overflow-hidden rounded-xl border border-line bg-surface shadow-xs"
+        >
+          <table className="w-full text-left text-sm">
+            <thead className="hidden border-b border-line bg-canvas/80 text-xs font-semibold uppercase tracking-wide text-muted md:table-header-group">
+              <tr>
+                <th className="px-4 py-3">Name</th>
+                <th className="px-4 py-3">Duration</th>
+                <th className="px-4 py-3">Contents</th>
+                <th className="px-4 py-3">Top Product</th>
+                <th className="px-4 py-3">Last Modified</th>
+                <th className="px-4 py-3 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="block divide-y divide-line md:table-row-group">
             {sessions.map(session => {
               const title = session.room_title?.trim() || dateLabel(session.started_at);
               return (
@@ -190,14 +197,34 @@ export function SessionFolderList({
                 </tr>
               );
             })}
+            {loadingMore && (
+              <TableRowsSkeleton asTableRows rows={2} columns={6} label="Loading more sessions..." />
+            )}
           </tbody>
         </table>
+      </div>
+        {hasMore && onLoadMore && (
+          <div className="flex justify-end">
+            <Button
+              type="button"
+              variant="outline"
+              data-testid="load-more-library-sessions"
+              disabled={loadingMore}
+              onClick={onLoadMore}
+              className="min-h-11"
+            >
+              {loadingMore ? 'Loading more...' : 'Load more'}
+            </Button>
+          </div>
+        )}
       </div>
     );
   }
 
   return (
-    <div data-testid="library-session-grid" className="grid gap-3 md:grid-cols-2">
+    <div className="space-y-3">
+      <p className="numeric text-xs font-medium text-muted">Showing {sessions.length} sessions</p>
+      <div data-testid="library-session-grid" className="grid gap-3 md:grid-cols-2">
       {sessions.map(session => {
         const title = session.room_title?.trim() || dateLabel(session.started_at);
         return (
@@ -273,6 +300,24 @@ export function SessionFolderList({
           </Card>
         );
       })}
+      </div>
+      {loadingMore && (
+        <CardGridSkeleton cards={2} columnsClassName="md:grid-cols-2" label="Loading more sessions..." />
+      )}
+      {hasMore && onLoadMore && (
+        <div className="flex justify-end">
+          <Button
+            type="button"
+            variant="outline"
+            data-testid="load-more-library-sessions"
+            disabled={loadingMore}
+            onClick={onLoadMore}
+            className="min-h-11"
+          >
+            {loadingMore ? 'Loading more...' : 'Load more'}
+          </Button>
+        </div>
+      )}
     </div>
   );
 }
