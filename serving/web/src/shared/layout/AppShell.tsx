@@ -134,11 +134,10 @@ export function AppShell({
         )}
       >
         <div
+          data-testid="sidebar-brand-bar"
           className={cn(
-            'shrink-0 border-b border-slate-800',
-            collapsed
-              ? 'flex h-16 items-center justify-between gap-2 px-3 lg:h-auto lg:flex-col lg:items-center lg:gap-2 lg:px-2 lg:py-3'
-              : 'flex h-16 items-center justify-between gap-2 px-3',
+            'flex h-16 shrink-0 items-center justify-between gap-2 border-b border-slate-800 px-3',
+            collapsed && 'lg:justify-center lg:px-2',
           )}
         >
           <Link
@@ -161,25 +160,6 @@ export function AppShell({
           >
             <X size={18} aria-hidden="true" />
           </button>
-          {collapsed ? (
-            <button
-              type="button"
-              className="hidden h-11 w-11 items-center justify-center rounded-lg border border-slate-700/80 bg-sidebar-active/50 text-slate-300 hover:bg-sidebar-active hover:text-white lg:inline-flex"
-              aria-label="Expand sidebar"
-              onClick={() => setCollapsed(false)}
-            >
-              <ChevronRight size={16} aria-hidden="true" />
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="hidden min-h-11 min-w-11 items-center justify-center rounded-lg text-slate-400 hover:bg-sidebar-active hover:text-white lg:inline-flex"
-              aria-label="Collapse sidebar"
-              onClick={() => setCollapsed(true)}
-            >
-              <ChevronLeft size={16} aria-hidden="true" />
-            </button>
-          )}
         </div>
 
         <nav
@@ -187,8 +167,10 @@ export function AppShell({
           className={cn('min-h-0 flex flex-1 flex-col gap-5 overflow-y-auto px-3 py-4', collapsed && 'lg:px-2')}
         >
           <div className="space-y-1.5">
-            {!collapsed && (
-              <p className="px-2.5 text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+            {collapsed ? (
+              <div className="hidden h-4 lg:block" aria-hidden="true" />
+            ) : (
+              <p className="h-4 px-2.5 text-[11px] leading-4 font-semibold tracking-wider text-slate-400 uppercase">
                 LIVESTREAM EXTRACTION
               </p>
             )}
@@ -304,6 +286,37 @@ export function AppShell({
             )}
           </div>
         </nav>
+
+        <div
+          className={cn(
+            'hidden shrink-0 border-t border-slate-800 py-2 lg:flex',
+            collapsed ? 'justify-center px-2' : 'px-3',
+          )}
+        >
+          {collapsed ? (
+            <button
+              type="button"
+              data-testid="sidebar-collapse-toggle"
+              className="inline-flex h-11 w-11 items-center justify-center rounded-lg border border-slate-700/80 bg-sidebar-active/50 text-slate-300 transition-colors hover:bg-sidebar-active hover:text-white"
+              aria-label="Expand sidebar"
+              title="Expand sidebar"
+              onClick={() => setCollapsed(false)}
+            >
+              <ChevronRight size={16} aria-hidden="true" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              data-testid="sidebar-collapse-toggle"
+              className="flex min-h-11 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-sm font-medium text-slate-300 transition-colors hover:bg-sidebar-active/70 hover:text-white"
+              aria-label="Collapse sidebar"
+              onClick={() => setCollapsed(true)}
+            >
+              <span className="truncate">Collapse sidebar</span>
+              <ChevronLeft size={16} className="shrink-0" aria-hidden="true" />
+            </button>
+          )}
+        </div>
 
         <div
           role="status"

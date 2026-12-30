@@ -121,22 +121,33 @@ describe('AppShell', () => {
     );
 
     const sidebar = screen.getByTestId('app-sidebar');
+    const brandBar = within(sidebar).getByTestId('sidebar-brand-bar');
     const footer = within(sidebar).getByTestId('sidebar-status-footer');
+    expect(brandBar.className).toContain('h-16');
     expect(footer).toHaveAttribute('role', 'status');
     expect(footer.className).toContain('shrink-0');
     expect(footer.className).toContain('border-t');
     expect(within(footer).getByText('Live SSE')).toBeInTheDocument();
     expect(within(footer).getByText('API healthy')).toBeInTheDocument();
 
-    await user.click(within(sidebar).getByRole('button', { name: 'Collapse sidebar' }));
+    const collapseToggle = within(sidebar).getByTestId('sidebar-collapse-toggle');
+    expect(collapseToggle).toHaveAccessibleName('Collapse sidebar');
+    expect(collapseToggle).toHaveTextContent('Collapse sidebar');
+    expect(collapseToggle.compareDocumentPosition(footer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    await user.click(collapseToggle);
 
     expect(sidebar.className).toContain('lg:w-[76px]');
+    expect(brandBar.className).toContain('h-16');
+    expect(brandBar.className).not.toContain('lg:h-auto');
     expect(within(sidebar).queryByText('STUDIO')).not.toBeInTheDocument();
     expect(within(sidebar).queryByText('LIVESTREAM EXTRACTION')).not.toBeInTheDocument();
 
-    const expandButton = within(sidebar).getByRole('button', { name: 'Expand sidebar' });
+    const expandButton = within(sidebar).getByTestId('sidebar-collapse-toggle');
+    expect(expandButton).toHaveAccessibleName('Expand sidebar');
     expect(expandButton.className).toContain('h-11');
     expect(expandButton.className).toContain('w-11');
+    expect(expandButton.compareDocumentPosition(footer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
     expect(within(footer).queryByText('Live SSE')).not.toBeInTheDocument();
     expect(within(footer).queryByText('API healthy')).not.toBeInTheDocument();
@@ -145,6 +156,7 @@ describe('AppShell', () => {
 
     await user.click(expandButton);
     expect(sidebar.className).not.toContain('lg:w-[76px]');
+    expect(brandBar.className).toContain('h-16');
     expect(within(sidebar).getByText('STUDIO')).toBeInTheDocument();
     expect(within(footer).getByText('Live SSE')).toBeInTheDocument();
   });

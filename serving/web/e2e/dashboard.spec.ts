@@ -143,7 +143,7 @@ test('sidebar navigation, Operator Mode persistence, Live Overview, Channels, Se
     await route.fulfill({ json: collectorCap });
   });
 
-  await page.route('**/api/v1/sessions', route => route.fulfill({ json: sessionRows }));
+  await page.route(/\/api\/v1\/sessions(\?.*)?$/, route => route.fulfill({ json: sessionRows }));
   await page.route(`**/api/v1/sessions/${sessionId}`, route => route.fulfill({ json: sessionDetail }));
   await page.route(`**/api/v1/sessions/${sessionId}/progress`, route => route.fulfill({ json: sessionProgress }));
   await page.route(`**/api/v1/sessions/${uploadedSessionId}`, route =>
@@ -300,17 +300,28 @@ test('sidebar navigation, Operator Mode persistence, Live Overview, Channels, Se
   await captureScreenshot(page, 'shell-desktop-scrolled.png', { fullPage: false });
   await page.evaluate(() => window.scrollTo(0, 0));
 
-  await sidebar.getByRole('button', { name: 'Collapse sidebar' }).click();
+  const liveOverviewLink = sidebar.getByRole('link', { name: 'Live Overview' });
+  const expandedNavY = (await liveOverviewLink.boundingBox())?.y ?? 0;
+
+  await sidebar.getByTestId('sidebar-collapse-toggle').click();
   await expect(sidebar).toBeVisible();
-  const expandButton = sidebar.getByRole('button', { name: 'Expand sidebar' });
+  const expandButton = sidebar.getByTestId('sidebar-collapse-toggle');
+  await expect(expandButton).toHaveAccessibleName('Expand sidebar');
   await expect(expandButton).toBeVisible();
   await expect.poll(async () => (await sidebar.boundingBox())?.width ?? 0).toBeLessThanOrEqual(78);
+  const collapsedNavY = (await liveOverviewLink.boundingBox())?.y ?? 0;
+  expect(Math.abs(collapsedNavY - expandedNavY), 'Live Overview nav Y shift <= 2px').toBeLessThanOrEqual(2);
   const collapsedAsideBox = await sidebar.boundingBox();
+  const brandBarBox = await sidebar.getByTestId('sidebar-brand-bar').boundingBox();
   const brandLinkBox = await sidebar.getByTestId('sidebar-brand-link').boundingBox();
   const expandButtonBox = await expandButton.boundingBox();
+  const statusFooterBox = await statusFooter.boundingBox();
   expect(collapsedAsideBox).not.toBeNull();
+  expect(brandBarBox).not.toBeNull();
   expect(brandLinkBox).not.toBeNull();
   expect(expandButtonBox).not.toBeNull();
+  expect(statusFooterBox).not.toBeNull();
+  expect(brandBarBox!.height).toBe(64);
   expect(collapsedAsideBox!.width).toBeGreaterThanOrEqual(74);
   expect(collapsedAsideBox!.width).toBeLessThanOrEqual(78);
   expect(expandButtonBox!.x).toBeGreaterThanOrEqual(collapsedAsideBox!.x);
@@ -318,6 +329,7 @@ test('sidebar navigation, Operator Mode persistence, Live Overview, Channels, Se
     collapsedAsideBox!.x + collapsedAsideBox!.width,
   );
   expect(brandLinkBox!.y + brandLinkBox!.height).toBeLessThanOrEqual(expandButtonBox!.y);
+  expect(expandButtonBox!.y + expandButtonBox!.height).toBeLessThanOrEqual(statusFooterBox!.y + 2);
   await expect(statusFooter).toHaveAttribute('role', 'status');
   await expect(statusFooter.locator('[title][aria-label]')).toHaveCount(2);
   for (const controlLocator of [
@@ -330,7 +342,7 @@ test('sidebar navigation, Operator Mode persistence, Live Overview, Channels, Se
     expect(box!.x).toBeGreaterThanOrEqual(collapsedAsideBox!.x);
     expect(box!.x + box!.width).toBeLessThanOrEqual(collapsedAsideBox!.x + collapsedAsideBox!.width);
   }
-  await captureScreenshot(page, 'shell-desktop-collapsed.png');
+  await captureScreenshot(page, 'sidebar-collapsed-bottom-toggle.png');
 
   await expandButton.click();
   await expect.poll(async () => (await sidebar.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(250);

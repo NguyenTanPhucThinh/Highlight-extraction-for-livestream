@@ -4,6 +4,7 @@ import { api, errorMessage } from '../../shared/api/client';
 import type { OperatorDataflowResponse, SessionSummary } from '../../shared/api/types';
 import { dateLabel } from '../../shared/lib/format';
 import { Button } from '../../shared/ui/button';
+import { CardGridSkeleton } from '../../shared/ui/skeleton';
 import { DagStageDetailPanel } from './DagStageDetailPanel';
 import { OperatorStreamControl } from './OperatorStreamControl';
 import { PipelineDagCanvas } from './PipelineDagCanvas';
@@ -147,9 +148,11 @@ export function DataflowPage() {
       )}
 
       {loading && !dataflow ? (
-        <p role="status" className="text-sm text-muted">
-          Loading pipeline DAG...
-        </p>
+        <CardGridSkeleton
+          cards={7}
+          columnsClassName="sm:grid-cols-2 lg:grid-cols-4"
+          label="Loading pipeline DAG..."
+        />
       ) : dataflow ? (
         <>
           <PipelineDagCanvas

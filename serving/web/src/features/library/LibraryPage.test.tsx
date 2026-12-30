@@ -146,7 +146,11 @@ describe('LibraryPage', () => {
 
     // Drill down to Level 2: Sessions inside Main Shop Live
     await user.click(screen.getByTestId(`channel-folder-${libraryChannels[0].channel_id}`));
-    expect(getSessionsSpy).toHaveBeenCalledWith(libraryChannels[0].channel_id, { limit: 100 }, expect.any(AbortSignal));
+    expect(getSessionsSpy).toHaveBeenCalledWith(
+      libraryChannels[0].channel_id,
+      { limit: 21, offset: 0 },
+      expect.any(AbortSignal),
+    );
     const sessionList = await screen.findByTestId('library-session-list');
     expect(sessionList).toHaveTextContent('Flash sale cotton tees');
     expect(sessionList).toHaveTextContent('Ao thun cotton form rong');
@@ -244,8 +248,68 @@ describe('LibraryPage', () => {
         highlight_type: 'flash_deal',
         min_confidence: 0.8,
         sort: 'confidence',
+        limit: 24,
+        offset: 0,
       }),
       expect.any(AbortSignal),
     );
+  });
+
+  it('paginates Level 2 sessions (batch 20 via 21 lookahead) and Level 3 shorts (batch 24) with Load more', async () => {
+    const user = userEvent.setup();
+    const twentyOneSessions = Array.from({ length: 21 }, (_, idx) => ({
+      ...librarySessions[0],
+      session_id: `sess-${idx + 1}`,
+      room_title: `Session #${idx + 1}`,
+    }));
+    const twentyFourClips = Array.from({ length: 24 }, (_, idx) => ({
+      ...libraryClips[0],
+      clip_id: `clip-${idx + 1}`,
+      rank: idx + 1,
+    }));
+
+    vi.spyOn(api, 'getLibraryChannels').mockResolvedValue(libraryChannels);
+    const getSessionsSpy = vi
+      .spyOn(api, 'getLibraryChannelSessions')
+      .mockResolvedValueOnce(twentyOneSessions)
+      .mockResolvedValueOnce([
+        {
+          ...librarySessions[0],
+          session_id: 'sess-21',
+          room_title: 'Session #21',
+        },
+      ]);
+    const searchClipsSpy = vi
+      .spyOn(api, 'searchLibraryClips')
+      .mockResolvedValueOnce({
+        items: twentyFourClips,
+        total: 25,
+        limit: 24,
+        offset: 0,
+      })
+      .mockResolvedValueOnce({
+        items: [{ ...libraryClips[0], clip_id: 'clip-25', rank: 25 }],
+        total: 25,
+        limit: 24,
+        offset: 24,
+      });
+
+    renderLibrary();
+
+    await user.click(await screen.findByTestId(`channel-folder-${libraryChannels[0].channel_id}`));
+    expect(await screen.findByText('Showing 20 sessions')).toBeInTheDocument();
+    await user.click(screen.getByTestId('load-more-library-sessions'));
+    expect(getSessionsSpy).toHaveBeenLastCalledWith(libraryChannels[0].channel_id, { limit: 21, offset: 20 });
+    expect(await screen.findByText('Showing 21 sessions')).toBeInTheDocument();
+    expect(screen.queryByTestId('load-more-library-sessions')).not.toBeInTheDocument();
+
+    await user.click(screen.getByTestId('session-folder-sess-1'));
+    expect(await screen.findByText('Showing 24 of 25 shorts')).toBeInTheDocument();
+    await user.click(screen.getByTestId('load-more-library-clips'));
+    expect(searchClipsSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ session_id: 'sess-1', limit: 24, offset: 24 }),
+    );
+    expect(await screen.findByText('Showing 25 of 25 shorts')).toBeInTheDocument();
+    expect(screen.queryByTestId('load-more-library-clips')).not.toBeInTheDocument();
   });
 });

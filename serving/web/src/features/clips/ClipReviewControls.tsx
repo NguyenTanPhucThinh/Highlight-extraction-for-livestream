@@ -96,7 +96,7 @@ export function ClipReviewControls({
             <Button asChild variant="outline">
               <Link
                 data-testid="clip-inspect-trace-link"
-                to={`/operator/sessions/${sessionId}/trace?entity_id=${encodeURIComponent(clip.clip_id)}&entity_type=clip`}
+                to={`/operator/sessions/${sessionId}/trace?view=highlight&clip_id=${encodeURIComponent(clip.clip_id)}`}
               >
                 <ExternalLink size={15} aria-hidden="true" />
                 Inspect in Operator Trace

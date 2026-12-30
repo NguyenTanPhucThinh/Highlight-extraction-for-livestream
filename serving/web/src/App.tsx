@@ -24,6 +24,7 @@ import { WorkspacePage } from './features/sessions/WorkspacePage';
 import { ChunkedUploadDrawer } from './features/uploads/ChunkedUploadDrawer';
 import { api } from './shared/api/client';
 import { AppShell } from './shared/layout/AppShell';
+import { DetailPageSkeleton } from './shared/ui/skeleton';
 
 const TelemetryPage = lazy(async () => ({
   default: (await import('./features/telemetry/TelemetryPage')).TelemetryPage,
@@ -113,7 +114,7 @@ export function App() {
   const closeUploadDrawer = useCallback(() => setUploadDrawerOpen(false), []);
 
   const telemetryElement = (
-    <Suspense fallback={<p role="status">Loading telemetry...</p>}>
+    <Suspense fallback={<DetailPageSkeleton label="Loading telemetry..." />}>
       <TelemetryPage />
     </Suspense>
   );

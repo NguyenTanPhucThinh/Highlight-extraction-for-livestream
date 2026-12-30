@@ -6,6 +6,7 @@ import type {
   ClipVlmStatus,
   ExpansionMode,
   ExportStatus,
+  LineageStepStatus,
   OperatorHealthStatus,
   OperatorLogLevel,
   SeedStatus,
@@ -31,9 +32,11 @@ export type BadgeStatus =
   | ConfidenceTier
   | OperatorHealthStatus
   | TraceStatus
+  | LineageStepStatus
   | OperatorLogLevel
   | 'ok'
-  | 'error';
+  | 'error'
+  | 'MISSING';
 
 function paletteFor(status: BadgeStatus): string {
   switch (status) {
@@ -82,6 +85,7 @@ function paletteFor(status: BadgeStatus): string {
     case 'DROPPED_SHORT':
     case 'EXPIRED':
     case 'QUEUED':
+    case 'MISSING':
       return 'bg-slate-100 text-slate-700';
     default:
       return 'bg-amber-50 text-amber-800';

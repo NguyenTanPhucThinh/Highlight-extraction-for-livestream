@@ -14,6 +14,7 @@ import type {
   ExportJobSummary,
   ExportStatus,
   Health,
+  HighlightLineageResponse,
   LibraryChannelSummary,
   LibraryClipsPage,
   LibraryClipsQuery,
@@ -31,8 +32,10 @@ import type {
   ReplayPayload,
   SessionDetail,
   SessionProgressResponse,
+  SessionsListQuery,
   SessionSummary,
   SessionTraceResponse,
+  SessionTraceSummaryResponse,
   Telemetry,
   UploadAbortResponse,
   UploadCompleteResponse,
@@ -96,7 +99,25 @@ export const api = {
   getCollectorSettings: (signal?: AbortSignal) => request<CollectorSettings>('/settings/collector', { signal }),
   updateCollectorSettings: (payload: CollectorSettingsUpdatePayload) =>
     request<CollectorSettings>('/settings/collector', jsonRequest('PATCH', payload)),
-  sessions: (signal?: AbortSignal) => request<SessionSummary[]>('/sessions', { signal }),
+  listSessions: (query?: SessionsListQuery, signal?: AbortSignal) => {
+    const qs = buildQueryString({
+      status: query?.status,
+      limit: query?.limit,
+      offset: query?.offset,
+    });
+    return request<SessionSummary[]>(`/sessions${qs}`, { signal });
+  },
+  sessions: (queryOrSignal?: SessionsListQuery | AbortSignal, signal?: AbortSignal) => {
+    if (queryOrSignal && typeof queryOrSignal === 'object' && 'aborted' in queryOrSignal) {
+      return request<SessionSummary[]>('/sessions', { signal: queryOrSignal });
+    }
+    const qs = buildQueryString({
+      status: queryOrSignal?.status,
+      limit: queryOrSignal?.limit,
+      offset: queryOrSignal?.offset,
+    });
+    return request<SessionSummary[]>(`/sessions${qs}`, { signal });
+  },
   session: (sessionId: string, signal?: AbortSignal) =>
     request<SessionDetail>(`/sessions/${encodeURIComponent(sessionId)}`, { signal }),
   getSessionProgress: (sessionId: string, signal?: AbortSignal) =>
@@ -207,6 +228,26 @@ export const api = {
     });
     return request<SessionTraceResponse>(`/operator/sessions/${encodeURIComponent(sessionId)}/trace${qs}`, { signal });
   },
+  getOperatorSessionTraceSummary: (sessionId: string, signal?: AbortSignal) =>
+    request<SessionTraceSummaryResponse>(
+      `/operator/sessions/${encodeURIComponent(sessionId)}/trace/summary`,
+      { signal },
+    ),
+  getOperatorHighlightLineage: (
+    sessionId: string,
+    clipId: string,
+    params?: { segment_offset?: number; segment_limit?: number },
+    signal?: AbortSignal,
+  ) => {
+    const qs = buildQueryString({
+      segment_offset: params?.segment_offset,
+      segment_limit: params?.segment_limit,
+    });
+    return request<HighlightLineageResponse>(
+      `/operator/sessions/${encodeURIComponent(sessionId)}/highlights/${encodeURIComponent(clipId)}/lineage${qs}`,
+      { signal },
+    );
+  },
   getOperatorKafka: (signal?: AbortSignal) => request<OperatorKafkaResponse>('/operator/kafka', { signal }),
   getOperatorServices: (signal?: AbortSignal) => request<OperatorServicesResponse>('/operator/services', { signal }),
   getOperatorLogs: (query?: OperatorLogsQuery, signal?: AbortSignal) => {
@@ -216,6 +257,7 @@ export const api = {
       session_id: query?.session_id,
       q: query?.q,
       limit: query?.limit,
+      offset: query?.offset,
     });
     return request<OperatorLogsResponse>(`/operator/logs${qs}`, { signal });
   },

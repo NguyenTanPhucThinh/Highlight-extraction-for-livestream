@@ -151,11 +151,33 @@ describe('API client', () => {
     await api.getOperatorServices();
     expect(fetch).toHaveBeenLastCalledWith('https://api.example/api/v1/operator/services', { signal: undefined });
 
-    await api.getOperatorLogs({ level: 'error', service: 'vlm-worker', session_id: 's1', limit: 50 });
+    await api.getOperatorLogs({ level: 'error', service: 'vlm-worker', session_id: 's1', limit: 50, offset: 30 });
     expect(fetch).toHaveBeenLastCalledWith(
-      'https://api.example/api/v1/operator/logs?level=error&service=vlm-worker&session_id=s1&limit=50',
+      'https://api.example/api/v1/operator/logs?level=error&service=vlm-worker&session_id=s1&limit=50&offset=30',
       { signal: undefined },
     );
+
+    await api.getOperatorSessionTraceSummary('s1');
+    expect(fetch).toHaveBeenLastCalledWith('https://api.example/api/v1/operator/sessions/s1/trace/summary', {
+      signal: undefined,
+    });
+
+    await api.getOperatorHighlightLineage('s1', 'clip-1', { segment_offset: 10, segment_limit: 10 });
+    expect(fetch).toHaveBeenLastCalledWith(
+      'https://api.example/api/v1/operator/sessions/s1/highlights/clip-1/lineage?segment_offset=10&segment_limit=10',
+      { signal: undefined },
+    );
+
+    await api.listSessions({ status: 'READY', limit: 21, offset: 20 });
+    expect(fetch).toHaveBeenLastCalledWith(
+      'https://api.example/api/v1/sessions?status=READY&limit=21&offset=20',
+      { signal: undefined },
+    );
+
+    await api.sessions({ limit: 21, offset: 0 });
+    expect(fetch).toHaveBeenLastCalledWith('https://api.example/api/v1/sessions?limit=21&offset=0', {
+      signal: undefined,
+    });
 
     await api.retryOperatorTarget({ target_type: 'clip_vlm', target_id: 'clip-1', session_id: 's1' });
     expect(fetch).toHaveBeenLastCalledWith('https://api.example/api/v1/operator/retry', {

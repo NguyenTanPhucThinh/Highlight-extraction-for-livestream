@@ -4,6 +4,7 @@ import { dateLabel } from '../../shared/lib/format';
 import { Badge } from '../../shared/ui/badge';
 import { Button } from '../../shared/ui/button';
 import { Card } from '../../shared/ui/card';
+import { CardGridSkeleton, TableRowsSkeleton } from '../../shared/ui/skeleton';
 
 export function ChannelFolderGrid({
   channels,
@@ -21,12 +22,10 @@ export function ChannelFolderGrid({
   onOpenChannelOptions: (channel: LibraryChannelSummary) => void;
 }) {
   if (pending) {
-    return (
-      <Card>
-        <p role="status" className="text-sm text-muted">
-          Loading channels...
-        </p>
-      </Card>
+    return viewMode === 'grid' ? (
+      <CardGridSkeleton cards={6} label="Loading channels..." />
+    ) : (
+      <TableRowsSkeleton rows={4} columns={5} label="Loading channels..." />
     );
   }
 

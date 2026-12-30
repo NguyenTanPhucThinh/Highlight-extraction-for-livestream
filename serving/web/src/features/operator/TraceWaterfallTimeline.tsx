@@ -1,8 +1,9 @@
-import { Info } from 'lucide-react';
 import type { TraceSpanItem, TraceStatus } from '../../shared/api/types';
 import { cn } from '../../shared/lib/utils';
 import { Badge } from '../../shared/ui/badge';
+import { Button } from '../../shared/ui/button';
 import { Card } from '../../shared/ui/card';
+import { Skeleton } from '../../shared/ui/skeleton';
 
 function activeSegmentClass(status: TraceStatus): string {
   switch (status) {
@@ -20,16 +21,24 @@ function activeSegmentClass(status: TraceStatus): string {
 export function TraceWaterfallTimeline({
   spans,
   total,
+  hasMore = false,
+  loadingMore = false,
   selectedTraceId,
   onSelectSpan,
+  onLoadMore,
 }: {
   spans: TraceSpanItem[];
   total: number;
+  hasMore?: boolean;
+  loadingMore?: boolean;
   selectedTraceId: number | null;
   onSelectSpan: (span: TraceSpanItem) => void;
+  onLoadMore?: () => void;
 }) {
-  const hasSynthesized = spans.some(span => span.metadata_json?.synthesized === true);
-  const maxDurationMs = Math.max(1, ...spans.map(span => span.total_ms || (span.wait_ms ?? 0) + (span.processing_ms ?? 0)));
+  const maxDurationMs = Math.max(
+    1,
+    ...spans.map(span => span.total_ms || (span.wait_ms ?? 0) + (span.processing_ms ?? 0)),
+  );
 
   return (
     <Card className="space-y-3">
@@ -51,23 +60,11 @@ export function TraceWaterfallTimeline({
           <span className="inline-flex items-center gap-1.5">
             <span className="size-2.5 rounded-sm bg-trace-skipped" /> Skipped
           </span>
-          <span className="numeric font-semibold text-ink">{total} span(s)</span>
+          <span className="numeric font-semibold text-ink">
+            Showing {spans.length} of {total} spans
+          </span>
         </div>
       </div>
-
-      {hasSynthesized && (
-        <div
-          data-testid="trace-synthesized-banner"
-          className="flex items-start gap-2.5 rounded-lg border border-blue-200 bg-blue-50/70 px-3 py-2 text-xs text-blue-950"
-          role="status"
-        >
-          <Info size={16} className="mt-0.5 shrink-0 text-accent" aria-hidden="true" />
-          <p>
-            Historical synthesized spans: this session predates fine-grained trace instrumentation, so spans were
-            reconstructed read-only from segment, seed, highlight, and clip records.
-          </p>
-        </div>
-      )}
 
       {spans.length === 0 ? (
         <p className="text-sm text-muted">No trace spans match the active filters for this session.</p>
@@ -82,7 +79,6 @@ export function TraceWaterfallTimeline({
               const waitShare = totalMs > 0 ? (waitMs / totalMs) * scalePct : 0;
               const procShare = Math.max(scalePct - waitShare, totalMs > 0 ? 1 : 2);
               const isSelected = selectedTraceId === span.trace_id;
-              const isSynthesized = span.metadata_json?.synthesized === true;
 
               return (
                 <button
@@ -103,11 +99,6 @@ export function TraceWaterfallTimeline({
                       {span.retry_count > 0 && (
                         <span className="numeric rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
                           Retry x{span.retry_count}
-                        </span>
-                      )}
-                      {isSynthesized && (
-                        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-muted">
-                          synthesized
                         </span>
                       )}
                     </div>
@@ -145,7 +136,32 @@ export function TraceWaterfallTimeline({
                 </button>
               );
             })}
+
+            {loadingMore && (
+              <div role="status" aria-label="Loading more trace spans..." className="space-y-2 py-2.5">
+                <Skeleton className="h-10 w-full" />
+                <Skeleton className="h-10 w-full" />
+              </div>
+            )}
           </div>
+        </div>
+      )}
+
+      {hasMore && onLoadMore && (
+        <div className="flex items-center justify-between gap-3 border-t border-line pt-3">
+          <span className="numeric text-xs text-muted">
+            Showing {spans.length} of {total} spans
+          </span>
+          <Button
+            type="button"
+            variant="outline"
+            data-testid="load-more-trace-spans"
+            disabled={loadingMore}
+            onClick={onLoadMore}
+            className="min-h-11"
+          >
+            {loadingMore ? 'Loading more...' : 'Load more'}
+          </Button>
         </div>
       )}
     </Card>

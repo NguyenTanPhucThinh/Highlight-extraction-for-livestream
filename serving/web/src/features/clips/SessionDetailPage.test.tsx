@@ -236,7 +236,7 @@ describe('SessionDetailPage', () => {
     );
     expect(screen.getByTestId('clip-inspect-trace-link')).toHaveAttribute(
       'href',
-      `/operator/sessions/${sessionDetail.session_id}/trace?entity_id=${enrichedDetail.highlights[0].clip!.clip_id}&entity_type=clip`,
+      `/operator/sessions/${sessionDetail.session_id}/trace?view=highlight&clip_id=${enrichedDetail.highlights[0].clip!.clip_id}`,
     );
 
     // Stage-by-stage progress panel

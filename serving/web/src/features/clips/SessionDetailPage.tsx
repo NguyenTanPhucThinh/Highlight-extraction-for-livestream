@@ -2,6 +2,7 @@ import { useCallback, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import type { ExportScope } from '../../shared/api/types';
 import { Button } from '../../shared/ui/button';
+import { DetailPageSkeleton } from '../../shared/ui/skeleton';
 import { useDownloadTray } from '../exports/DownloadTrayContext';
 import { ExportConfigModal } from '../exports/ExportConfigModal';
 import type {
@@ -113,7 +114,7 @@ function SessionDetailView({
         </p>
       )}
       {!session ? (
-        !error && <p role="status">Loading session...</p>
+        !error && <DetailPageSkeleton label="Loading session..." />
       ) : (
         <>
           <SessionDetailHeader

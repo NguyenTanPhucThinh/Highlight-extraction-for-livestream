@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { dateLabel } from '../../shared/lib/format';
 import { Button } from '../../shared/ui/button';
 import { Card } from '../../shared/ui/card';
+import { CardGridSkeleton } from '../../shared/ui/skeleton';
 import { KafkaLagGauge } from './KafkaLagGauge';
 import { EndToEndLatencyChart, PerStageLatencyChart } from './LatencyPercentileChart';
 import { ServiceHealthGrid } from './ServiceHealthGrid';
@@ -121,9 +122,7 @@ export function TelemetryPage() {
         </>
       ) : (
         !summaryError && (
-          <p role="status" className="text-sm text-muted">
-            Loading metrics...
-          </p>
+          <CardGridSkeleton cards={4} columnsClassName="sm:grid-cols-2" label="Loading metrics..." />
         )
       )}
     </div>

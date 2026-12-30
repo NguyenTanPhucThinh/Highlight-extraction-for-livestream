@@ -13,6 +13,7 @@ import type {
 } from '../../shared/api/types';
 import { Button } from '../../shared/ui/button';
 import { Card } from '../../shared/ui/card';
+import { Skeleton } from '../../shared/ui/skeleton';
 import { ReplayLauncherCard } from '../sessions/ReplayLauncherCard';
 import { ServiceHealthGrid } from '../telemetry/ServiceHealthGrid';
 import { OperatorQuickLinksCard } from './OperatorQuickLinksCard';
@@ -145,9 +146,13 @@ export function OperatorOverviewPage() {
       <div className="grid min-w-0 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <Card className="space-y-1">
           <p className="text-xs font-medium text-muted">Sessions (60m scope)</p>
-          <p className="numeric text-2xl font-semibold text-ink">
-            {telemetry ? `${telemetry.active_sessions} active` : 'Loading...'}
-          </p>
+          {telemetry ? (
+            <p className="numeric text-2xl font-semibold text-ink">{telemetry.active_sessions} active</p>
+          ) : (
+            <div role="status" aria-label="Loading sessions summary...">
+              <Skeleton className="h-8 w-28" />
+            </div>
+          )}
           <p className="numeric text-xs text-muted">
             {telemetry
               ? `${telemetry.completed_sessions} completed - ${telemetry.failed_sessions} failed`
@@ -168,9 +173,13 @@ export function OperatorOverviewPage() {
 
         <Card className="space-y-1">
           <p className="text-xs font-medium text-muted">DLQ Alert Count</p>
-          <p className="numeric text-2xl font-semibold text-ink">
-            {kafka ? `${kafka.dlq_count.toLocaleString()} msgs` : 'Loading...'}
-          </p>
+          {kafka ? (
+            <p className="numeric text-2xl font-semibold text-ink">{kafka.dlq_count.toLocaleString()} msgs</p>
+          ) : (
+            <div role="status" aria-label="Loading DLQ count...">
+              <Skeleton className="h-8 w-24" />
+            </div>
+          )}
           <p className="text-xs text-muted">
             <Link className="font-medium text-accent hover:underline" to="/operator/kafka">
               Inspect livestream.pipeline.dlq
@@ -185,9 +194,15 @@ export function OperatorOverviewPage() {
             </p>
             <Gauge size={16} className="text-accent" aria-hidden="true" />
           </div>
-          <p className="numeric text-2xl font-semibold text-ink">
-            {telemetry ? `${telemetry.throughput_live_min_per_wall_min.toFixed(2)} live min / wall min` : 'Loading...'}
-          </p>
+          {telemetry ? (
+            <p className="numeric text-2xl font-semibold text-ink">
+              {telemetry.throughput_live_min_per_wall_min.toFixed(2)} live min / wall min
+            </p>
+          ) : (
+            <div role="status" aria-label="Loading throughput...">
+              <Skeleton className="h-8 w-44 max-w-full" />
+            </div>
+          )}
           <p className="text-xs text-muted">
             {telemetry?.throughput_scope?.explanation ??
               (telemetry

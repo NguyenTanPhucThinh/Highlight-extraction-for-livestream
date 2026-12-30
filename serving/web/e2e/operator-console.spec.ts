@@ -2,9 +2,12 @@ import { expect, test } from '@playwright/test';
 import type { Page } from '@playwright/test';
 import {
   health,
+  highlightLineage,
+  highlightLineageNextSegments,
   libraryChannels,
   libraryClips,
   librarySessions,
+  noTraceSessionSummary,
   operatorDataflow,
   operatorKafka,
   operatorKafkaUnavailable,
@@ -14,7 +17,7 @@ import {
   sessionDetail,
   sessionId,
   sessionProgress,
-  synthesizedSessionTrace,
+  sessionTraceSummary,
   telemetry,
 } from '../src/test/fixtures';
 import { captureScreenshot, mockClipMedia, verifyLayout } from './helpers';
@@ -59,7 +62,7 @@ test('Operator Console all 7 screens, SSE pause/resume, targeted retry, split te
 
   let kafkaUnavailableMode = false;
   let unavailableLagMode = false;
-  let synthesizedTraceMode = false;
+  let noTraceMode = false;
   const retryRequests: Array<{ target_type: string; target_id: string; session_id?: string | null }> = [];
   const replayRequests: Array<{ source_path: string; events_path?: string; speed: string }> = [];
   const dataflowRequests: Array<{ session_id: string | null; window_minutes: number }> = [];
@@ -68,7 +71,7 @@ test('Operator Console all 7 screens, SSE pause/resume, targeted retry, split te
   const pendingClipId = sessionDetail.highlights[1].clip!.clip_id;
 
   await page.route('**/api/v1/health', route => route.fulfill({ json: health }));
-  await page.route('**/api/v1/sessions', route => route.fulfill({ json: [sessionDetail] }));
+  await page.route(/\/api\/v1\/sessions(\?.*)?$/, route => route.fulfill({ json: [sessionDetail] }));
   await page.route(`**/api/v1/sessions/${sessionId}`, route => route.fulfill({ json: sessionDetail }));
   await page.route(`**/api/v1/sessions/${sessionId}/progress`, route => route.fulfill({ json: sessionProgress }));
   await page.route('**/api/v1/sessions/replay', async route => {
@@ -125,8 +128,56 @@ test('Operator Console all 7 screens, SSE pause/resume, targeted retry, split te
     });
   });
 
+  await page.route(`**/api/v1/operator/sessions/${sessionId}/trace/summary`, route =>
+    route.fulfill({ json: noTraceMode ? noTraceSessionSummary : sessionTraceSummary }),
+  );
+
+  await page.route(`**/api/v1/operator/sessions/${sessionId}/highlights/*/lineage*`, route => {
+    const url = new URL(route.request().url());
+    const offset = Number(url.searchParams.get('segment_offset') || '0');
+    const isFailedClip = url.pathname.includes(pendingClipId);
+    if (offset >= 10) {
+      return route.fulfill({ json: highlightLineageNextSegments });
+    }
+    if (isFailedClip) {
+      return route.fulfill({
+        json: {
+          ...highlightLineage,
+          clip_id: pendingClipId,
+          highlight_id: 'second',
+          highlight_summary: {
+            ...highlightLineage.highlight_summary,
+            clip_id: pendingClipId,
+            highlight_id: 'second',
+            rank: 2,
+            vlm_status: 'FAILED',
+            product_name: null,
+            price_text: null,
+            promo_text: null,
+          },
+          steps: highlightLineage.steps.map(step =>
+            step.step_number === 7
+              ? {
+                  ...step,
+                  status: 'FAILED',
+                  failed_count: 1,
+                  succeeded_count: 0,
+                  error_message: 'VLM provider request timed out after 3000ms',
+                  spans: [operatorSessionTrace.spans[2]],
+                }
+              : step,
+          ),
+        },
+      });
+    }
+    return route.fulfill({ json: highlightLineage });
+  });
+
   await page.route(`**/api/v1/operator/sessions/${sessionId}/trace*`, route => {
     const url = new URL(route.request().url());
+    if (url.pathname.endsWith('/trace/summary')) {
+      return route.fallback();
+    }
     traceRequests.push({
       entity_type: url.searchParams.get('entity_type'),
       entity_id: url.searchParams.get('entity_id'),
@@ -135,7 +186,7 @@ test('Operator Console all 7 screens, SSE pause/resume, targeted retry, split te
       only_slow_or_failed: url.searchParams.get('only_slow_or_failed'),
       q: url.searchParams.get('q'),
     });
-    return route.fulfill({ json: synthesizedTraceMode ? synthesizedSessionTrace : operatorSessionTrace });
+    return route.fulfill({ json: operatorSessionTrace });
   });
 
   await page.route('**/api/v1/operator/kafka', route =>
@@ -185,7 +236,7 @@ test('Operator Console all 7 screens, SSE pause/resume, targeted retry, split te
   await clipTraceLink.click();
 
   await expect(page).toHaveURL(
-    new RegExp(`/operator/sessions/${sessionId}/trace\\?entity_id=${sessionDetail.highlights[0].clip!.clip_id}&entity_type=clip`),
+    new RegExp(`/operator/sessions/${sessionId}/trace\\?view=highlight&clip_id=${sessionDetail.highlights[0].clip!.clip_id}`),
   );
   await expect(page.getByTestId('operator-mode-toggle')).toHaveAttribute('aria-checked', 'true');
 
@@ -197,60 +248,63 @@ test('Operator Console all 7 screens, SSE pause/resume, targeted retry, split te
   const modalTraceLink = page.getByTestId('clip-preview-modal').getByTestId('clip-inspect-trace-link');
   await expect(modalTraceLink).toHaveAttribute(
     'href',
-    `/operator/sessions/${libraryClips[0].session_id}/trace?entity_id=${libraryClips[0].clip_id}&entity_type=clip`,
+    `/operator/sessions/${libraryClips[0].session_id}/trace?view=highlight&clip_id=${libraryClips[0].clip_id}`,
   );
   await modalTraceLink.click();
 
-  // 2. Session Trace Waterfall (/operator/sessions/:sessionId/trace and /operator/trace)
+  // 2. 2-Level Session Trace (/operator/sessions/:sessionId/trace and /operator/trace)
   await expect(page).toHaveURL(
-    new RegExp(`/operator/sessions/${sessionId}/trace\\?entity_id=${libraryClips[0].clip_id}&entity_type=clip`),
+    new RegExp(`/operator/sessions/${sessionId}/trace\\?view=highlight&clip_id=${libraryClips[0].clip_id}`),
   );
   await expect(page.getByTestId('operator-trace-page')).toBeVisible();
-  await expect(page.getByTestId('trace-span-row')).toHaveCount(3);
-  await expect(page.getByTestId('trace-span-row').nth(1)).toContainText('Retry x1');
-  await expect(page.getByTestId('trace-span-row').nth(2)).toContainText('wait 140 ms / run 3200 ms');
-  await expect(page.getByTestId('trace-span-inspector')).toContainText('clip_cut');
+  const funnel = page.getByTestId('session-funnel-bar');
+  await expect(funnel).toBeVisible();
+  for (const label of ['Capture', 'STT', 'Encode', 'Model2', 'Expand', 'Cut', 'VLM']) {
+    await expect(funnel).toContainText(label);
+  }
+  await expect(page.getByTestId('trace-tab-highlight')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByTestId('lineage-step-row')).toHaveCount(7);
+  await page.getByTestId('lineage-step-expand-1').click();
+  await expect(page.getByTestId('lineage-segment-span')).toHaveCount(10);
+  await page.getByTestId('load-more-segments').click();
+  await expect(page.getByTestId('lineage-segment-span')).toHaveCount(12);
+  await expect(page.getByTestId('inspector-business-card')).toBeVisible();
+  await expect(page.getByTestId('inspector-technical-card')).toBeVisible();
   await expect(
     page.getByTestId('trace-span-inspector').getByRole('link', { name: /Open Session in User Workspace/i }),
   ).toHaveAttribute('href', `/sessions/${sessionId}`);
 
-  await captureScreenshot(page, 'operator-trace-desktop.png');
+  await captureScreenshot(page, 'trace-funnel-lineage-desktop.png');
   await page.setViewportSize({ width: 390, height: 844 });
-  await captureScreenshot(page, 'operator-trace-mobile.png');
-  const traceRowCount = await page.getByTestId('trace-span-row').count();
-  for (let i = 0; i < traceRowCount; i += 1) {
-    const durationBox = await page
-      .getByTestId('trace-span-row')
-      .nth(i)
-      .getByTestId('trace-span-duration')
-      .boundingBox();
-    expect(durationBox, `Trace span ${i} duration summary should be visible on mobile`).not.toBeNull();
-    expect(durationBox!.x, `Trace span ${i} duration should not clip left`).toBeGreaterThanOrEqual(0);
-    expect(
-      durationBox!.x + durationBox!.width,
-      `Trace span ${i} duration text must fit within 390px mobile viewport`,
-    ).toBeLessThanOrEqual(390);
-  }
+  await captureScreenshot(page, 'trace-lineage-mobile.png');
   await page.setViewportSize({ width: 1440, height: 900 });
 
-  // Filters: Errors & Slow Only + search + stage/status
+  // Funnel stage click -> By Stage tab with stage expanded
+  await page.getByTestId('funnel-stage-vlm_enrich').click();
+  await expect(page.getByTestId('trace-tab-stage')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByTestId('stage-accordion-btn-vlm_enrich')).toHaveAttribute('aria-expanded', 'true');
+  await captureScreenshot(page, 'trace-by-stage-desktop.png');
+
+  // All Spans tab + Filters + Retry
+  await page.getByTestId('trace-tab-all').click();
+  await expect(page.getByTestId('trace-span-row')).toHaveCount(3);
   await page.getByRole('checkbox', { name: /Errors & Slow Only/i }).check();
   await page.getByPlaceholder(/Worker ID, error, metadata/i).fill('vlm');
   await expect.poll(() => traceRequests.some(r => r.only_slow_or_failed === 'true' && r.q === 'vlm')).toBe(true);
 
-  // Select failed VLM span and trigger Retry
   await page.getByTestId('trace-span-row').nth(2).click();
   await expect(page.getByTestId('trace-span-inspector')).toContainText('VLM provider request timed out');
   await page.getByTestId('trace-span-retry-btn').click();
   await expect(page.getByTestId('trace-span-inspector')).toContainText('Queued clip_vlm retry');
 
-  // Visit /operator/trace directly with synthesized historical trace
-  synthesizedTraceMode = true;
+  // Visit /operator/trace with no trace data -> honest missing-trace card, zero synthesized UI
+  noTraceMode = true;
   await page.goto('/operator/trace');
   await expect(page.getByTestId('operator-trace-page')).toBeVisible();
-  await expect(page.getByTestId('trace-synthesized-banner')).toContainText('Historical synthesized spans');
-  await expect(page.getByTestId('trace-span-row').first()).toContainText('synthesized');
-  synthesizedTraceMode = false;
+  await expect(page.getByTestId('trace-no-data-card')).toContainText('before fine-grained trace instrumentation was enabled');
+  await expect(page.getByTestId('trace-synthesized-banner')).toHaveCount(0);
+  await captureScreenshot(page, 'trace-no-data-desktop.png');
+  noTraceMode = false;
 
   // 3. Operator Overview (/operator)
   await page.goto('/operator');

@@ -25,8 +25,14 @@ export function LibraryPage() {
   const {
     channels,
     sessions,
+    hasMoreSessions,
+    loadingMoreSessions,
+    loadMoreSessions,
     clips,
     totalClips,
+    hasMoreClips,
+    loadingMoreClips,
+    loadMoreClips,
     selectedChannel,
     setSelectedChannel,
     selectedSession,
@@ -186,6 +192,9 @@ export function LibraryPage() {
           clips={clips}
           total={totalClips}
           pending={pendingClips}
+          hasMore={hasMoreClips}
+          loadingMore={loadingMoreClips}
+          onLoadMore={() => void loadMoreClips()}
           viewMode={viewMode}
           selectedClipIds={selectedClipIds}
           busyClipId={busyClipId}
@@ -202,6 +211,9 @@ export function LibraryPage() {
         <SessionFolderList
           sessions={sessions}
           pending={pendingSessions}
+          hasMore={hasMoreSessions}
+          loadingMore={loadingMoreSessions}
+          onLoadMore={() => void loadMoreSessions()}
           viewMode={viewMode}
           onSelectSession={session => setSelectedSession(session)}
           onDirectDownloadSession={session =>

@@ -67,3 +67,12 @@
 - [x] Support `channel_id: "unassigned"` ZIP exports in `serving/api/schemas.py` and `serving/api/export_manager.py` (`s.channel_id IS NULL`).
 - [x] Implement global Google Drive-style `DownloadTrayProvider` & `DownloadTray` with SSE + 1500ms polling fallback, once-only auto-download on `READY`, direct MP4 records, retry, collapse, and dismiss.
 - [x] Upgrade `/library` to a Google Drive-style table-first explorer (`List | Grid` persisted in `localStorage`) with 1-click folder/clip downloads, options modal, and mobile stacked layout.
+
+---
+
+## Trace Phase 2 - 2-Level Trace UI, Load-More Pagination, Global Skeletons & Bottom Sidebar Toggle
+
+- [x] Move the desktop sidebar collapse/expand toggle to the bottom of `<aside>` while keeping the top brand bar fixed at `h-16` so navigation links do not shift vertically.
+- [x] Add reusable layout-matched skeleton primitives in `serving/web/src/shared/ui/skeleton.tsx` and replace all plain `"Loading..."` placeholders across User and Operator views.
+- [x] Implement the 2-level Session & Highlight Trace UI (`SessionFunnelBar`, `HighlightLineagePanel`, `StageAccordionPanel`, Hybrid `TraceSpanInspector`, honest `trace-no-data-card`, deep links to `?view=highlight&clip_id=...`, and external `searchParams` sync).
+- [x] Add incremental `Load more` pagination across Session Trace (`30` spans / `10` lineage segments), Logs & Alerts (`30` events), Shorts Library (`20` sessions / `24` shorts), and Livestream Sessions (`20` sessions via `21`-row lookahead).

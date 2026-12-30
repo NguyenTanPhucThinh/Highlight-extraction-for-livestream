@@ -1,11 +1,14 @@
 import { act, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../../shared/api/client';
 import {
   health,
+  highlightLineage,
+  highlightLineageNextSegments,
   libraryClips,
+  noTraceSessionSummary,
   operatorDataflow,
   operatorKafka,
   operatorKafkaUnavailable,
@@ -14,7 +17,7 @@ import {
   operatorSessionTrace,
   sessionDetail,
   sessionId,
-  synthesizedSessionTrace,
+  sessionTraceSummary,
   telemetry,
 } from '../../test/fixtures';
 import { ClipPreviewModal } from '../library/ClipPreviewModal';
@@ -132,14 +135,87 @@ describe('Operator Console screens', () => {
     expect(dfSpy).toHaveBeenLastCalledWith({ session_id: sessionId, window_minutes: 15 }, expect.any(AbortSignal));
   });
 
-  it('renders SessionTracePage waterfall, synthesized badge, deep-link entity selection, and Retry action', async () => {
+  it('renders 2-level SessionTracePage with 7-stage funnel, highlight lineage, grouped segment Load more, By Stage lazy accordion, All Spans pagination, Hybrid Inspector, and honest no-trace card', async () => {
     const user = userEvent.setup();
     const pendingClipId = sessionDetail.highlights[1].clip!.clip_id;
+    const failedLineage = {
+      ...highlightLineage,
+      clip_id: pendingClipId,
+      highlight_id: 'second',
+      highlight_summary: {
+        ...highlightLineage.highlight_summary,
+        clip_id: pendingClipId,
+        highlight_id: 'second',
+        rank: 2,
+        vlm_status: 'FAILED' as const,
+        product_name: null,
+        price_text: null,
+        promo_text: null,
+      },
+      steps: highlightLineage.steps.map(step =>
+        step.step_number === 7
+          ? {
+              ...step,
+              status: 'FAILED' as const,
+              failed_count: 1,
+              succeeded_count: 0,
+              error_message: 'VLM provider request timed out after 3000ms',
+              spans: [operatorSessionTrace.spans[2]],
+            }
+          : step,
+      ),
+    };
+
     vi.spyOn(api, 'sessions').mockResolvedValue([sessionDetail]);
+    const summarySpy = vi
+      .spyOn(api, 'getOperatorSessionTraceSummary')
+      .mockResolvedValue(sessionTraceSummary);
+    const lineageSpy = vi
+      .spyOn(api, 'getOperatorHighlightLineage')
+      .mockImplementation(async (_sid, cid, params) => {
+        if (cid === pendingClipId) return failedLineage;
+        if ((params?.segment_offset ?? 0) >= 10) return highlightLineageNextSegments;
+        return highlightLineage;
+      });
     const traceSpy = vi
       .spyOn(api, 'getOperatorSessionTrace')
-      .mockResolvedValueOnce(operatorSessionTrace)
-      .mockResolvedValueOnce(synthesizedSessionTrace);
+      .mockResolvedValueOnce({
+        ...operatorSessionTrace,
+        spans: [operatorSessionTrace.spans[2]],
+        total: 2,
+        has_more: true,
+        limit: 30,
+        offset: 0,
+      })
+      .mockResolvedValueOnce({
+        ...operatorSessionTrace,
+        spans: [operatorSessionTrace.spans[0]],
+        total: 2,
+        has_more: false,
+        limit: 30,
+        offset: 1,
+      })
+      .mockResolvedValueOnce({
+        ...operatorSessionTrace,
+        total: 4,
+        has_more: true,
+        limit: 30,
+        offset: 0,
+      })
+      .mockResolvedValueOnce({
+        ...operatorSessionTrace,
+        spans: [
+          {
+            ...operatorSessionTrace.spans[0],
+            trace_id: 999,
+            entity_id: '1',
+          },
+        ],
+        total: 4,
+        has_more: false,
+        limit: 30,
+        offset: 3,
+      });
     const retrySpy = vi.spyOn(api, 'retryOperatorTarget').mockResolvedValue({
       accepted: true,
       target_type: 'clip_vlm',
@@ -157,17 +233,24 @@ describe('Operator Console screens', () => {
       </MemoryRouter>,
     );
 
-    const rows = await screen.findAllByTestId('trace-span-row');
-    expect(rows).toHaveLength(3);
-    expect(traceSpy).toHaveBeenCalledWith(
+    const funnel = await screen.findByTestId('session-funnel-bar');
+    for (const label of ['Capture', 'STT', 'Encode', 'Model2', 'Expand', 'Cut', 'VLM']) {
+      expect(funnel).toHaveTextContent(label);
+    }
+
+    expect(summarySpy).toHaveBeenCalledWith(sessionId, expect.any(AbortSignal));
+    expect(screen.getByTestId('trace-tab-highlight')).toHaveAttribute('aria-selected', 'true');
+    expect(lineageSpy).toHaveBeenCalledWith(
       sessionId,
-      expect.objectContaining({ entity_id: pendingClipId, entity_type: 'clip' }),
+      pendingClipId,
+      { segment_offset: 0, segment_limit: 10 },
       expect.any(AbortSignal),
     );
 
-    const inspector = screen.getByTestId('trace-span-inspector');
+    const inspector = await screen.findByTestId('trace-span-inspector');
+    expect(within(inspector).getByTestId('inspector-business-card')).toBeInTheDocument();
+    expect(within(inspector).getByTestId('inspector-technical-card')).toBeInTheDocument();
     expect(inspector).toHaveTextContent('VLM provider request timed out after 3000ms');
-    expect(inspector).toHaveTextContent('vlm-worker-1');
     expect(within(inspector).getByRole('link', { name: /Open Session in User Workspace/i })).toHaveAttribute(
       'href',
       `/sessions/${sessionId}`,
@@ -179,7 +262,76 @@ describe('Operator Console screens', () => {
       target_id: pendingClipId,
       session_id: sessionId,
     });
-    expect(await screen.findByText(/Historical synthesized spans/i)).toBeInTheDocument();
+
+    // Switch to highlight #1, expand grouped step 1, and load more segments
+    const hlItems = screen.getAllByTestId('lineage-highlight-item');
+    await user.click(hlItems[0]);
+    expect(await screen.findByText(/12 segments · avg 140 ms/i)).toBeInTheDocument();
+
+    await user.click(screen.getByTestId('lineage-step-expand-1'));
+    expect(screen.getAllByTestId('lineage-segment-span')).toHaveLength(10);
+    await user.click(screen.getByTestId('load-more-segments'));
+    expect(await screen.findAllByTestId('lineage-segment-span')).toHaveLength(12);
+
+    // Click funnel stage -> switches to By Stage tab & lazily fetches stage spans + Load more
+    await user.click(screen.getByTestId('funnel-stage-vlm_enrich'));
+    expect(screen.getByTestId('trace-tab-stage')).toHaveAttribute('aria-selected', 'true');
+    expect(await screen.findByTestId('load-more-stage-vlm_enrich')).toBeInTheDocument();
+    await user.click(screen.getByTestId('load-more-stage-vlm_enrich'));
+    expect(await screen.findAllByTestId('stage-accordion-span-row')).toHaveLength(2);
+
+    // Switch to All Spans tab -> fetches batch 30 + Load more
+    await user.click(screen.getByTestId('trace-tab-all'));
+    expect(await screen.findByTestId('load-more-trace-spans')).toBeInTheDocument();
+    await user.click(screen.getByTestId('load-more-trace-spans'));
+    expect(await screen.findAllByTestId('trace-span-row')).toHaveLength(4);
+    expect(traceSpy).toHaveBeenCalled();
+
+    // Honest missing-trace state removes synthesized banner & pills
+    summarySpy.mockResolvedValueOnce(noTraceSessionSummary);
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    const noDataCard = await screen.findByTestId('trace-no-data-card');
+    expect(noDataCard).toHaveTextContent('before fine-grained trace instrumentation was enabled');
+    expect(screen.queryByTestId('trace-synthesized-banner')).not.toBeInTheDocument();
+    expect(screen.getByTestId('operator-trace-page')).not.toHaveTextContent(/synthesized/i);
+  });
+
+  it('syncs active tab, stage, and filters when searchParams change externally while SessionTracePage is mounted', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, 'sessions').mockResolvedValue([sessionDetail]);
+    vi.spyOn(api, 'getOperatorSessionTraceSummary').mockResolvedValue(sessionTraceSummary);
+    vi.spyOn(api, 'getOperatorHighlightLineage').mockResolvedValue(highlightLineage);
+    const traceSpy = vi.spyOn(api, 'getOperatorSessionTrace').mockResolvedValue(operatorSessionTrace);
+
+    function Harness() {
+      return (
+        <div>
+          <Link to={`/operator/sessions/${sessionId}/trace?view=all&status=FAILED&only_slow_or_failed=true`}>
+            External Link To Failed
+          </Link>
+          <SessionTracePage />
+        </div>
+      );
+    }
+
+    render(
+      <MemoryRouter initialEntries={[`/operator/sessions/${sessionId}/trace?view=highlight&clip_id=${libraryClips[0].clip_id}`]}>
+        <Routes>
+          <Route path="/operator/sessions/:sessionId/trace" element={<Harness />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await screen.findByTestId('session-funnel-bar');
+    expect(screen.getByTestId('trace-tab-highlight')).toHaveAttribute('aria-selected', 'true');
+
+    await user.click(screen.getByRole('link', { name: 'External Link To Failed' }));
+    expect(screen.getByTestId('trace-tab-all')).toHaveAttribute('aria-selected', 'true');
+    expect(traceSpy).toHaveBeenLastCalledWith(
+      sessionId,
+      expect.objectContaining({ status: 'FAILED', only_slow_or_failed: true, limit: 30, offset: 0 }),
+      expect.any(AbortSignal),
+    );
   });
 
   it('renders KafkaBrokersPage 7 topics, partition expansion, Spark checkpoint card, DLQ retry, and unavailable banner', async () => {
@@ -249,9 +401,22 @@ describe('Operator Console screens', () => {
     expect(modelsTable).toHaveTextContent('gemini-2.5-flash');
   });
 
-  it('renders OperatorLogsPage with filters, SSE pause/resume buffering, Apply updates, and one-click retry', async () => {
+  it('renders OperatorLogsPage with filters, Load more pagination, SSE pause/resume buffering, Apply updates, and one-click retry', async () => {
     const user = userEvent.setup();
-    vi.spyOn(api, 'getOperatorLogs').mockResolvedValue(operatorLogs);
+    const logsSpy = vi
+      .spyOn(api, 'getOperatorLogs')
+      .mockResolvedValueOnce({ ...operatorLogs, total: 3, has_more: true })
+      .mockResolvedValueOnce({
+        total: 3,
+        has_more: false,
+        items: [
+          {
+            ...operatorLogs.items[1],
+            id: 'trace-100',
+            message: 'collect_segment succeeded for segment 0',
+          },
+        ],
+      });
     const retrySpy = vi.spyOn(api, 'retryOperatorTarget').mockResolvedValue({
       accepted: true,
       target_type: 'clip_vlm',
@@ -269,6 +434,11 @@ describe('Operator Console screens', () => {
 
     const rows = await screen.findAllByTestId('operator-log-row');
     expect(rows).toHaveLength(2);
+    expect(screen.getByText('Showing 2 of 3 events')).toBeInTheDocument();
+
+    await user.click(screen.getByTestId('load-more-logs'));
+    expect(logsSpy).toHaveBeenLastCalledWith(expect.objectContaining({ limit: 30, offset: 2 }));
+    expect(await screen.findAllByTestId('operator-log-row')).toHaveLength(3);
 
     // Pause SSE, push alert, verify buffered count, then Apply updates
     await user.click(screen.getByTestId('operator-stream-toggle'));
@@ -299,7 +469,7 @@ describe('Operator Console screens', () => {
     expect(retrySpy).toHaveBeenCalled();
   });
 
-  it('includes Inspect in Operator Trace clip deep link in ClipPreviewModal', () => {
+  it('includes Inspect in Operator Trace highlight lineage deep link in ClipPreviewModal', () => {
     render(
       <MemoryRouter>
         <ClipPreviewModal clip={libraryClips[0]} onClose={vi.fn()} onQuickReview={vi.fn()} busy={false} />
@@ -308,7 +478,7 @@ describe('Operator Console screens', () => {
 
     expect(screen.getByTestId('clip-inspect-trace-link')).toHaveAttribute(
       'href',
-      `/operator/sessions/${libraryClips[0].session_id}/trace?entity_id=${libraryClips[0].clip_id}&entity_type=clip`,
+      `/operator/sessions/${libraryClips[0].session_id}/trace?view=highlight&clip_id=${libraryClips[0].clip_id}`,
     );
   });
 

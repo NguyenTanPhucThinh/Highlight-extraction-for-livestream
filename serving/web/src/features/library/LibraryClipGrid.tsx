@@ -7,6 +7,7 @@ import { cn } from '../../shared/lib/utils';
 import { Badge } from '../../shared/ui/badge';
 import { Button } from '../../shared/ui/button';
 import { Card } from '../../shared/ui/card';
+import { CardGridSkeleton, TableRowsSkeleton } from '../../shared/ui/skeleton';
 import { confidenceTier } from '../clips/ConfidenceBadgePopover';
 
 function reviewLabel(status: ClipReviewStatus): string {
@@ -59,6 +60,9 @@ export function LibraryClipGrid({
   clips,
   total,
   pending,
+  hasMore = false,
+  loadingMore = false,
+  onLoadMore,
   viewMode = 'list',
   selectedClipIds,
   busyClipId,
@@ -70,6 +74,9 @@ export function LibraryClipGrid({
   clips: LibraryClipItem[];
   total: number;
   pending: boolean;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
   viewMode?: 'list' | 'grid';
   selectedClipIds: string[];
   busyClipId: string | null;
@@ -79,12 +86,10 @@ export function LibraryClipGrid({
   onDirectDownloadClip: (clip: LibraryClipItem) => void;
 }) {
   if (pending) {
-    return (
-      <Card>
-        <p role="status" className="text-sm text-muted">
-          Loading shorts...
-        </p>
-      </Card>
+    return viewMode === 'grid' ? (
+      <CardGridSkeleton cards={6} columnsClassName="md:grid-cols-2 xl:grid-cols-3" label="Loading shorts..." />
+    ) : (
+      <TableRowsSkeleton rows={5} columns={6} label="Loading shorts..." />
     );
   }
 
@@ -241,9 +246,26 @@ export function LibraryClipGrid({
                   </tr>
                 );
               })}
+              {loadingMore && (
+                <TableRowsSkeleton asTableRows rows={2} columns={6} label="Loading more shorts..." />
+              )}
             </tbody>
           </table>
         </div>
+        {hasMore && onLoadMore && (
+          <div className="flex justify-end">
+            <Button
+              type="button"
+              variant="outline"
+              data-testid="load-more-library-clips"
+              disabled={loadingMore}
+              onClick={onLoadMore}
+              className="min-h-11"
+            >
+              {loadingMore ? 'Loading more...' : 'Load more'}
+            </Button>
+          </div>
+        )}
       </div>
     );
   }
@@ -362,6 +384,23 @@ export function LibraryClipGrid({
           );
         })}
       </div>
+      {loadingMore && (
+        <CardGridSkeleton cards={3} columnsClassName="md:grid-cols-2 xl:grid-cols-3" label="Loading more shorts..." />
+      )}
+      {hasMore && onLoadMore && (
+        <div className="flex justify-end">
+          <Button
+            type="button"
+            variant="outline"
+            data-testid="load-more-library-clips"
+            disabled={loadingMore}
+            onClick={onLoadMore}
+            className="min-h-11"
+          >
+            {loadingMore ? 'Loading more...' : 'Load more'}
+          </Button>
+        </div>
+      )}
     </div>
   );
 }

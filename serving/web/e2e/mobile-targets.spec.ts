@@ -38,7 +38,7 @@ for (const [layout, width, height, isMobile] of [
       await page.route('**/api/v1/sessions/stream', route => route.fulfill({ status: 204 }));
       await page.route('**/api/v1/channels', route => route.fulfill({ json: channels }));
       await page.route('**/api/v1/settings/collector', route => route.fulfill({ json: collectorSettings }));
-      await page.route('**/api/v1/sessions', route => route.fulfill({ json: [ready, active] }));
+      await page.route(/\/api\/v1\/sessions(\?.*)?$/, route => route.fulfill({ json: [ready, active] }));
       await page.route(`**/api/v1/sessions/${sessionDetail.session_id}`, route => route.fulfill({ json: ready }));
       await page.route(`**/api/v1/sessions/${sessionDetail.session_id}/progress`, route =>
         route.fulfill({ json: sessionProgress }),
