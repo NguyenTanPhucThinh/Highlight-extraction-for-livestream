@@ -147,6 +147,13 @@ EXPECTED_ENV_VALUES = {
     "VLM_TIMEOUT_SEC": "30",
     "VLM_MAX_RETRIES": "3",
     "VLM_RATE_LIMIT_RPM": "30",
+    "EXPLANATION_LLM_PROVIDER": "mock",
+    "EXPLANATION_LLM_API_KEY": "",
+    "EXPLANATION_LLM_BASE_URL": "",
+    "EXPLANATION_LLM_MODEL": "codex",
+    "EXPLANATION_LLM_TIMEOUT_SEC": "60",
+    "EXPLANATION_LLM_MAX_RETRIES": "3",
+    "EXPLANATION_LLM_RATE_LIMIT_RPM": "30",
     "API_HOST": "0.0.0.0",
     "API_PORT": "8000",
     "CORS_ORIGINS": "http://localhost:5173",
@@ -607,11 +614,13 @@ def test_env_example_matches_settings_fields_and_v2_defaults(settings):
     assert from_file.encoder_mode == "mock"
     assert from_file.model2_mode == "mock"
     assert from_file.vlm_provider == "mock"
+    assert from_file.explanation_llm_provider == "mock"
     for secret_key in (
         "DEEPGRAM_API_KEY",
         "GOOGLE_APPLICATION_CREDENTIALS",
         "AZURE_SPEECH_KEY",
         "VLM_API_KEY",
+        "EXPLANATION_LLM_API_KEY",
         "SIGN_API_KEY",
         "TIKTOK_SESSIONID",
     ):
@@ -635,6 +644,11 @@ def test_env_example_matches_settings_fields_and_v2_defaults(settings):
     assert from_file.model_service_url == "http://localhost:8001"
     assert from_file.vlm_base_url == ""
     assert from_file.vlm_model == "gemini-2.5-flash"
+    assert from_file.explanation_llm_base_url == ""
+    assert from_file.explanation_llm_model == "codex"
+    assert from_file.explanation_llm_timeout_sec == 60.0
+    assert from_file.explanation_llm_max_retries == 3
+    assert from_file.explanation_llm_rate_limit_rpm == 30
     assert from_file.collector_max_concurrent_channels == 2
 
 
@@ -667,12 +681,52 @@ def test_settings_secret_values_are_excluded_from_repr(settings):
         "google_application_credentials": "google-secret-sentinel",
         "azure_speech_key": "azure-secret-sentinel",
         "vlm_api_key": "vlm-secret-sentinel",
+        "explanation_llm_api_key": "explanation-llm-secret-sentinel",
         "sign_api_key": "sign-secret-sentinel",
         "tiktok_sessionid": "tiktok-secret-sentinel",
     }
     rendered = repr(Settings(**(settings.model_dump() | secret_overrides)))
     for sentinel in secret_overrides.values():
         assert sentinel not in rendered
+
+
+@pytest.mark.parametrize(
+    "provider",
+    ["mock", "gemini", "openai_compatible", "disabled"],
+)
+def test_settings_accepts_all_explanation_llm_providers_and_boundary_values(settings, provider):
+    base = settings.model_dump()
+    parsed = Settings(
+        **(
+            base
+            | {
+                "explanation_llm_provider": provider,
+                "explanation_llm_max_retries": 0,
+                "explanation_llm_rate_limit_rpm": 1,
+            }
+        )
+    )
+    assert parsed.explanation_llm_provider == provider
+    assert parsed.explanation_llm_max_retries == 0
+    assert parsed.explanation_llm_rate_limit_rpm == 1
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        {"explanation_llm_provider": "anthropic"},
+        {"explanation_llm_timeout_sec": 0.0},
+        {"explanation_llm_timeout_sec": -1.0},
+        {"explanation_llm_max_retries": -1},
+        {"explanation_llm_rate_limit_rpm": 0},
+    ],
+)
+def test_settings_rejects_invalid_explanation_llm_fields(settings, mutation):
+    base = settings.model_dump()
+    Settings(**base)
+    assert len(mutation) == 1
+    with pytest.raises(ValidationError):
+        Settings(**(base | mutation))
 
 
 @pytest.mark.parametrize(
@@ -1765,6 +1819,7 @@ def test_vlm_explanation_contracts_and_backward_compatibility():
 
     legacy_resp = response_cls(provider="mock", model="mock-vlm", latency_ms=5, best_frame_index=4)
     assert legacy_resp.explanation is None
+    assert legacy_resp.visual_summary is None
 
     rich_resp = response_cls(
         provider="mock",
@@ -1772,9 +1827,259 @@ def test_vlm_explanation_contracts_and_backward_compatibility():
         latency_ms=5,
         product_name="Ao thun cotton",
         best_frame_index=4,
+        visual_summary="Host holds up cotton tee with 99k price overlay.",
         explanation=explanation,
     )
     assert response_cls.model_validate_json(rich_resp.model_dump_json()) == rich_resp
+
+
+def test_highlight_explanation_split_contracts_and_protocol():
+    explanation_cls = _symbol(stt, "HighlightExplanation")
+    evidence_cls = _symbol(stt, "HighlightEvidenceItem")
+    expl_req_cls = _symbol(stt, "HighlightExplanationRequest")
+    expl_resp_cls = _symbol(stt, "HighlightExplanationResponse")
+    expl_provider_cls = _symbol(stt, "HighlightExplanationProvider")
+
+    minimal_req = expl_req_cls(
+        session_id=SESSION_ID,
+        clip_id=CLIP_ID,
+        highlight_id=HIGHLIGHT_ID,
+        start_sec=10.0,
+        end_sec=60.0,
+    )
+    assert minimal_req.clip_start_sec is None
+    assert minimal_req.clip_end_sec is None
+    assert minimal_req.product_name is None
+    assert minimal_req.price_text is None
+    assert minimal_req.promo_text is None
+    assert minimal_req.product_confidence == 0.0
+    assert minimal_req.best_frame_index == 0
+    assert minimal_req.visual_summary is None
+    assert minimal_req.transcript == ""
+    assert minimal_req.transcript_segments is None
+    assert minimal_req.shopping_snapshots == []
+    assert minimal_req.interaction_stats is None
+    assert minimal_req.boundary_context is None
+
+    rich_req = expl_req_cls(
+        session_id=SESSION_ID,
+        clip_id=CLIP_ID,
+        highlight_id=HIGHLIGHT_ID,
+        start_sec=10.0,
+        end_sec=60.0,
+        clip_start_sec=12.0,
+        clip_end_sec=58.0,
+        product_name="Ao thun cotton",
+        price_text="99.000d",
+        promo_text="Freeship hom nay",
+        product_confidence=0.92,
+        best_frame_index=6,
+        visual_summary="Host demonstrates fabric stretch with 99k sticker.",
+        transcript="Ao thun cotton 99k freeship hom nay",
+        transcript_segments=[{"start_sec": 14.0, "end_sec": 18.0, "text": "Ao thun cotton 99k"}],
+        shopping_snapshots=[SHOPPING_SNAPSHOT],
+        interaction_stats={"comments_count": 20, "sales_keywords_count": 7},
+        boundary_context={"seed_frame": 6, "expansion_mode": "learned"},
+    )
+    assert expl_req_cls.model_validate_json(rich_req.model_dump_json()) == rich_req
+
+    empty_resp = expl_resp_cls(provider="mock", model="codex", latency_ms=0)
+    assert empty_resp.explanation is None
+
+    explanation = explanation_cls(
+        highlight_type="flash_deal",
+        summary="Deal hot ao thun cotton 99k freeship trong phien live.",
+        special_reason="Luong binh luan va tu khoa chot don tang manh.",
+        evidence=[
+            evidence_cls(
+                source_type="transcript",
+                timestamp_sec=15.0,
+                quote="Ao thun cotton 99k",
+            )
+        ],
+        confidence=0.9,
+    )
+    rich_resp = expl_resp_cls(
+        provider="openai_compatible",
+        model="codex",
+        latency_ms=45,
+        explanation=explanation,
+    )
+    assert expl_resp_cls.model_validate_json(rich_resp.model_dump_json()) == rich_resp
+
+    assert isinstance(expl_provider_cls, type) and getattr(expl_provider_cls, "_is_protocol", False) is True
+    assert get_type_hints(expl_provider_cls) == {"name": str}
+    assert get_type_hints(expl_provider_cls.explain) == {"request": expl_req_cls, "return": expl_resp_cls}
+
+
+@pytest.mark.parametrize(
+    ("model_name", "base", "mutation"),
+    [
+        (
+            "HighlightExplanationRequest",
+            {
+                "session_id": SESSION_ID,
+                "clip_id": CLIP_ID,
+                "highlight_id": HIGHLIGHT_ID,
+                "start_sec": 10.0,
+                "end_sec": 60.0,
+            },
+            {"start_sec": -0.1},
+        ),
+        (
+            "HighlightExplanationRequest",
+            {
+                "session_id": SESSION_ID,
+                "clip_id": CLIP_ID,
+                "highlight_id": HIGHLIGHT_ID,
+                "start_sec": 0.0,
+                "end_sec": 60.0,
+            },
+            {"end_sec": 0.0},
+        ),
+        (
+            "HighlightExplanationRequest",
+            {
+                "session_id": SESSION_ID,
+                "clip_id": CLIP_ID,
+                "highlight_id": HIGHLIGHT_ID,
+                "start_sec": 10.0,
+                "end_sec": 60.0,
+            },
+            {"end_sec": 10.0},
+        ),
+        (
+            "HighlightExplanationRequest",
+            {
+                "session_id": SESSION_ID,
+                "clip_id": CLIP_ID,
+                "highlight_id": HIGHLIGHT_ID,
+                "start_sec": 10.0,
+                "end_sec": 60.0,
+            },
+            {"end_sec": 5.0},
+        ),
+        (
+            "HighlightExplanationRequest",
+            {
+                "session_id": SESSION_ID,
+                "clip_id": CLIP_ID,
+                "highlight_id": HIGHLIGHT_ID,
+                "start_sec": 10.0,
+                "end_sec": 60.0,
+            },
+            {"clip_start_sec": -0.1},
+        ),
+        (
+            "HighlightExplanationRequest",
+            {
+                "session_id": SESSION_ID,
+                "clip_id": CLIP_ID,
+                "highlight_id": HIGHLIGHT_ID,
+                "start_sec": 10.0,
+                "end_sec": 60.0,
+            },
+            {"clip_end_sec": 0.0},
+        ),
+        (
+            "HighlightExplanationRequest",
+            {
+                "session_id": SESSION_ID,
+                "clip_id": CLIP_ID,
+                "highlight_id": HIGHLIGHT_ID,
+                "start_sec": 10.0,
+                "end_sec": 60.0,
+                "clip_start_sec": 20.0,
+                "clip_end_sec": 50.0,
+            },
+            {"clip_end_sec": 20.0},
+        ),
+        (
+            "HighlightExplanationRequest",
+            {
+                "session_id": SESSION_ID,
+                "clip_id": CLIP_ID,
+                "highlight_id": HIGHLIGHT_ID,
+                "start_sec": 10.0,
+                "end_sec": 60.0,
+                "clip_start_sec": 25.0,
+                "clip_end_sec": 50.0,
+            },
+            {"clip_end_sec": 20.0},
+        ),
+        (
+            "HighlightExplanationRequest",
+            {
+                "session_id": SESSION_ID,
+                "clip_id": CLIP_ID,
+                "highlight_id": HIGHLIGHT_ID,
+                "start_sec": 10.0,
+                "end_sec": 60.0,
+            },
+            {"product_confidence": -0.01},
+        ),
+        (
+            "HighlightExplanationRequest",
+            {
+                "session_id": SESSION_ID,
+                "clip_id": CLIP_ID,
+                "highlight_id": HIGHLIGHT_ID,
+                "start_sec": 10.0,
+                "end_sec": 60.0,
+            },
+            {"product_confidence": 1.01},
+        ),
+        (
+            "HighlightExplanationRequest",
+            {
+                "session_id": SESSION_ID,
+                "clip_id": CLIP_ID,
+                "highlight_id": HIGHLIGHT_ID,
+                "start_sec": 10.0,
+                "end_sec": 60.0,
+            },
+            {"best_frame_index": -1},
+        ),
+        (
+            "HighlightExplanationRequest",
+            {
+                "session_id": SESSION_ID,
+                "clip_id": CLIP_ID,
+                "highlight_id": HIGHLIGHT_ID,
+                "start_sec": 10.0,
+                "end_sec": 60.0,
+            },
+            {"start_sec": float("nan")},
+        ),
+        (
+            "HighlightExplanationRequest",
+            {
+                "session_id": SESSION_ID,
+                "clip_id": CLIP_ID,
+                "highlight_id": HIGHLIGHT_ID,
+                "start_sec": 10.0,
+                "end_sec": 60.0,
+            },
+            {"extra_key": "forbidden"},
+        ),
+        (
+            "HighlightExplanationResponse",
+            {"provider": "mock", "model": "codex", "latency_ms": 0},
+            {"latency_ms": -1},
+        ),
+        (
+            "HighlightExplanationResponse",
+            {"provider": "mock", "model": "codex", "latency_ms": 0},
+            {"extra_key": "forbidden"},
+        ),
+    ],
+)
+def test_highlight_explanation_contracts_reject_invalid_fields(model_name, base, mutation):
+    model_cls = _symbol(stt, model_name)
+    model_cls.model_validate(base)
+    assert len(mutation) == 1
+    with pytest.raises(ValidationError):
+        model_cls.model_validate(base | mutation)
 
 
 def test_sqlite_compat_schema_statements_executes_and_enforces_checks(tmp_path):
@@ -2315,6 +2620,17 @@ def test_compose_profiles_memory_healthchecks_and_wiring():
     assert "STT_PROVIDER" in services["feature-fanout"]["environment"]
     assert "MODEL_SERVICE_URL" in services["feature-fanout"]["environment"]
     assert "VLM_PROVIDER" in services["vlm-worker"]["environment"]
+    for expl_key in (
+        "EXPLANATION_LLM_PROVIDER",
+        "EXPLANATION_LLM_API_KEY",
+        "EXPLANATION_LLM_BASE_URL",
+        "EXPLANATION_LLM_MODEL",
+        "EXPLANATION_LLM_TIMEOUT_SEC",
+        "EXPLANATION_LLM_MAX_RETRIES",
+        "EXPLANATION_LLM_RATE_LIMIT_RPM",
+    ):
+        assert expl_key in services["vlm-worker"]["environment"]
+    assert services["vlm-worker"].get("extra_hosts") == ["host.docker.internal:host-gateway"]
     bindings = {
         "postgres": ["127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"],
         "minio": ["127.0.0.1:${MINIO_HOST_PORT:-9000}:9000", "127.0.0.1:${MINIO_CONSOLE_HOST_PORT:-9001}:9001"],

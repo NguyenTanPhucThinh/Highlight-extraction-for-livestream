@@ -131,6 +131,15 @@ class Settings(BaseSettings):
     vlm_max_retries: int = Field(default=3, ge=0)
     vlm_rate_limit_rpm: int = Field(default=30, ge=1)
 
+    # --- Pipeline 3: async post-clip explanation LLM enrichment ---
+    explanation_llm_provider: Literal["mock", "gemini", "openai_compatible", "disabled"] = "mock"
+    explanation_llm_api_key: str = Field(default="", repr=False)
+    explanation_llm_base_url: str = ""
+    explanation_llm_model: str = "codex"
+    explanation_llm_timeout_sec: float = Field(default=60.0, gt=0.0)
+    explanation_llm_max_retries: int = Field(default=3, ge=0)
+    explanation_llm_rate_limit_rpm: int = Field(default=30, ge=1)
+
     # --- FastAPI and React/Vite web workspace ---
     api_host: str = "0.0.0.0"
     api_port: int = Field(default=8000, ge=1, le=65535)

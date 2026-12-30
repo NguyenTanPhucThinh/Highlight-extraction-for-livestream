@@ -304,6 +304,8 @@ services:
     <<: *app
     mem_limit: 256m
     restart: on-failure
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       VLM_PROVIDER: ${VLM_PROVIDER:-mock}
       VLM_API_KEY: ${VLM_API_KEY:-}
@@ -312,6 +314,13 @@ services:
       VLM_TIMEOUT_SEC: ${VLM_TIMEOUT_SEC:-30}
       VLM_MAX_RETRIES: ${VLM_MAX_RETRIES:-3}
       VLM_RATE_LIMIT_RPM: ${VLM_RATE_LIMIT_RPM:-30}
+      EXPLANATION_LLM_PROVIDER: ${EXPLANATION_LLM_PROVIDER:-mock}
+      EXPLANATION_LLM_API_KEY: ${EXPLANATION_LLM_API_KEY:-}
+      EXPLANATION_LLM_BASE_URL: ${EXPLANATION_LLM_BASE_URL:-}
+      EXPLANATION_LLM_MODEL: ${EXPLANATION_LLM_MODEL:-codex}
+      EXPLANATION_LLM_TIMEOUT_SEC: ${EXPLANATION_LLM_TIMEOUT_SEC:-60}
+      EXPLANATION_LLM_MAX_RETRIES: ${EXPLANATION_LLM_MAX_RETRIES:-3}
+      EXPLANATION_LLM_RATE_LIMIT_RPM: ${EXPLANATION_LLM_RATE_LIMIT_RPM:-30}
       DEPLOYMENT_MODE: ${DEPLOYMENT_MODE:-served_ai}
     build:
       context: ..

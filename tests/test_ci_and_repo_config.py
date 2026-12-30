@@ -88,14 +88,20 @@ def test_env_example_has_unique_keys_and_safe_defaults() -> None:
         assert key not in env_vars, f".env.example:{lineno}: duplicate key '{key}'"
         env_vars[key] = value.strip()
 
-    for mock_key in ("STT_PROVIDER", "ENCODER_MODE", "MODEL2_MODE", "VLM_PROVIDER"):
+    for mock_key in ("STT_PROVIDER", "ENCODER_MODE", "MODEL2_MODE", "VLM_PROVIDER", "EXPLANATION_LLM_PROVIDER"):
         assert env_vars.get(mock_key) == "mock"
     assert env_vars.get("CLIP_MAX_AV_SYNC_DRIFT_SEC") == "0.05"
+    assert env_vars.get("EXPLANATION_LLM_BASE_URL") == ""
+    assert env_vars.get("EXPLANATION_LLM_MODEL") == "codex"
+    assert env_vars.get("EXPLANATION_LLM_TIMEOUT_SEC") == "60"
+    assert env_vars.get("EXPLANATION_LLM_MAX_RETRIES") == "3"
+    assert env_vars.get("EXPLANATION_LLM_RATE_LIMIT_RPM") == "30"
     for secret_key in (
         "DEEPGRAM_API_KEY",
         "GOOGLE_APPLICATION_CREDENTIALS",
         "AZURE_SPEECH_KEY",
         "VLM_API_KEY",
+        "EXPLANATION_LLM_API_KEY",
         "SIGN_API_KEY",
         "TIKTOK_SESSIONID",
     ):
