@@ -312,4 +312,20 @@ describe('LibraryPage', () => {
     expect(await screen.findByText('Showing 25 of 25 shorts')).toBeInTheDocument();
     expect(screen.queryByTestId('load-more-library-clips')).not.toBeInTheDocument();
   });
+
+  it('renders skeletons while library channels load without plain Loading... text', async () => {
+    let resolveChannels!: (val: typeof libraryChannels) => void;
+    const pending = new Promise<typeof libraryChannels>(resolve => {
+      resolveChannels = resolve;
+    });
+    vi.spyOn(api, 'getLibraryChannels').mockReturnValueOnce(pending);
+
+    renderLibrary();
+
+    expect(screen.getByRole('status', { name: /Loading channels/i })).toBeInTheDocument();
+    expect(screen.queryByText('Loading...')).not.toBeInTheDocument();
+
+    resolveChannels(libraryChannels);
+    expect(await screen.findByTestId('library-channel-list')).toBeInTheDocument();
+  });
 });

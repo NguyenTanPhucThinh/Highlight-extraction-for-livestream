@@ -58,4 +58,24 @@ describe('SessionsListPage', () => {
     expect(sessionsSpy).toHaveBeenNthCalledWith(3, { status: 'FAILED', limit: 21, offset: 0 }, expect.any(AbortSignal));
     expect(await screen.findByText('Showing 1 sessions')).toBeInTheDocument();
   });
+
+  it('renders TableRowsSkeleton while loading initial sessions without plain Loading... text', async () => {
+    let resolveSessions!: (val: (typeof sessionDetail)[]) => void;
+    const pending = new Promise<(typeof sessionDetail)[]>(resolve => {
+      resolveSessions = resolve;
+    });
+    vi.spyOn(api, 'sessions').mockReturnValueOnce(pending);
+
+    render(
+      <MemoryRouter>
+        <SessionsListPage />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByRole('status', { name: /Loading sessions/i })).toBeInTheDocument();
+    expect(screen.queryByText('Loading...')).not.toBeInTheDocument();
+
+    resolveSessions([sessionDetail]);
+    expect(await screen.findByText('Showing 1 sessions')).toBeInTheDocument();
+  });
 });

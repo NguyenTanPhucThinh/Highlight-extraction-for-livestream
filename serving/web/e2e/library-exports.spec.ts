@@ -1,5 +1,15 @@
 import { expect, test } from '@playwright/test';
-import { exportJobs, health, libraryChannels, libraryClips, librarySessions } from '../src/test/fixtures';
+import {
+  exportJobs,
+  health,
+  highlightLineage,
+  libraryChannels,
+  libraryClips,
+  librarySessions,
+  sessionDetail,
+  sessionId,
+  sessionTraceSummary,
+} from '../src/test/fixtures';
 import { captureScreenshot, mockClipMedia, verifyLayout, verifyTouchTarget } from './helpers';
 
 test('Google Drive Shorts Library, List|Grid toggle, Unassigned ZIP, Selection Bar, and Floating DownloadTray', async ({
@@ -373,4 +383,119 @@ test('Google Drive Shorts Library, List|Grid toggle, Unassigned ZIP, Selection B
   await expect(page).toHaveURL(/\/library$/);
   await expect(page.getByTestId('library-explorer')).toBeVisible();
   await verifyLayout(page);
+});
+
+test('delayed Library responses render skeletons, Level 2 & Level 3/Search Load more append items, and Preview Inspect opens Highlight Lineage', async ({
+  page,
+}) => {
+  const twentyOneSessions = Array.from({ length: 21 }, (_, idx) => ({
+    ...librarySessions[0],
+    session_id: idx === 0 ? sessionId : `lib-sess-${idx + 1}`,
+    room_title: `Library Session #${idx + 1}`,
+  }));
+  const twentyFiveClips = Array.from({ length: 25 }, (_, idx) => ({
+    ...libraryClips[0],
+    clip_id: idx === 0 ? libraryClips[0].clip_id : `lib-clip-${idx + 1}`,
+    rank: idx + 1,
+    product: {
+      ...libraryClips[0].product!,
+      product_name: `Short Product #${idx + 1}`,
+    },
+  }));
+
+  let releaseChannels!: () => void;
+  const channelsGate = new Promise<void>(resolve => {
+    releaseChannels = resolve;
+  });
+  let releaseSessions!: () => void;
+  const sessionsGate = new Promise<void>(resolve => {
+    releaseSessions = resolve;
+  });
+
+  await page.route('**/api/v1/health', route => route.fulfill({ json: health }));
+  await page.route('**/api/v1/sessions/stream', route => route.fulfill({ status: 204 }));
+  await page.route('**/api/v1/operator/stream', route => route.fulfill({ status: 204 }));
+  await page.route(/\/api\/v1\/sessions(\?.*)?$/, route => route.fulfill({ json: [sessionDetail] }));
+  await page.route('**/api/v1/library/channels', async route => {
+    await channelsGate;
+    await route.fulfill({ json: libraryChannels });
+  });
+  await page.route(`**/api/v1/library/channels/${libraryChannels[0].channel_id}/sessions*`, async route => {
+    const url = new URL(route.request().url());
+    const offset = Number(url.searchParams.get('offset') || '0');
+    const limit = Number(url.searchParams.get('limit') || '21');
+    if (offset === 0) {
+      await sessionsGate;
+    }
+    await route.fulfill({ json: twentyOneSessions.slice(offset, offset + limit) });
+  });
+  await page.route('**/api/v1/library/clips*', async route => {
+    const url = new URL(route.request().url());
+    const offset = Number(url.searchParams.get('offset') || '0');
+    const limit = Number(url.searchParams.get('limit') || '24');
+    await route.fulfill({
+      json: {
+        items: twentyFiveClips.slice(offset, offset + limit),
+        total: twentyFiveClips.length,
+        limit,
+        offset,
+      },
+    });
+  });
+  await page.route(`**/api/v1/operator/sessions/${sessionId}/trace/summary`, route =>
+    route.fulfill({ json: sessionTraceSummary }),
+  );
+  await page.route(`**/api/v1/operator/sessions/${sessionId}/highlights/*/lineage*`, route =>
+    route.fulfill({ json: highlightLineage }),
+  );
+  await mockClipMedia(page, [libraryClips[0].stream_url!]);
+
+  // 1. Delayed Level 1 renders skeleton instead of plain "Loading..."
+  await page.goto('/library');
+  await expect(page.getByRole('status', { name: /Loading channels/i })).toBeVisible();
+  await expect(page.getByText('Loading...')).toHaveCount(0);
+  releaseChannels();
+
+  // 2. Delayed Level 2 renders skeleton + Load more batch 20 appends cleanly
+  await page.getByTestId(`channel-folder-${libraryChannels[0].channel_id}`).click();
+  await expect(page.getByRole('status', { name: /Loading sessions/i })).toBeVisible();
+  releaseSessions();
+
+  await expect(page.getByText('Showing 20 sessions')).toBeVisible();
+  await page.getByTestId('load-more-library-sessions').click();
+  await expect(page.getByText('Showing 21 sessions')).toBeVisible();
+  await expect(page.getByText('Library Session #21')).toBeVisible();
+  await expect(page.getByTestId('load-more-library-sessions')).toHaveCount(0);
+
+  // 3. Level 3 Shorts Load more (batch 24) appends items and updates counts
+  await page.getByTestId(`session-folder-${sessionId}`).click();
+  await expect(page.getByText('Showing 24 of 25 shorts')).toBeVisible();
+  await page.getByTestId('load-more-library-clips').click();
+  await expect(page.getByText('Showing 25 of 25 shorts')).toBeVisible();
+  await expect(page.getByText('Short Product #25')).toBeVisible();
+  await expect(page.getByTestId('load-more-library-clips')).toHaveCount(0);
+
+  // 4. Cross-library Search Shorts Load more (batch 24)
+  await page.getByRole('navigation', { name: 'Library breadcrumb' }).getByRole('button', { name: 'All Channels' }).click();
+  const filterBar = page.getByTestId('cross-library-filter-bar');
+  await filterBar.getByLabel('Search shorts').fill('Product');
+  await expect(page.getByText('Showing 24 of 25 shorts')).toBeVisible();
+  await page.getByTestId('load-more-library-clips').click();
+  await expect(page.getByText('Showing 25 of 25 shorts')).toBeVisible();
+  await expect(page.getByText('Short Product #25')).toBeVisible();
+
+  // 5. Preview Modal -> "Inspect in Operator Trace" navigates directly to 7-step Highlight Lineage
+  await page.getByTestId('library-clip-list').getByRole('button', { name: 'Preview' }).first().click();
+  const inspectLink = page.getByTestId('clip-preview-modal').getByTestId('clip-inspect-trace-link');
+  await expect(inspectLink).toHaveAttribute(
+    'href',
+    `/operator/sessions/${sessionId}/trace?view=highlight&clip_id=${libraryClips[0].clip_id}`,
+  );
+  await inspectLink.click();
+
+  await expect(page).toHaveURL(
+    new RegExp(`/operator/sessions/${sessionId}/trace\\?view=highlight&clip_id=${libraryClips[0].clip_id}`),
+  );
+  await expect(page.getByTestId('trace-tab-highlight')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByTestId('lineage-step-row')).toHaveCount(7);
 });

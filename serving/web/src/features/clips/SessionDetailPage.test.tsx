@@ -324,4 +324,30 @@ describe('SessionDetailPage', () => {
     const engagement = await screen.findByTestId('session-engagement-summary');
     expect(engagement).toHaveTextContent('No data available');
   });
+
+  it('renders DetailPageSkeleton while session details load without plain Loading... text', async () => {
+    let resolveDetail!: (val: typeof sessionDetail) => void;
+    const pending = new Promise<typeof sessionDetail>(resolve => {
+      resolveDetail = resolve;
+    });
+    vi.spyOn(api, 'session').mockReturnValueOnce(pending);
+    vi.spyOn(api, 'getSessionProgress').mockResolvedValue(sessionProgress);
+
+    render(
+      <MemoryRouter initialEntries={[`/sessions/${sessionDetail.session_id}`]}>
+        <DownloadTrayProvider>
+          <Routes>
+            <Route path="/sessions/:sessionId" element={<SessionDetailPage />} />
+          </Routes>
+          <DownloadTray />
+        </DownloadTrayProvider>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByRole('status', { name: /Loading session/i })).toBeInTheDocument();
+    expect(screen.queryByText('Loading...')).not.toBeInTheDocument();
+
+    resolveDetail(sessionDetail);
+    expect(await screen.findByTestId('session-detail-view')).toBeInTheDocument();
+  });
 });

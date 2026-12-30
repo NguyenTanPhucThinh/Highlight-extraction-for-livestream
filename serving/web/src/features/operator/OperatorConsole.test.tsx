@@ -585,4 +585,82 @@ describe('Operator Console screens', () => {
       session_id: sessionId,
     });
   });
+
+  it('renders skeletons while Trace and Logs load, opens /operator/trace with no-trace card, and handles ?view=stage&stage=vlm_enrich and empty highlights', async () => {
+    let resolveSummary!: (val: typeof noTraceSessionSummary) => void;
+    const pendingSummary = new Promise<typeof noTraceSessionSummary>(resolve => {
+      resolveSummary = resolve;
+    });
+    vi.spyOn(api, 'sessions').mockResolvedValue([sessionDetail]);
+    vi.spyOn(api, 'getOperatorSessionTraceSummary').mockReturnValueOnce(pendingSummary);
+
+    const { unmount } = render(
+      <MemoryRouter initialEntries={['/operator/trace']}>
+        <Routes>
+          <Route path="/operator/trace" element={<SessionTracePage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findAllByRole('status')).not.toHaveLength(0);
+    expect(screen.queryByText('Loading...')).not.toBeInTheDocument();
+
+    resolveSummary(noTraceSessionSummary);
+    expect(await screen.findByTestId('trace-no-data-card')).toBeInTheDocument();
+    expect(screen.getByTestId('operator-trace-page')).not.toHaveTextContent(/synthesized/i);
+    unmount();
+
+    // Entrypoint parity: ?view=stage&stage=vlm_enrich + empty highlights list
+    vi.spyOn(api, 'getOperatorSessionTraceSummary').mockResolvedValueOnce({
+      ...sessionTraceSummary,
+      highlights: [],
+    });
+    const traceSpy = vi.spyOn(api, 'getOperatorSessionTrace').mockResolvedValueOnce({
+      ...operatorSessionTrace,
+      spans: [operatorSessionTrace.spans[2]],
+      total: 1,
+      has_more: false,
+      limit: 30,
+      offset: 0,
+    });
+
+    render(
+      <MemoryRouter initialEntries={[`/operator/sessions/${sessionId}/trace?view=stage&stage=vlm_enrich`]}>
+        <Routes>
+          <Route path="/operator/sessions/:sessionId/trace" element={<SessionTracePage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByTestId('trace-tab-stage')).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByTestId('stage-accordion-btn-vlm_enrich')).toHaveAttribute('aria-expanded', 'true');
+    expect(traceSpy).toHaveBeenCalledWith(
+      sessionId,
+      expect.objectContaining({ stage: 'vlm_enrich', limit: 30, offset: 0 }),
+      expect.any(AbortSignal),
+    );
+    expect(await screen.findByText('Showing 1 of 1 spans')).toBeInTheDocument();
+  });
+
+  it('renders TableRowsSkeleton while OperatorLogsPage is loading initially', async () => {
+    let resolveLogs!: (val: typeof operatorLogs) => void;
+    const pendingLogs = new Promise<typeof operatorLogs>(resolve => {
+      resolveLogs = resolve;
+    });
+    vi.spyOn(api, 'getOperatorLogs').mockReturnValueOnce(pendingLogs);
+
+    render(
+      <MemoryRouter initialEntries={['/operator/logs']}>
+        <Routes>
+          <Route path="/operator/logs" element={<OperatorLogsPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByRole('status', { name: /Loading.*logs/i })).toBeInTheDocument();
+    expect(screen.queryByText('Loading...')).not.toBeInTheDocument();
+
+    resolveLogs(operatorLogs);
+    expect(await screen.findAllByTestId('operator-log-row')).toHaveLength(2);
+  });
 });
