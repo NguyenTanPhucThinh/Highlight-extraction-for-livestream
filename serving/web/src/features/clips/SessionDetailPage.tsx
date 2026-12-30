@@ -1,14 +1,22 @@
-import { ArrowLeft } from 'lucide-react';
-import { useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
-import { dateLabel } from '../../shared/lib/format';
-import { Badge } from '../../shared/ui/badge';
+import { useCallback, useState } from 'react';
+import { useParams } from 'react-router-dom';
+import type { ExportScope } from '../../shared/api/types';
 import { Button } from '../../shared/ui/button';
-import type { ClipCutSseEvent, ClipEnrichedSseEvent } from '../sessions/useSessionStream';
+import { ExportConfigModal } from '../exports/ExportConfigModal';
+import type {
+  ClipCutSseEvent,
+  ClipEnrichedSseEvent,
+  ClipReviewedSseEvent,
+} from '../sessions/useSessionStream';
+import { ClipReviewControls } from './ClipReviewControls';
 import { ClipVlmProductCard } from './ClipVlmProductCard';
+import { ConfidenceBadgePopover } from './ConfidenceBadgePopover';
 import { FiveSecondTimelineBar } from './FiveSecondTimelineBar';
+import { HighlightExplanationCard } from './HighlightExplanationCard';
 import { RankedHighlightsCard } from './RankedHighlightsCard';
 import { SeedListPanel } from './SeedListPanel';
+import { SessionDetailHeader } from './SessionDetailHeader';
+import { SessionStageProgressPanel } from './SessionStageProgressPanel';
 import { ShortClipPlayer } from './ShortClipPlayer';
 import { useSessionDetail } from './useSessionDetail';
 
@@ -17,11 +25,13 @@ export function SessionDetailPage({
   syncRevision = 0,
   clipEnrichedEvents = [],
   clipCutEvents = [],
+  clipReviewedEvents = [],
 }: {
   sessionRevisions?: Record<string, number>;
   syncRevision?: number;
   clipEnrichedEvents?: ClipEnrichedSseEvent[];
   clipCutEvents?: ClipCutSseEvent[];
+  clipReviewedEvents?: ClipReviewedSseEvent[];
 }) {
   const { sessionId } = useParams();
   return sessionId ? (
@@ -31,6 +41,7 @@ export function SessionDetailPage({
       revision={syncRevision + (sessionRevisions[sessionId] ?? 0)}
       clipEnrichedEvents={clipEnrichedEvents}
       clipCutEvents={clipCutEvents}
+      clipReviewedEvents={clipReviewedEvents}
     />
   ) : (
     <h1>Session not found</h1>
@@ -42,15 +53,39 @@ function SessionDetailView({
   revision,
   clipEnrichedEvents,
   clipCutEvents,
+  clipReviewedEvents,
 }: {
   sessionId: string;
   revision: number;
   clipEnrichedEvents: ClipEnrichedSseEvent[];
   clipCutEvents: ClipCutSseEvent[];
+  clipReviewedEvents: ClipReviewedSseEvent[];
 }) {
-  const { session, error, reload } = useSessionDetail(sessionId, revision, clipEnrichedEvents, clipCutEvents);
+  const { session, progress, error, reload, updateClipReview, retryClipVlm } = useSessionDetail(
+    sessionId,
+    revision,
+    clipEnrichedEvents,
+    clipCutEvents,
+    clipReviewedEvents,
+  );
   const [selectedHighlightId, setSelectedHighlightId] = useState<string>();
   const [selectedSeedId, setSelectedSeedId] = useState<string>();
+  const [selectedClipIds, setSelectedClipIds] = useState<string[]>([]);
+  const [seekRequest, setSeekRequest] = useState<{ sec: number; nonce: number } | null>(null);
+  const [exportModal, setExportModal] = useState<{ open: boolean; scope: ExportScope }>({
+    open: false,
+    scope: 'session',
+  });
+
+  const toggleSelectClip = useCallback((clipId: string) => {
+    setSelectedClipIds(current =>
+      current.includes(clipId) ? current.filter(id => id !== clipId) : [...current, clipId],
+    );
+  }, []);
+
+  const handleSeek = useCallback((sec: number) => {
+    setSeekRequest(current => ({ sec, nonce: (current?.nonce ?? 0) + 1 }));
+  }, []);
 
   const highlight =
     session?.highlights.find(item => item.highlight_id === selectedHighlightId) ??
@@ -59,20 +94,8 @@ function SessionDetailView({
 
   const activeSeedId = selectedSeedId ?? highlight?.source_seed_id ?? session?.seeds[0]?.seed_id;
 
-  const title = session
-    ? session.unique_id
-      ? `@${session.unique_id}`
-      : session.replay_source_ref || `Session ${session.session_id.slice(0, 8)}`
-    : 'Session';
-
   return (
     <div className="page-stack" data-testid="session-detail-view" data-revision={revision}>
-      <Button asChild variant="ghost" className="justify-self-start">
-        <Link to="/">
-          <ArrowLeft size={16} />
-          Back to workspace
-        </Link>
-      </Button>
       {error && (
         <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-800">
           {error}{' '}
@@ -82,24 +105,17 @@ function SessionDetailView({
         </p>
       )}
       {!session ? (
-        !error && <p role="status">Loading session…</p>
+        !error && <p role="status">Loading session...</p>
       ) : (
         <>
-          <div className="page-heading">
-            <p className="eyebrow">{session.source_mode} session</p>
-            <h1 className="[overflow-wrap:anywhere]">{title}</h1>
-            <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2 text-sm text-muted">
-              <Badge status={session.status} />
-              <span>{session.ws_status}</span>
-              <span className="numeric">{session.processed_minutes.toFixed(1)} min</span>
-              <span className="numeric">
-                {session.processed_segments}/{session.total_segments} segments
-              </span>
-              <span>{session.highlights_finalized ? 'Finalized' : 'Streaming'}</span>
-              <time dateTime={session.started_at}>{dateLabel(session.started_at)}</time>
-            </div>
-            {session.error_message && <p className="mt-2 text-sm text-red-700">{session.error_message}</p>}
-          </div>
+          <SessionDetailHeader
+            session={session}
+            engagement={progress?.engagement_summary ?? null}
+            onOpenSessionExport={() => setExportModal({ open: true, scope: 'session' })}
+            onReload={reload}
+          />
+
+          <SessionStageProgressPanel progress={progress} onRetryClipVlm={retryClipVlm} />
 
           <FiveSecondTimelineBar
             frames5s={session.frames_5s}
@@ -121,24 +137,55 @@ function SessionDetailView({
           />
 
           <div className="grid min-w-0 gap-5 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
-            <div className="grid min-w-0 gap-5">
-              <ShortClipPlayer highlight={highlight} />
-              <ClipVlmProductCard clip={highlight?.clip} />
+            <div className="grid min-w-0 content-start gap-5">
+              <ShortClipPlayer
+                highlight={highlight}
+                seekRequest={seekRequest}
+                headerBadge={
+                  highlight ? (
+                    <ConfidenceBadgePopover
+                      confidence={highlight.confidence}
+                      rank={highlight.rank}
+                      expansionMode={highlight.expansion_mode}
+                      productConfidence={highlight.clip?.product?.product_confidence}
+                      breakdown={highlight.clip?.confidence_breakdown}
+                    />
+                  ) : undefined
+                }
+              />
+
+              {highlight?.clip && (
+                <ClipReviewControls
+                  clip={highlight.clip}
+                  rank={highlight.rank}
+                  selectedForZip={selectedClipIds.includes(highlight.clip.clip_id)}
+                  onToggleSelectZip={toggleSelectClip}
+                  onUpdateReview={updateClipReview}
+                />
+              )}
+
+              <ClipVlmProductCard clip={highlight?.clip} onRetryVlm={retryClipVlm} />
+
+              <HighlightExplanationCard clip={highlight?.clip} onSeek={handleSeek} />
             </div>
 
             <div className="grid min-w-0 content-start gap-5">
               <RankedHighlightsCard
                 highlights={session.highlights}
                 selectedHighlightId={highlight?.highlight_id}
+                selectedClipIds={selectedClipIds}
                 onSelect={id => {
                   setSelectedHighlightId(id);
                   const linkedSeed = session.highlights.find(item => item.highlight_id === id)?.source_seed_id;
                   if (linkedSeed) setSelectedSeedId(linkedSeed);
                 }}
+                onToggleSelectClip={toggleSelectClip}
+                onExportSelected={() => setExportModal({ open: true, scope: 'selected' })}
               />
 
               <SeedListPanel
                 seeds={session.seeds}
+                highlights={session.highlights}
                 selectedSeedId={activeSeedId}
                 onSelectSeed={seedId => {
                   setSelectedSeedId(seedId);
@@ -148,6 +195,21 @@ function SessionDetailView({
               />
             </div>
           </div>
+
+          <ExportConfigModal
+            open={exportModal.open}
+            onClose={() => setExportModal(current => ({ ...current, open: false }))}
+            scope={exportModal.scope}
+            sessionId={session.session_id}
+            clipIds={selectedClipIds}
+            targetLabel={
+              exportModal.scope === 'selected'
+                ? `${selectedClipIds.length} selected short${selectedClipIds.length === 1 ? '' : 's'}`
+                : session.unique_id
+                  ? `@${session.unique_id} session`
+                  : session.room_title || 'this session'
+            }
+          />
         </>
       )}
     </div>

@@ -1,15 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, errorMessage } from '../../shared/api/client';
-import type { SessionDetail } from '../../shared/api/types';
-import type { ClipCutSseEvent, ClipEnrichedSseEvent } from '../sessions/useSessionStream';
+import type { ClipReviewPayload, SessionDetail, SessionProgressResponse } from '../../shared/api/types';
+import type {
+  ClipCutSseEvent,
+  ClipEnrichedSseEvent,
+  ClipReviewedSseEvent,
+} from '../sessions/useSessionStream';
 
 export function useSessionDetail(
   sessionId: string,
   revision: number,
   clipEnrichedEvents: ClipEnrichedSseEvent[],
   clipCutEvents: ClipCutSseEvent[],
+  clipReviewedEvents: ClipReviewedSseEvent[] = [],
 ) {
   const [session, setSession] = useState<SessionDetail>();
+  const [progress, setProgress] = useState<SessionProgressResponse | null>(null);
   const [error, setError] = useState('');
   const [retry, setRetry] = useState(0);
   const controllerRef = useRef<AbortController | null>(null);
@@ -28,9 +34,13 @@ export function useSessionDetail(
       do {
         queuedRef.current = false;
         try {
-          const result = await api.session(sessionId, controller.signal);
+          const [detailResult, progressResult] = await Promise.all([
+            api.session(sessionId, controller.signal),
+            api.getSessionProgress(sessionId, controller.signal).catch(() => null),
+          ]);
           if (!controller.signal.aborted) {
-            setSession(result);
+            setSession(detailResult);
+            setProgress(progressResult);
             setError('');
           }
         } catch (reason) {
@@ -62,7 +72,9 @@ export function useSessionDetail(
   useEffect(() => {
     const matchingCut = clipCutEvents.filter(item => item.session_id === sessionId);
     const matchingEnriched = clipEnrichedEvents.filter(item => item.session_id === sessionId);
-    if (!matchingCut.length && !matchingEnriched.length) return;
+    const matchingReviewed = clipReviewedEvents.filter(item => item.session_id === sessionId);
+    if (!matchingCut.length && !matchingEnriched.length && !matchingReviewed.length) return;
+
     setSession(current => {
       if (!current) return current;
       const highlights = current.highlights.map(highlight => {
@@ -90,6 +102,7 @@ export function useSessionDetail(
             reviewed_at: null,
             product: null,
             explanation: null,
+            confidence_breakdown: null,
           };
         }
         const enriched = matchingEnriched.find(
@@ -99,6 +112,7 @@ export function useSessionDetail(
           nextClip = {
             ...nextClip,
             vlm_status: enriched.vlm_status,
+            vlm_error: enriched.vlm_status === 'READY' ? null : nextClip.vlm_error,
             product:
               enriched.vlm_status === 'READY'
                 ? {
@@ -112,11 +126,81 @@ export function useSessionDetail(
                 : null,
           };
         }
+        const reviewed = matchingReviewed.find(item => nextClip && item.clip_id === nextClip.clip_id);
+        if (reviewed && nextClip) {
+          nextClip = {
+            ...nextClip,
+            review_status: reviewed.review_status,
+            review_note: reviewed.review_note !== undefined ? reviewed.review_note : nextClip.review_note,
+            reviewed_at: reviewed.reviewed_at !== undefined ? reviewed.reviewed_at : nextClip.reviewed_at,
+          };
+        }
         return nextClip === highlight.clip ? highlight : { ...highlight, clip: nextClip };
       });
       return { ...current, highlights };
     });
-  }, [sessionId, clipCutEvents, clipEnrichedEvents]);
+  }, [sessionId, clipCutEvents, clipEnrichedEvents, clipReviewedEvents]);
 
-  return { session, error, reload: useCallback(() => setRetry(value => value + 1), []) };
+  const updateClipReview = useCallback(async (clipId: string, payload: ClipReviewPayload) => {
+    const result = await api.reviewClip(clipId, payload);
+    setSession(current => {
+      if (!current) return current;
+      return {
+        ...current,
+        highlights: current.highlights.map(highlight => {
+          if (highlight.clip?.clip_id !== clipId) return highlight;
+          return {
+            ...highlight,
+            clip: {
+              ...highlight.clip,
+              review_status: result.review_status,
+              review_note: result.review_note,
+              reviewed_at: result.reviewed_at,
+            },
+          };
+        }),
+      };
+    });
+    return result;
+  }, []);
+
+  const retryClipVlm = useCallback(async (clipId: string) => {
+    const result = await api.retryClipVlm(clipId);
+    setSession(current => {
+      if (!current) return current;
+      return {
+        ...current,
+        highlights: current.highlights.map(highlight => {
+          if (highlight.clip?.clip_id !== clipId) return highlight;
+          return {
+            ...highlight,
+            clip: {
+              ...highlight.clip,
+              vlm_status: result.vlm_status,
+              vlm_error: null,
+            },
+          };
+        }),
+      };
+    });
+    setProgress(current => {
+      if (!current) return current;
+      return {
+        ...current,
+        retryable_items: current.retryable_items.filter(
+          item => !(item.target_type === 'clip_vlm' && item.target_id === clipId),
+        ),
+      };
+    });
+    return result;
+  }, []);
+
+  return {
+    session,
+    progress,
+    error,
+    reload: useCallback(() => setRetry(value => value + 1), []),
+    updateClipReview,
+    retryClipVlm,
+  };
 }

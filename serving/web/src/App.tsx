@@ -2,64 +2,56 @@ import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { Navigate, Route, Routes } from 'react-router-dom';
 import { ChannelsPage } from './features/channels/ChannelsPage';
 import { SessionDetailPage } from './features/clips/SessionDetailPage';
+import { ExportsPage } from './features/exports/ExportsPage';
+import { LibraryPage } from './features/library/LibraryPage';
 import { OperatorPlaceholderPage } from './features/operator/OperatorPlaceholderPage';
 import { SessionsListPage } from './features/sessions/SessionsListPage';
 import {
   useSessionStream,
   type ClipCutSseEvent,
   type ClipEnrichedSseEvent,
+  type ClipReviewedSseEvent,
   type StreamChange,
 } from './features/sessions/useSessionStream';
 import { WorkspacePage } from './features/sessions/WorkspacePage';
 import { ChunkedUploadDrawer } from './features/uploads/ChunkedUploadDrawer';
 import { api } from './shared/api/client';
 import { AppShell } from './shared/layout/AppShell';
-import { Card } from './shared/ui/card';
 
 const TelemetryPage = lazy(async () => ({
   default: (await import('./features/telemetry/TelemetryPage')).TelemetryPage,
 }));
 
-function StageTwoPlaceholder({
-  title,
-  description,
-}: {
-  title: string;
-  description: string;
-}) {
-  return (
-    <div className="page-stack">
-      <div className="page-heading">
-        <p className="eyebrow">Livestream Extraction</p>
-        <h1>{title}</h1>
-        <p className="mt-1 text-sm text-muted">{description}</p>
-      </div>
-      <Card>
-        <p className="text-sm text-muted">
-          This workspace view will be activated in Stage 2 alongside full library drill-down and export management.
-        </p>
-      </Card>
-    </div>
-  );
-}
-
 export function App() {
   const [sessionListRevision, setSessionListRevision] = useState(0);
   const [channelListRevision, setChannelListRevision] = useState(0);
+  const [exportRefreshVersion, setExportRefreshVersion] = useState(0);
   const [syncRevision, setSyncRevision] = useState(0);
   const [sessionRevisions, setSessionRevisions] = useState<Record<string, number>>({});
   const [clipCutEvents, setClipCutEvents] = useState<ClipCutSseEvent[]>([]);
   const [clipEnrichedEvents, setClipEnrichedEvents] = useState<ClipEnrichedSseEvent[]>([]);
+  const [clipReviewedEvents, setClipReviewedEvents] = useState<ClipReviewedSseEvent[]>([]);
   const [apiStatus, setApiStatus] = useState('Checking API');
   const [uploadDrawerOpen, setUploadDrawerOpen] = useState(false);
 
   const onStreamChange = useCallback(
-    ({ sessionIds, channelsChanged, globalSync, clipCutEvents: cuts, clipEnrichedEvents: enriched }: StreamChange) => {
+    ({
+      sessionIds,
+      channelsChanged,
+      globalSync,
+      clipCutEvents: cuts,
+      clipEnrichedEvents: enriched,
+      exportEvents,
+      clipReviewedEvents: reviewed,
+    }: StreamChange) => {
       if (channelsChanged || globalSync) {
         setChannelListRevision(value => value + 1);
       }
       if (sessionIds.length || globalSync) {
         setSessionListRevision(value => value + 1);
+      }
+      if (exportEvents.length || globalSync) {
+        setExportRefreshVersion(value => value + 1);
       }
       if (globalSync) {
         setSyncRevision(value => value + 1);
@@ -70,8 +62,14 @@ export function App() {
       if (enriched.length) {
         setClipEnrichedEvents(enriched);
       }
+      if (reviewed.length) {
+        setClipReviewedEvents(reviewed);
+      }
       const nonEnrichedSessions = sessionIds.filter(
-        id => !enriched.some(item => item.session_id === id) || cuts.some(item => item.session_id === id),
+        id =>
+          (!enriched.some(item => item.session_id === id) &&
+            !reviewed.some(item => item.session_id === id)) ||
+          cuts.some(item => item.session_id === id),
       );
       if (nonEnrichedSessions.length) {
         setSessionRevisions(current => {
@@ -149,27 +147,12 @@ export function App() {
               syncRevision={syncRevision}
               clipCutEvents={clipCutEvents}
               clipEnrichedEvents={clipEnrichedEvents}
+              clipReviewedEvents={clipReviewedEvents}
             />
           }
         />
-        <Route
-          path="/library"
-          element={
-            <StageTwoPlaceholder
-              title="Shorts Library"
-              description="Browse extracted shorts across channels, sessions, and filters."
-            />
-          }
-        />
-        <Route
-          path="/exports"
-          element={
-            <StageTwoPlaceholder
-              title="Downloads & Exports"
-              description="Monitor async multi-clip zip archive builds and download ready bundles."
-            />
-          }
-        />
+        <Route path="/library" element={<LibraryPage />} />
+        <Route path="/exports" element={<ExportsPage exportRefreshVersion={exportRefreshVersion} />} />
         <Route path="/downloads" element={<Navigate to="/exports" replace />} />
         <Route path="/telemetry" element={telemetryElement} />
         <Route path="/operator/telemetry" element={telemetryElement} />
