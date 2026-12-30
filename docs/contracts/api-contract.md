@@ -26,7 +26,7 @@
 
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
-| `GET` | `/api/v1/sessions` | List live and replay sessions ordered newest first (with `processed_minutes`) |
+| `GET` | `/api/v1/sessions` | List live and replay sessions ordered newest first with optional `status`, `limit` (`1..1000`), and `offset` (`>= 0`) pagination |
 | `GET` | `/api/v1/sessions/{session_id}` | Full session detail: 5s frames summary, `seeds`, ranked `highlights`, and `clips` with product info, `explanation`, and review state |
 | `GET` | `/api/v1/sessions/{session_id}/progress` | Per-stage progress counts, live edge lag, throughput, ETA, latest error, and retryable item list |
 | `POST` | `/api/v1/sessions/replay` | Operator/dev fixture replay endpoint launching deterministic Live Replay from `REPLAY_DATA_DIR` (`video.mp4` + optional `events.jsonl`) |
@@ -63,10 +63,12 @@
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
 | `GET` | `/api/v1/operator/dataflow` | Session or global DAG node health, in/out counts, queue depth, error/retry counts, latencies, and model versions |
-| `GET` | `/api/v1/operator/sessions/{session_id}/trace` | Per-entity waterfall spans (`pipeline_trace_events`) with stage, entity, status, and slow/failed filters |
+| `GET` | `/api/v1/operator/sessions/{session_id}/trace` | Real `pipeline_trace_events` waterfall spans with stage, entity, status, `only_slow_or_failed`, `q`, `limit`, and `offset` pagination |
+| `GET` | `/api/v1/operator/sessions/{session_id}/trace/summary` | Level-1 session funnel summary across all 7 canonical stages and ranked highlights |
+| `GET` | `/api/v1/operator/sessions/{session_id}/highlights/{clip_id}/lineage` | Level-2 causal 7-step highlight lineage drill-down with grouped segment span pagination |
 | `GET` | `/api/v1/operator/kafka` | Multi-topic broker probe across all 7 v2 topics, consumer group lag, Spark checkpoint attribution, and DLQ counts |
 | `GET` | `/api/v1/operator/services` | Per-service readiness, version, loaded models, worker counts, uptime/restarts, and last error |
-| `GET` | `/api/v1/operator/logs` | Structured recent pipeline events and alerts filtered by `level`, `service`, `session_id`, and `q` |
+| `GET` | `/api/v1/operator/logs` | SQL-paginated pipeline events and failed session logs filtered by `level`, `service`, `session_id`, `q`, `limit`, and `offset` |
 | `POST` | `/api/v1/operator/retry` | Targeted recovery retry for a failed clip VLM job, clip cut, or DLQ/stage item |
 | `GET` | `/api/v1/operator/stream` | Operator SSE streaming `trace.event`, `dataflow.snapshot`, `kafka.lag`, `alert.raised`, and `operator.resync` |
 
@@ -575,19 +577,30 @@ Returns pipeline DAG nodes (`collector`, `stt`, `encoder`, `spark_p1`, `spark_p2
 ```
 
 ### 6.3. `GET /api/v1/operator/sessions/{session_id}/trace`
-Returns per-entity waterfall spans from `pipeline_trace_events` filtered by optional query params:
+Returns real waterfall spans from `pipeline_trace_events` without fabricating fallback spans for legacy sessions.
+Sessions with zero `pipeline_trace_events` rows return `200 OK` with `has_trace_data: false`, `spans: []`, `total: 0`, `has_more: false`, `limit: 30`, and `offset: 0`.
+Sessions with at least one real `pipeline_trace_events` row always return `has_trace_data: true`, even when active filters match zero spans.
+Supported query parameters:
 - `entity_type`: `segment | seed | clip | session`
 - `entity_id`: exact string match
 - `stage`: stage name
 - `status`: `QUEUED | RUNNING | SUCCEEDED | FAILED | RETRYING | SKIPPED`
 - `only_slow_or_failed`: boolean (default `false`; returns `FAILED`, `RETRYING`, or spans exceeding stage `p95` threshold)
+- `q`: case-insensitive substring filter across span identifiers, worker ID, error message, and sanitized metadata
+- `limit`: integer in `1..500` (default `30`)
+- `offset`: integer `>= 0` (default `0`)
 ```json
 {
   "session_id": "9f11a4f4-31be-450b-8c7e-1234567890ab",
+  "has_trace_data": true,
   "total": 1,
+  "has_more": false,
+  "limit": 30,
+  "offset": 0,
   "spans": [
     {
       "trace_id": 1042,
+      "session_id": "9f11a4f4-31be-450b-8c7e-1234567890ab",
       "entity_type": "clip",
       "entity_id": "a1b2c3d4-0000-4000-8000-000000000001",
       "stage": "vlm_enrich",
@@ -599,9 +612,125 @@ Returns per-entity waterfall spans from `pipeline_trace_events` filtered by opti
       "finished_at": "2026-12-30T09:42:03.240Z",
       "wait_ms": 140,
       "processing_ms": 3100,
+      "total_ms": 3240,
       "retry_count": 0,
       "metadata_json": {"provider": "gemini", "keyframes": 5},
       "error_message": null
+    }
+  ]
+}
+```
+
+### 6.3.1. `GET /api/v1/operator/sessions/{session_id}/trace/summary`
+Returns the Level-1 funnel summary across all 7 canonical stages in exact pipeline order (`collect_segment`, `stt_api`, `feature_encode`, `model2_predict`, `expand_clip`, `clip_cut`, `vlm_enrich`) plus per-highlight lineage rollups ordered by `rank ASC`.
+Returns `404 SESSION_NOT_FOUND` when the session does not exist.
+```json
+{
+  "session_id": "9f11a4f4-31be-450b-8c7e-1234567890ab",
+  "has_trace_data": true,
+  "total_spans": 7,
+  "stages": [
+    {
+      "stage": "collect_segment",
+      "label": "Capture Segments",
+      "service_name": "collector",
+      "total_count": 2,
+      "succeeded_count": 2,
+      "failed_count": 0,
+      "retrying_count": 0,
+      "skipped_count": 0,
+      "p50_ms": 120.0,
+      "p95_ms": 147.0,
+      "avg_ms": 120.0,
+      "avg_wait_ms": 10.0
+    }
+  ],
+  "highlights": [
+    {
+      "highlight_id": "b2c3d4e5-0000-4000-8000-000000000001",
+      "clip_id": "a1b2c3d4-0000-4000-8000-000000000001",
+      "source_seed_id": "c3d4e5f6-0000-4000-8000-000000000001",
+      "rank": 1,
+      "start_sec": 0.0,
+      "end_sec": 20.0,
+      "duration_sec": 20.0,
+      "confidence": 0.94,
+      "expansion_mode": "learned",
+      "cut_status": "READY",
+      "vlm_status": "READY",
+      "product_name": "Serum Pro",
+      "price_text": "$19",
+      "promo_text": "Flash 20%",
+      "covered_segment_count": 2,
+      "has_trace_data": true,
+      "failed_stage_count": 0,
+      "total_processing_ms": 3920
+    }
+  ]
+}
+```
+
+### 6.3.2. `GET /api/v1/operator/sessions/{session_id}/highlights/{clip_id}/lineage`
+Returns the Level-2 causal 7-step lineage drill-down for one clip inside a session.
+Returns `404 SESSION_NOT_FOUND` when the session is missing and `404 CLIP_NOT_FOUND` when the clip is missing or belongs to another session.
+When the clip has no matched real `pipeline_trace_events`, the response returns `has_trace_data: false` and `steps: []` alongside `highlight_summary`.
+When matched spans exist, `steps` contains all 7 ordered steps (`step_number` `1..7`), with `is_grouped: true` on steps 1-3 (paginated via `segment_offset` default `0` and `segment_limit` `1..200` default `10`) and `is_grouped: false` on steps 4-7.
+Each step aggregates chronological latest status per `(entity_type, entity_id)` using precedence `FAILED > RETRYING > RUNNING > PENDING > SUCCEEDED > SKIPPED` (with `QUEUED` mapped to `PENDING` and empty steps marked `MISSING`).
+```json
+{
+  "session_id": "9f11a4f4-31be-450b-8c7e-1234567890ab",
+  "clip_id": "a1b2c3d4-0000-4000-8000-000000000001",
+  "highlight_id": "b2c3d4e5-0000-4000-8000-000000000001",
+  "has_trace_data": true,
+  "segment_offset": 0,
+  "segment_limit": 10,
+  "highlight_summary": {
+    "highlight_id": "b2c3d4e5-0000-4000-8000-000000000001",
+    "clip_id": "a1b2c3d4-0000-4000-8000-000000000001",
+    "session_id": "9f11a4f4-31be-450b-8c7e-1234567890ab",
+    "source_seed_id": "c3d4e5f6-0000-4000-8000-000000000001",
+    "rank": 1,
+    "start_sec": 0.0,
+    "end_sec": 20.0,
+    "duration_sec": 20.0,
+    "confidence": 0.94,
+    "expansion_mode": "learned",
+    "head_version": "head-v1",
+    "cut_status": "READY",
+    "vlm_status": "READY",
+    "product_name": "Serum Pro",
+    "price_text": "$19",
+    "promo_text": "Flash 20%",
+    "covered_segment_count": 2,
+    "covered_segment_indices": [0, 1],
+    "seed_frame": 2,
+    "seed_sec": 10.0
+  },
+  "steps": [
+    {
+      "step_number": 1,
+      "stage": "collect_segment",
+      "label": "Capture Segments",
+      "service_name": "collector",
+      "entity_type": "segment",
+      "is_grouped": true,
+      "status": "SUCCEEDED",
+      "total_spans": 2,
+      "succeeded_count": 2,
+      "failed_count": 0,
+      "retrying_count": 0,
+      "skipped_count": 0,
+      "total_wait_ms": 20,
+      "total_processing_ms": 240,
+      "avg_processing_ms": 120.0,
+      "p95_processing_ms": 138.0,
+      "started_at": "2026-12-30T09:40:00.000Z",
+      "finished_at": "2026-12-30T09:40:20.000Z",
+      "worker_ids": ["collector-1"],
+      "business_context": "Captured 2 covered segment(s) across 20.0s highlight window (2/2 succeeded).",
+      "error_message": null,
+      "spans": [],
+      "has_more_spans": false
     }
   ]
 }
@@ -642,7 +771,9 @@ Probes all 7 canonical v2 topics (`livestream.media.segments`, `livestream.frame
 Returns per-service runtime status, version, loaded model metadata, worker counts, last error, and uptime/restart counts across `api`, `collector`, `stt`, `model-service`, `spark`, `cutter`, and `vlm-worker`.
 
 ### 6.6. `GET /api/v1/operator/logs`
-Queries structured recent pipeline events and alerts (`pipeline_trace_events` + DLQ/error records) filtered by `level` (`info | warn | error`), `service`, `session_id`, `q`, and `limit` (default `100`, max `500`).
+Queries structured pipeline events and failed session records in SQL without a 1000-row cap.
+Supports filtering by `level` (`info | warn | error`), `service`, `session_id`, and `q`, with `limit` (default `30`, range `1..500`) and `offset` (default `0`, `>= 0`).
+Returns `items`, exact `total`, and `has_more`, while redacting secrets and never exposing raw tracebacks.
 
 ### 6.7. `POST /api/v1/operator/retry`
 Executes a safe targeted retry without restarting containers:

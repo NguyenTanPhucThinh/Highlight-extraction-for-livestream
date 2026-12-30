@@ -193,7 +193,7 @@ def test_empty_database_operator_endpoints_and_telemetry_handle_zero_rows(phase4
 
         logs_res = client.get("/api/v1/operator/logs")
         assert logs_res.status_code == 200
-        assert logs_res.json() == {"items": [], "total": 0}
+        assert logs_res.json() == {"items": [], "total": 0, "has_more": False}
 
         kafka_res = client.get("/api/v1/operator/kafka")
         assert kafka_res.status_code == 200
@@ -435,7 +435,7 @@ def test_session_trace_single_fault_validation_errors(phase4_env, query: str):
         _assert_problem(client.get(f"/api/v1/operator/sessions/{sid}/trace?{query}"), 422, "VALIDATION_ERROR")
 
 
-def test_historical_synthesized_trace_includes_failed_items_without_mutating_db(phase4_env):
+def test_historical_session_without_traces_returns_honest_empty_without_mutating_db(phase4_env):
     engine, settings, build_app = phase4_env
     sid = str(uuid4())
     seed_id = make_seed_id(sid, 1, 3)
@@ -482,9 +482,15 @@ def test_historical_synthesized_trace_includes_failed_items_without_mutating_db(
         res = client.get(f"/api/v1/operator/sessions/{sid}/trace?only_slow_or_failed=true")
         assert res.status_code == 200
         body = res.json()
-        assert body["total"] >= 1
-        assert all(s["metadata_json"].get("synthesized") is True for s in body["spans"])
-        assert any(s["status"] == "FAILED" for s in body["spans"])
+        assert body == {
+            "session_id": sid,
+            "has_trace_data": False,
+            "total": 0,
+            "spans": [],
+            "has_more": False,
+            "limit": 30,
+            "offset": 0,
+        }
 
     with engine.connect() as conn:
         assert conn.execute(text("SELECT COUNT(*) FROM pipeline_trace_events")).scalar_one() == 0

@@ -875,12 +875,143 @@ class TraceSpanItem(BaseModel):
     error_message: str | None = None
 
 
+LineageStepStatusLiteral = Literal[
+    "SUCCEEDED",
+    "FAILED",
+    "RETRYING",
+    "RUNNING",
+    "PENDING",
+    "SKIPPED",
+    "MISSING",
+]
+
+
 class SessionTraceResponse(BaseModel):
     """Filtered per-entity trace waterfall spans for a session."""
 
     session_id: UUID
+    has_trace_data: bool = False
     total: int
     spans: list[TraceSpanItem]
+    has_more: bool = False
+    limit: int = 30
+    offset: int = 0
+
+
+class SessionTraceStageSummary(BaseModel):
+    """Funnel counts and latency percentiles for one canonical pipeline stage."""
+
+    stage: str
+    label: str
+    service_name: str
+    total_count: int
+    succeeded_count: int
+    failed_count: int
+    retrying_count: int
+    skipped_count: int
+    p50_ms: float
+    p95_ms: float
+    avg_ms: float
+    avg_wait_ms: float
+
+
+class SessionTraceHighlightSummary(BaseModel):
+    """Level-1 highlight entry paired with clip metadata and lineage health rollups."""
+
+    highlight_id: UUID
+    clip_id: UUID | None = None
+    source_seed_id: UUID | None = None
+    rank: int
+    start_sec: float
+    end_sec: float
+    duration_sec: float
+    confidence: float
+    expansion_mode: ExpansionMode
+    cut_status: ClipCutStatus | None = None
+    vlm_status: ClipVlmStatus | None = None
+    product_name: str | None = None
+    price_text: str | None = None
+    promo_text: str | None = None
+    covered_segment_count: int
+    has_trace_data: bool
+    failed_stage_count: int
+    total_processing_ms: int
+
+
+class SessionTraceSummaryResponse(BaseModel):
+    """Level-1 session trace funnel summary across 7 canonical stages and highlights."""
+
+    session_id: UUID
+    has_trace_data: bool
+    total_spans: int
+    stages: list[SessionTraceStageSummary]
+    highlights: list[SessionTraceHighlightSummary]
+
+
+class HighlightLineageSummary(BaseModel):
+    """Clip and highlight context header for a Level-2 highlight lineage drill-down."""
+
+    highlight_id: UUID
+    clip_id: UUID
+    session_id: UUID
+    source_seed_id: UUID | None = None
+    rank: int
+    start_sec: float
+    end_sec: float
+    duration_sec: float
+    confidence: float
+    expansion_mode: ExpansionMode
+    head_version: str
+    cut_status: ClipCutStatus
+    vlm_status: ClipVlmStatus
+    product_name: str | None = None
+    price_text: str | None = None
+    promo_text: str | None = None
+    covered_segment_count: int
+    covered_segment_indices: list[int] = Field(default_factory=list)
+    seed_frame: int | None = None
+    seed_sec: float | None = None
+
+
+class HighlightLineageStep(BaseModel):
+    """One causal stage step (1..7) inside a highlight's Level-2 lineage drill-down."""
+
+    step_number: int
+    stage: str
+    label: str
+    service_name: str
+    entity_type: TraceEntityTypeLiteral
+    is_grouped: bool
+    status: LineageStepStatusLiteral
+    total_spans: int
+    succeeded_count: int
+    failed_count: int
+    retrying_count: int
+    skipped_count: int
+    total_wait_ms: int
+    total_processing_ms: int
+    avg_processing_ms: float
+    p95_processing_ms: float
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    worker_ids: list[str] = Field(default_factory=list)
+    business_context: str
+    error_message: str | None = None
+    spans: list[TraceSpanItem] = Field(default_factory=list)
+    has_more_spans: bool = False
+
+
+class HighlightLineageResponse(BaseModel):
+    """Level-2 causal 7-step lineage drill-down for a single highlight clip."""
+
+    session_id: UUID
+    clip_id: UUID
+    highlight_id: UUID
+    has_trace_data: bool
+    segment_offset: int
+    segment_limit: int
+    highlight_summary: HighlightLineageSummary
+    steps: list[HighlightLineageStep] = Field(default_factory=list)
 
 
 class KafkaPartitionInfo(BaseModel):
@@ -989,6 +1120,7 @@ class OperatorLogsResponse(BaseModel):
 
     items: list[OperatorLogItem]
     total: int
+    has_more: bool = False
 
 
 class OperatorRetryRequest(BaseModel):
