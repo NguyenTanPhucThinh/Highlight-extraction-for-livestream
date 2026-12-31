@@ -110,6 +110,18 @@ class OnlineZScoreStats:
         self.m2 += delta * (value - self.mean)
         return score
 
+    def observe_inclusive(self, value: float, *, warm: int = 0) -> float:
+        """Incorporate observation 0..t, zeroing the initial warm-up frames and clipping to [-5, 5]."""
+        self.count += 1
+        delta = value - self.mean
+        self.mean += delta / self.count
+        self.m2 += delta * (value - self.mean)
+        if self.count <= warm:
+            return 0.0
+        sd = math.sqrt(max(self.m2 / self.count, 0.0))
+        denom = 1.0 if sd < 1e-6 else sd
+        return max(-5.0, min(5.0, (value - self.mean) / denom))
+
 
 @dataclass(frozen=True)
 class ResolvedSeedDecision:
@@ -647,16 +659,15 @@ class SessionStreamState:
                 counts_z = {name: self.online_zscore[name].observe(getattr(frame, name))
                             for name in CHAT_ZSCORE_FIELDS} if has_chat else {}
                 if has_chat:
-                    if frame.viewer_count > 0 or self.last_viewer_count is None:
-                        current_viewer = frame.viewer_count
+                    if frame.viewer_count > 0:
+                        viewer_delta = (
+                            float(frame.viewer_count - self.last_viewer_count)
+                            if self.last_viewer_count is not None
+                            else 0.0
+                        )
+                        self.last_viewer_count = frame.viewer_count
                     else:
-                        current_viewer = self.last_viewer_count
-                    viewer_delta = (
-                        float(current_viewer - self.last_viewer_count)
-                        if self.last_viewer_count is not None
-                        else 0.0
-                    )
-                    self.last_viewer_count = current_viewer
+                        viewer_delta = 0.0
                     raw_events = {
                         "comments_count": math.log1p(max(0, frame.comments_count)),
                         "likes_count": math.log1p(max(0, frame.likes_count)),
@@ -672,7 +683,7 @@ class SessionStreamState:
                         "shopping_flag": 1.0 if frame.shopping_events_count > 0 else 0.0,
                     }
                     events_features_z = [
-                        max(-5.0, min(5.0, self.events_zscore[name].observe(raw_events[name])))
+                        self.events_zscore[name].observe_inclusive(raw_events[name], warm=self.config.ctx_frames)
                         for name in EVENTS_FEATURE_NAMES
                     ]
                 else:
@@ -690,11 +701,12 @@ class SessionStreamState:
                 text = " ".join(words)
                 stt_ok = speech is not None and speech.status == "OK"
                 has_text = bool(stt_ok and payload.has_speech.get(index, True))
-                has_comment = (
-                    bool(encoded is not None and encoded.status == "OK" and payload.has_comment[index])
-                    if index in payload.has_comment
-                    else None
-                )
+                if not has_chat:
+                    has_comment = False
+                elif index in payload.has_comment:
+                    has_comment = bool(encoded is not None and encoded.status == "OK" and payload.has_comment[index])
+                else:
+                    has_comment = None
                 if has_audio:
                     stats = payload.audio_stats.get(index, [0.0] * 7)
                     if len(stats) != 7:
@@ -711,7 +723,7 @@ class SessionStreamState:
                         "spectral_centroid_mean": float(stats[6]),
                     }
                     audio_features_z = [
-                        max(-5.0, min(5.0, self.audio_zscore[name].observe(raw_audio[name])))
+                        self.audio_zscore[name].observe_inclusive(raw_audio[name], warm=self.config.ctx_frames)
                         for name in AUDIO_FEATURE_NAMES
                     ]
                 else:

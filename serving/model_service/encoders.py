@@ -45,6 +45,8 @@ _FRAME_ENTRY_SAMPLE_RE = re.compile(r"^frame_(\d{6})(?:_(\d+))?\.jpg$")
 _FRAME_SAMPLE_ONLY_RE = re.compile(r"^frame_(\d{6})_(\d+)\.jpg$")
 _CONFLICT_CODES = {"PreconditionFailed", "412", "ConditionalRequestConflict"}
 _MAX_JPEG_BYTES = 20 * 1024 * 1024
+_SPEECH_BERT_MAX = 64
+_COMMENT_BERT_MAX = 256
 _SR = 16000
 _HOP = 160
 _RMS_FRAME = 400
@@ -258,6 +260,23 @@ def _segment_text_for_pyvi(text: str, *, use_word_segmentation: bool) -> str:
         return text
 
 
+def pack_comments(segmented_comments: list[str], token_lengths: list[int], cap: int) -> list[str]:
+    """Pack word-segmented comments into chunks of at most ``cap`` tokens."""
+    chunks: list[str] = []
+    current: list[str] = []
+    used = 0
+    for segment, length in zip(segmented_comments, token_lengths, strict=True):
+        bounded = min(length, cap)
+        if current and used + bounded > cap:
+            chunks.append(" ".join(current))
+            current, used = [], 0
+        current.append(segment)
+        used += bounded
+    if current:
+        chunks.append(" ".join(current))
+    return chunks
+
+
 class MockTextEncoder:
     """Deterministic PhoBERT-compatible text encoder for speech and comment embeddings."""
 
@@ -268,8 +287,14 @@ class MockTextEncoder:
         self._bucket = settings.minio_bucket
         self._store = s3_client
 
-    def encode_texts(self, texts: list[str]) -> tuple[np.ndarray, list[bool]]:
+    def encode_texts(
+        self,
+        texts: list[str],
+        *,
+        max_length: int = _SPEECH_BERT_MAX,
+    ) -> tuple[np.ndarray, list[bool]]:
         """Encode texts into finite float16[N, 768] vectors and non-empty presence flags."""
+        del max_length
         vectors = np.zeros((len(texts), ENCODER_EMBEDDING_DIM), dtype=np.float16)
         flags: list[bool] = []
         for idx, raw_text in enumerate(texts):
@@ -280,6 +305,31 @@ class MockTextEncoder:
             seed = int.from_bytes(sha256(normalized.encode("utf-8")).digest(), "big")
             vec = np.random.default_rng(seed).standard_normal(ENCODER_EMBEDDING_DIM).astype(np.float32)
             vectors[idx] = vec.astype(np.float16)
+            flags.append(True)
+        return vectors, flags
+
+    def encode_comment_lists(
+        self,
+        comments_by_frame: list[list[str]],
+        *,
+        max_length: int = _COMMENT_BERT_MAX,
+    ) -> tuple[np.ndarray, list[bool]]:
+        """Pack all comments per frame into bounded chunks and mean-pool their embeddings."""
+        vectors = np.zeros((len(comments_by_frame), ENCODER_EMBEDDING_DIM), dtype=np.float16)
+        flags: list[bool] = []
+        cap = max(1, max_length - 2)
+        for idx, comments in enumerate(comments_by_frame):
+            normalized = [" ".join(comment.split()) for comment in comments if comment and comment.strip()]
+            if not normalized:
+                flags.append(False)
+                continue
+            lengths = [len(comment.split()) for comment in normalized]
+            chunks = pack_comments(normalized, lengths, cap)
+            chunk_vecs, _ = self.encode_texts(chunks, max_length=max_length)
+            if len(chunk_vecs) == 1:
+                vectors[idx] = chunk_vecs[0]
+            else:
+                vectors[idx] = np.mean(chunk_vecs.astype(np.float32), axis=0).astype(np.float16)
             flags.append(True)
         return vectors, flags
 
@@ -348,6 +398,7 @@ class _PhobertTextEncoder(MockTextEncoder):
 
     def __init__(self, settings: Settings, s3_client: Any) -> None:
         super().__init__(settings, s3_client)
+        self._tokenizer: Any = None
         with validated_artifact(settings.text_encoder_artifact_uri, self.mode, s3_client) as (artifact, manifest):
             self.model_version = manifest.model_version
             self._requires_word_seg = manifest.requires_word_segmentation
@@ -367,7 +418,12 @@ class _PhobertTextEncoder(MockTextEncoder):
             return AutoTokenizer.from_pretrained(str(local_dir), local_files_only=True)
         return AutoTokenizer.from_pretrained("vinai/phobert-base")
 
-    def encode_texts(self, texts: list[str]) -> tuple[np.ndarray, list[bool]]:
+    def encode_texts(
+        self,
+        texts: list[str],
+        *,
+        max_length: int = _SPEECH_BERT_MAX,
+    ) -> tuple[np.ndarray, list[bool]]:
         vectors = np.zeros((len(texts), ENCODER_EMBEDDING_DIM), dtype=np.float16)
         non_empty_indices: list[int] = []
         non_empty_texts: list[str] = []
@@ -384,12 +440,58 @@ class _PhobertTextEncoder(MockTextEncoder):
                 flags.append(False)
 
         if non_empty_texts:
-            encoded = np.asarray(self._run_batch(non_empty_texts), dtype=np.float32)
+            encoded = np.asarray(self._run_batch(non_empty_texts, max_length=max_length), dtype=np.float32)
             if encoded.shape != (len(non_empty_texts), ENCODER_EMBEDDING_DIM) or not np.isfinite(encoded).all():
                 raise ModelInferenceError("text encoder must return finite [batch, 768] embeddings")
             for pos, target_idx in enumerate(non_empty_indices):
                 vectors[target_idx] = encoded[pos].astype(np.float16)
         return vectors, flags
+
+    def encode_comment_lists(
+        self,
+        comments_by_frame: list[list[str]],
+        *,
+        max_length: int = _COMMENT_BERT_MAX,
+    ) -> tuple[np.ndarray, list[bool]]:
+        """Pack all comments per frame up to ``max_length`` PhoBERT tokens and mean-pool chunks."""
+        count = len(comments_by_frame)
+        vectors = np.zeros((count, ENCODER_EMBEDDING_DIM), dtype=np.float16)
+        cleaned_frames = [
+            [" ".join(comment.split()) for comment in comments if comment and comment.strip()]
+            for comments in comments_by_frame
+        ]
+        flat = [comment for comments in cleaned_frames for comment in comments]
+        if not flat:
+            return vectors, [False] * count
+
+        segs = [
+            _segment_text_for_pyvi(comment, use_word_segmentation=self._requires_word_seg)
+            for comment in flat
+        ]
+        lens = [len(ids) for ids in self._tokenizer(segs, add_special_tokens=False)["input_ids"]]
+        cap = max(1, max_length - 2)
+        chunks: list[str] = []
+        owner: list[int] = []
+        cursor = 0
+        for frame_pos, comments in enumerate(cleaned_frames):
+            frame_len = len(comments)
+            if frame_len:
+                for chunk in pack_comments(segs[cursor : cursor + frame_len], lens[cursor : cursor + frame_len], cap):
+                    chunks.append(chunk)
+                    owner.append(frame_pos)
+            cursor += frame_len
+
+        encoded = np.asarray(self._run_batch(chunks, max_length=max_length), dtype=np.float32)
+        if encoded.shape != (len(chunks), ENCODER_EMBEDDING_DIM) or not np.isfinite(encoded).all():
+            raise ModelInferenceError("text encoder must return finite [batch, 768] embeddings")
+
+        sums = np.zeros((count, ENCODER_EMBEDDING_DIM), dtype=np.float32)
+        counts = np.zeros(count, dtype=np.float32)
+        np.add.at(sums, owner, encoded)
+        np.add.at(counts, owner, 1.0)
+        has = counts > 0
+        vectors[has] = (sums[has] / counts[has, None]).astype(np.float16)
+        return vectors, [bool(flag) for flag in has]
 
 
 class PyTorchPhobertTextEncoder(_PhobertTextEncoder):
@@ -401,19 +503,29 @@ class PyTorchPhobertTextEncoder(_PhobertTextEncoder):
         import torch
 
         tokenizer = self._load_tokenizer(artifact)
+        self._tokenizer = tokenizer
         model = torch.jit.load(str(artifact), map_location="cpu").eval()
 
-        def run_batch(batch_texts: list[str]) -> np.ndarray:
-            encoded = tokenizer(batch_texts, padding=True, truncation=True, max_length=64, return_tensors="pt")
-            with torch.inference_mode():
-                out = model(encoded["input_ids"], encoded["attention_mask"])
-                if hasattr(out, "last_hidden_state"):
-                    out = out.last_hidden_state[:, 0]
-                elif isinstance(out, (tuple, list)):
-                    out = out[0]
-                if out.ndim == 3:
-                    out = out[:, 0]
-                return out.detach().cpu().numpy()
+        def run_batch(batch_texts: list[str], *, max_length: int = _SPEECH_BERT_MAX) -> np.ndarray:
+            parts: list[np.ndarray] = []
+            for start in range(0, len(batch_texts), 64):
+                encoded = tokenizer(
+                    batch_texts[start : start + 64],
+                    padding=True,
+                    truncation=True,
+                    max_length=max_length,
+                    return_tensors="pt",
+                )
+                with torch.inference_mode():
+                    out = model(encoded["input_ids"], encoded["attention_mask"])
+                    if hasattr(out, "last_hidden_state"):
+                        out = out.last_hidden_state[:, 0]
+                    elif isinstance(out, (tuple, list)):
+                        out = out[0]
+                    if out.ndim == 3:
+                        out = out[:, 0]
+                    parts.append(out.detach().cpu().numpy().astype(np.float32, copy=False))
+            return np.concatenate(parts, axis=0) if parts else np.zeros((0, ENCODER_EMBEDDING_DIM), dtype=np.float32)
 
         self._run_batch = run_batch
 
@@ -427,6 +539,7 @@ class OnnxPhobertTextEncoder(_PhobertTextEncoder):
         import onnxruntime
 
         tokenizer = self._load_tokenizer(artifact)
+        self._tokenizer = tokenizer
         if hasattr(onnxruntime, "SessionOptions"):
             options = onnxruntime.SessionOptions()
             options.intra_op_num_threads = 2
@@ -437,13 +550,22 @@ class OnnxPhobertTextEncoder(_PhobertTextEncoder):
             session = onnxruntime.InferenceSession(str(artifact), providers=["CPUExecutionProvider"])
         input_names = [item.name for item in session.get_inputs()]
 
-        def run_batch(batch_texts: list[str]) -> np.ndarray:
-            encoded = tokenizer(batch_texts, padding=True, truncation=True, max_length=64, return_tensors="np")
-            feed = {name: encoded[name].astype(np.int64) for name in input_names if name in encoded}
-            out = np.asarray(session.run(None, feed)[0], dtype=np.float32)
-            if out.ndim == 3:
-                out = out[:, 0, :]
-            return out
+        def run_batch(batch_texts: list[str], *, max_length: int = _SPEECH_BERT_MAX) -> np.ndarray:
+            parts: list[np.ndarray] = []
+            for start in range(0, len(batch_texts), 64):
+                encoded = tokenizer(
+                    batch_texts[start : start + 64],
+                    padding=True,
+                    truncation=True,
+                    max_length=max_length,
+                    return_tensors="np",
+                )
+                feed = {name: encoded[name].astype(np.int64) for name in input_names if name in encoded}
+                out = np.asarray(session.run(None, feed)[0], dtype=np.float32)
+                if out.ndim == 3:
+                    out = out[:, 0, :]
+                parts.append(out)
+            return np.concatenate(parts, axis=0) if parts else np.zeros((0, ENCODER_EMBEDDING_DIM), dtype=np.float32)
 
         self._run_batch = run_batch
 
@@ -466,7 +588,7 @@ def _extract_comment_texts_by_frame(
     *,
     frame_sec: int,
 ) -> dict[int, list[str]]:
-    """Read synchronized JSONL comments from MinIO and keep up to last 5 per frame."""
+    """Read synchronized JSONL comments from MinIO and keep all non-empty comments per frame."""
     per_frame: dict[int, list[str]] = {idx: [] for idx in frame_indices}
     for raw_line in events_bytes.decode("utf-8", errors="ignore").splitlines():
         line = raw_line.strip()
@@ -500,7 +622,7 @@ def _extract_comment_texts_by_frame(
             comment = str(event.get("comment") or "").strip()
         if comment:
             per_frame[frame_idx].append(comment)
-    return {idx: texts[-5:] for idx, texts in per_frame.items()}
+    return per_frame
 
 
 class MockFrameEncoder:
@@ -659,8 +781,16 @@ class MockFrameEncoder:
                 set(indices),
                 frame_sec=self._frame_sec,
             )
-            comment_texts = [" ".join(comments_by_frame[frame.frame_index]) for frame in request.frames]
-            comment_vectors, comment_flags = self._text_encoder.encode_texts(comment_texts)
+            frame_comment_lists = [comments_by_frame[frame.frame_index] for frame in request.frames]
+            if hasattr(self._text_encoder, "encode_comment_lists"):
+                comment_vectors, comment_flags = self._text_encoder.encode_comment_lists(
+                    frame_comment_lists,
+                    max_length=_COMMENT_BERT_MAX,
+                )
+            else:
+                comment_vectors, comment_flags = self._text_encoder.encode_texts(
+                    [" ".join(cs) for cs in frame_comment_lists]
+                )
         else:
             comment_vectors = np.zeros((len(request.frames), ENCODER_EMBEDDING_DIM), dtype=np.float16)
             comment_flags = [False] * len(request.frames)

@@ -860,7 +860,7 @@ def test_ac4_mock_encoder_falls_back_deterministically_on_non_audio_bytes(tmp_pa
 # ===========================================================================
 
 
-def test_ac5_encode_comment_embeddings_reads_minio_events_last5_and_respects_toggle(tmp_path: Path) -> None:
+def test_ac5_encode_comment_embeddings_reads_all_comments_packs_chunks_and_respects_toggle(tmp_path: Path) -> None:
     events_key = f"sessions/{SESSION_ID}/events/seg_00000.jsonl"
     events_uri = f"s3://{BUCKET}/{events_key}"
     # 7 non-empty comments + 1 blank + 1 truncated trailing line in frame 0; none in frame 1
@@ -876,7 +876,16 @@ def test_ac5_encode_comment_embeddings_reads_minio_events_last5_and_respects_tog
     store_on.objects[BUCKET, events_key] = "\n".join(lines).encode("utf-8")
     payload_on.update({"events_jsonl_uri": events_uri, "enable_comment_embedding": True, "actual_start_sec": 0.0})
 
-    # Separate 5-comment fixture matching exact last-5 slice
+    # Separate 7-comment fixture matching all non-empty comments (COMMENT_V=2)
+    store_all7 = MemoryS3()
+    payload_all7 = encode_payload(store_all7)
+    store_all7.objects[BUCKET, events_key] = "\n".join(
+        json.dumps({"type": "comment", "event_sec": 1.5, "data": {"comment": f"binh luan {i}"}})
+        for i in range(7)
+    ).encode("utf-8")
+    payload_all7.update({"events_jsonl_uri": events_uri, "enable_comment_embedding": True, "actual_start_sec": 0.0})
+
+    # Separate 5-comment fixture to verify last-5 truncation is removed
     store_last5 = MemoryS3()
     payload_last5 = encode_payload(store_last5)
     store_last5.objects[BUCKET, events_key] = "\n".join(
@@ -886,18 +895,40 @@ def test_ac5_encode_comment_embeddings_reads_minio_events_last5_and_respects_tog
     payload_last5.update({"events_jsonl_uri": events_uri, "enable_comment_embedding": True, "actual_start_sec": 0.0})
 
     settings = configured_settings(tmp_path)
-    with service_client(settings, store_on) as c_on, service_client(settings, store_last5) as c_last5:
+    with (
+        service_client(settings, store_on) as c_on,
+        service_client(settings, store_all7) as c_all7,
+        service_client(settings, store_last5) as c_last5,
+    ):
         r_on = c_on.post("/v1/encode", json=payload_on)
+        r_all7 = c_all7.post("/v1/encode", json=payload_all7)
         r_last5 = c_last5.post("/v1/encode", json=payload_last5)
-    assert r_on.status_code == 200 and r_last5.status_code == 200
+    assert r_on.status_code == 200 and r_all7.status_code == 200 and r_last5.status_code == 200
     assert "binh luan" not in r_on.text
 
     rows_on = parquet_rows(store_on, r_on.json()["artifact_uri"]).to_pylist()
+    rows_all7 = parquet_rows(store_all7, r_all7.json()["artifact_uri"]).to_pylist()
     rows_last5 = parquet_rows(store_last5, r_last5.json()["artifact_uri"]).to_pylist()
     assert [r["has_comment"] for r in rows_on] == [True, False]
-    assert rows_on[0]["comment_vector"] == rows_last5[0]["comment_vector"]
+    assert rows_on[0]["comment_vector"] == rows_all7[0]["comment_vector"]
+    assert rows_on[0]["comment_vector"] != rows_last5[0]["comment_vector"]
     assert any(v != 0.0 for v in rows_on[0]["comment_vector"])
     assert rows_on[1]["comment_vector"] == [0.0] * 768
+
+    # Multi-chunk packing + mean-pooling when frame comments exceed token budget
+    encoders_mod = public_module("serving.model_service.encoders")
+    chunks = encoders_mod.pack_comments(["a", "b", "c", "d"], [120, 120, 120, 300], 254)
+    assert chunks == ["a b", "c", "d"]
+
+    text_encoder = encoders_mod.MockTextEncoder(settings, MemoryS3())
+    c1 = " ".join(f"w{i}" for i in range(150))
+    c2 = " ".join(f"x{i}" for i in range(150))
+    pooled_vecs, pooled_flags = text_encoder.encode_comment_lists([[c1, c2], []], max_length=256)
+    chunk_vecs, _ = text_encoder.encode_texts([c1, c2], max_length=256)
+    expected_pooled = np.mean(chunk_vecs.astype(np.float32), axis=0).astype(np.float16)
+    assert pooled_flags == [True, False]
+    np.testing.assert_array_equal(pooled_vecs[0], expected_pooled)
+    np.testing.assert_array_equal(pooled_vecs[1], np.zeros(768, dtype=np.float16))
 
     # Toggle disabled skips comment embedding cleanly
     store_off = MemoryS3()
@@ -1383,6 +1414,99 @@ def test_ac7_checkpoint_roundtrip_legacy_migration_and_3h_memory_budget() -> Non
 # ===========================================================================
 # AC 8: Health Contract, Compose Wiring & Fail-Closed TextEncoder
 # ===========================================================================
+
+
+def test_ac7_observe_inclusive_matches_causal_z_warmup_and_clipping() -> None:
+    decoder_mod = spark_api("interval_decoder", "OnlineZScoreStats").__module__
+    stats_cls = public_module(decoder_mod).OnlineZScoreStats
+
+    values = np.array(
+        [1.0, 2.0, 1.5, 3.0, 2.0, 2.5, 1.0, 0.5, 2.0, 1.5, 2.2, 1.8, 4.0, 3.5, 100.0, 2.0, 2.1, -100.0, 2.0, 2.2],
+        dtype=np.float64,
+    )
+    warm = 12
+    # Reference formula matching pipeline(1).py causal_z(x, warm=12)
+    n = np.arange(1, len(values) + 1)
+    m = np.cumsum(values) / n
+    sd = np.sqrt(np.maximum(np.cumsum(values ** 2) / n - m ** 2, 0.0))
+    ref = np.clip((values - m) / np.where(sd < 1e-6, 1.0, sd), -5.0, 5.0)
+    ref[:warm] = 0.0
+
+    stats = stats_cls()
+    got = np.array([stats.observe_inclusive(float(v), warm=warm) for v in values], dtype=np.float64)
+    assert np.all(got[:warm] == 0.0)
+    np.testing.assert_allclose(got, ref, atol=1e-5, rtol=0.0)
+
+    # Constant series (sd < 1e-6) must return 0.0 without exploding
+    const_stats = stats_cls()
+    const_got = [const_stats.observe_inclusive(7.5, warm=warm) for _ in range(20)]
+    assert all(v == pytest.approx(0.0) for v in const_got)
+
+
+def test_ac7_viewer_delta_cold_start_and_degraded_ws_has_comment() -> None:
+    decoder = public_module(spark_api("interval_decoder", "SessionStreamState").__module__)
+    current = spark_state()
+    models = SparkModels()
+
+    # 7 segments (14 frames) with viewer_count=0 initially, then first positive viewer_count=500 at frame 14, then 600
+    for seg_idx in range(7):
+        events = spark_ready(seg_idx, counts=[1, 1])
+        patched = [
+            ev.model_copy(update={
+                "segment_metadata": ev.segment_metadata.model_copy(update={
+                    "frames_5s": [f.model_copy(update={"viewer_count": 0}) for f in ev.segment_metadata.frames_5s],
+                }),
+            })
+            for ev in events
+        ]
+        spark_step(current, patched, models=models, loader=SparkFeatures())
+
+    # First 6 segments (frames 0..11) are in warm-up and have zeroed events_features_z
+    for req in models.predict_requests[:6]:
+        for frame in req.frames:
+            assert all(v == 0.0 for v in frame.events_features_z)
+
+    # Segment 7: frame 14 jumps 0 -> 500 (must NOT spike viewer_delta), frame 15 jumps 500 -> 600 (positive delta)
+    events_7 = spark_ready(7, counts=[1, 1])
+    patched_7 = [
+        ev.model_copy(update={
+            "segment_metadata": ev.segment_metadata.model_copy(update={
+                "frames_5s": [
+                    f.model_copy(update={"viewer_count": 500 if pos == 0 else 600})
+                    for pos, f in enumerate(ev.segment_metadata.frames_5s)
+                ],
+            }),
+        })
+        for ev in events_7
+    ]
+    spark_step(current, patched_7, models=models, loader=SparkFeatures())
+    frame_14, frame_15 = models.predict_requests[-1].frames
+    viewer_delta_idx = decoder.EVENTS_FEATURE_NAMES.index("viewer_delta")
+    assert frame_14.events_features_z[viewer_delta_idx] == pytest.approx(0.0)
+    assert frame_15.events_features_z[viewer_delta_idx] > 0.0
+
+    # WS DEGRADED segment forces has_comment=False even if feature store reports has_comment=True
+    events_8 = spark_ready(8, counts=[2, 2])
+    degraded_8 = [
+        ev.model_copy(update={
+            "segment_metadata": ev.segment_metadata.model_copy(update={"ws_status": "DEGRADED"}),
+        })
+        for ev in events_8
+    ]
+
+    def _loader_with_comment(_stt: FramesReadyEvent | None, _enc: FramesReadyEvent | None):
+        return decoder.SegmentFeaturePayload(
+            {16: (True, [0.1] * 768, True), 17: (True, [0.1] * 768, True)},
+            [],
+            audio_stats={16: [-25.0, -5.0, 2.0, 180.0, 5.0, 0.2, 250.0],
+                         17: [-25.0, -5.0, 2.0, 180.0, 5.0, 0.2, 250.0]},
+            has_comment={16: True, 17: True},
+        )
+
+    spark_step(current, degraded_8, models=models, loader=_loader_with_comment)
+    for frame in models.predict_requests[-1].frames:
+        assert frame.has_chat is False
+        assert frame.has_comment is False
 
 
 def test_ac8_health_keeps_exact_3_models_and_fails_closed_on_text_encoder_error(tmp_path: Path) -> None:
