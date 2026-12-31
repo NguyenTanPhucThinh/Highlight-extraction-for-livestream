@@ -269,20 +269,34 @@ def build_kafka_response(resources: ApiResources) -> OperatorKafkaResponse:
 
     spark_model: SparkCheckpointLagInfo | None = None
     if spark_lag is not None:
+        source_topic = str(spark_lag.get("source_topic") or resources.settings.kafka_topic_frames_ready)
+        committed = {str(k): int(v) for k, v in (spark_lag.get("committed_offsets") or {}).items()}
+        stored_per_part = {str(k): int(v) for k, v in (spark_lag.get("per_partition_lag") or {}).items()}
+        stored_estimated_lag = (
+            int(spark_lag["estimated_lag"]) if spark_lag.get("estimated_lag") is not None else None
+        )
+        merged_per_part = dict(stored_per_part)
+        if topology.get("probe_status") == "ok":
+            source_info = next((t for t in topic_models if t.topic == source_topic), None)
+            if source_info is not None:
+                for part in source_info.partitions:
+                    part_str = str(part.partition)
+                    live_part_lag = max(0, part.high_offset - committed.get(part_str, 0))
+                    merged_per_part[part_str] = max(stored_per_part.get(part_str, 0), live_part_lag)
+        if stored_estimated_lag is not None:
+            effective_estimated_lag: int | None = max(stored_estimated_lag, sum(merged_per_part.values()))
+        elif committed:
+            effective_estimated_lag = sum(merged_per_part.values())
+        else:
+            effective_estimated_lag = None
         spark_model = SparkCheckpointLagInfo(
-            source_topic=str(spark_lag.get("source_topic") or resources.settings.kafka_topic_frames_ready),
+            source_topic=source_topic,
             latest_batch_id=(
                 int(spark_lag["latest_batch_id"]) if spark_lag.get("latest_batch_id") is not None else None
             ),
-            committed_offsets={
-                str(k): int(v) for k, v in (spark_lag.get("committed_offsets") or {}).items()
-            },
-            estimated_lag=(
-                int(spark_lag["estimated_lag"]) if spark_lag.get("estimated_lag") is not None else None
-            ),
-            per_partition_lag={
-                str(k): int(v) for k, v in (spark_lag.get("per_partition_lag") or {}).items()
-            },
+            committed_offsets=committed,
+            estimated_lag=effective_estimated_lag,
+            per_partition_lag=merged_per_part,
             last_batch_at=_parse_dt(spark_lag.get("last_batch_at")),
         )
 
@@ -1168,6 +1182,18 @@ async def get_operator_services(resources: Resources) -> OperatorServicesRespons
             ).scalar_one()
             or 0
         )
+        spark_setting = read_system_setting(conn, SPARK_CHECKPOINT_LAG_SETTING_KEY)
+        pending_spark_segments = int(
+            conn.execute(
+                text("SELECT COUNT(*) FROM media_segments WHERE status = 'FEATURES_READY'")
+            ).scalar_one()
+            or 0
+        )
+
+    spark_last_batch_at = (
+        _parse_dt(spark_setting.get("last_batch_at")) if isinstance(spark_setting, Mapping) else None
+    )
+    spark_stale = spark_last_batch_at is not None and (now - spark_last_batch_at) > timedelta(seconds=60)
 
     by_service: dict[str, list[Mapping[str, Any]]] = {name: [] for name in _SERVICE_NAMES}
     for row in trace_rows:
@@ -1207,6 +1233,12 @@ async def get_operator_services(resources: Resources) -> OperatorServicesRespons
             "spark_trigger_interval": s.spark_trigger_interval,
             "segment_join_timeout_sec": s.segment_join_timeout_sec,
             "seed_threshold": s.highlight_seed_threshold,
+            "pending_segments": pending_spark_segments,
+            **(
+                {"last_batch_at": spark_last_batch_at.isoformat()}
+                if spark_last_batch_at is not None
+                else {}
+            ),
         },
         "cutter": {
             "clip_cut_mode": s.clip_cut_mode,
@@ -1239,6 +1271,8 @@ async def get_operator_services(resources: Resources) -> OperatorServicesRespons
             for r in rows
         ]
         valid_ts = [ts for ts in ts_list if ts is not None]
+        if svc_name == "spark" and spark_last_batch_at is not None:
+            valid_ts.append(spark_last_batch_at)
         last_activity = max(valid_ts) if valid_ts else None
 
         queue_depth = sum(1 for r in rows if r["status"] in ("QUEUED", "RUNNING", "RETRYING"))
@@ -1246,6 +1280,8 @@ async def get_operator_services(resources: Resources) -> OperatorServicesRespons
             queue_depth = max(queue_depth, pending_vlm)
         elif svc_name == "collector":
             queue_depth = max(queue_depth, active_sessions)
+        elif svc_name == "spark":
+            queue_depth = max(queue_depth, pending_spark_segments)
 
         latency_ms: float | None = None
         svc_status: OperatorHealthStatus
@@ -1268,6 +1304,18 @@ async def get_operator_services(resources: Resources) -> OperatorServicesRespons
                 svc_status = "ok"
             else:
                 svc_status = "idle"
+            if svc_name == "spark":
+                if pending_spark_segments > 0 and (spark_last_batch_at is None or spark_stale):
+                    svc_status = "error"
+                    last_error = (
+                        last_error
+                        or "Spark streaming heartbeat is stale while encoded segments are waiting"
+                    )
+                elif spark_stale and svc_status in ("idle", "ok"):
+                    svc_status = "degraded"
+                    last_error = last_error or "Spark streaming heartbeat is stale"
+                elif spark_last_batch_at is not None and not spark_stale and svc_status == "idle":
+                    svc_status = "ok"
 
         services.append(
             OperatorServiceStatus(
