@@ -1541,3 +1541,33 @@ def test_ac8_compose_wiring_and_mem_limits_preserved() -> None:
     assert "MODEL2_CTX_FRAMES" in services["spark-streaming"]["environment"]
     assert "environment" not in services["model-service"]
     assert services["model-service"]["mem_limit"] == "1024m"
+
+
+def test_exporter_infers_variable_arch_and_validates_drop_branches() -> None:
+    exporter = _load_exporter_module()
+    inferred_dim64 = exporter._infer_arch_from_state_dict({
+        "pos": np.zeros((12, 64), dtype=np.float32),
+        "tr.layers.0.linear1.weight": np.zeros((128, 64), dtype=np.float32),
+    })
+    assert inferred_dim64 == (64, 128, 12)
+    assert exporter._infer_arch_from_state_dict({"valid_net": True}) == (256, 512, 12)
+
+    # Canonical ordering regardless of input order, deduplicated
+    assert exporter._parse_drop_branches("comment,vision,vision,speech,audio") == (
+        "vision", "speech", "audio", "comment",
+    )
+    assert exporter._parse_drop_branches("") == ()
+    with pytest.raises(ValueError, match="Unknown branch"):
+        exporter._parse_drop_branches("vision,bogus")
+
+    # _apply_drop_branches zeros dropped branches and forces their missing_flags column to 1.0
+    xs = [np.full((2, 3, 4), 2.0, dtype=np.float32) for _ in range(5)]
+    flags = np.zeros((2, 3, 5), dtype=np.float32)
+    keep = np.array([[[0.0, 0.0, 0.0, 0.0, 1.0]]], dtype=np.float32)
+    drop = 1.0 - keep
+    masked_xs, masked_flags = exporter._apply_drop_branches(xs, flags, (0, 1, 2, 3), keep, drop)
+    for idx in range(4):
+        assert np.all(masked_xs[idx] == 0.0)
+        assert np.all(masked_flags[:, :, idx] == 1.0)
+    assert np.all(masked_xs[4] == 2.0)
+    assert np.all(masked_flags[:, :, 4] == 0.0)

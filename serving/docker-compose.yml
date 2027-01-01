@@ -257,6 +257,7 @@ services:
 
   feature-fanout:
     <<: *app
+    image: highlight-spark:3.5.8
     mem_limit: 256m
     restart: on-failure
     command: [python3.11, -m, serving.spark.feature_fanout]
