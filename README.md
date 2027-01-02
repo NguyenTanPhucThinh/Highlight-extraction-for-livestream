@@ -121,6 +121,11 @@ Bạn chỉ cần điền các biến tương ứng trong file `.env` cục bộ
 
 ### Chạy model ONNX thật bằng `serving/docker-compose.demo.yml`
 
+Nếu bạn chạy từ bản ZIP đóng gói sẵn, thư mục `outputs/demo_models/` (gồm SigLIP, PhoBERT kèm tokenizer, `model2.onnx`, `expansion_head.json`) và file `.env` sạch (không chứa secret, đã cấu hình sẵn chế độ `onnx`) đều đã có sẵn.
+Trong trường hợp đó, bạn có thể bỏ qua bước 1-3 bên dưới và chạy thẳng lệnh ở bước 4.
+
+Nếu clone trực tiếp từ Git (không kèm trọng số model), hãy làm theo 4 bước sau:
+
 1. Xuất encoder SigLIP, PhoBERT và `expansion_head.json` ra `outputs/demo_models`:
    ```bash
    python3 scripts/export_encoders_onnx.py --out-dir outputs/demo_models
@@ -129,7 +134,19 @@ Bạn chỉ cần điền các biến tương ứng trong file `.env` cục bộ
    ```bash
    python3 scripts/export_model2_onnx.py --checkpoint <path-to-checkpoint.pt> --out-dir outputs/demo_models/model2
    ```
-3. Cập nhật `.env` sang `ENCODER_MODE=onnx`, `TEXT_ENCODER_MODE=onnx`, `MODEL2_MODE=onnx` và trỏ các biến `ENCODER_ARTIFACT_URI`, `TEXT_ENCODER_ARTIFACT_URI`, `MODEL2_ARTIFACT_URI`, `EXPANSION_HEAD_PATH` tới đường dẫn mount `/models/...` trong container.
+3. Cập nhật các biến sau trong `.env` để trỏ đúng tới đường dẫn mount `/models/...` trong container:
+   ```env
+   ENCODER_MODE=onnx
+   ENCODER_MODEL_VERSION=siglip-base-patch16-224
+   ENCODER_ARTIFACT_URI=/models/encoder/siglip.onnx
+   TEXT_ENCODER_MODE=onnx
+   TEXT_ENCODER_MODEL_VERSION=phobert-base-v1
+   TEXT_ENCODER_ARTIFACT_URI=/models/text_encoder/phobert.onnx
+   MODEL2_MODE=onnx
+   MODEL2_MODEL_VERSION=model2-dim64-events-v1
+   MODEL2_ARTIFACT_URI=/models/model2/model2.onnx
+   EXPANSION_HEAD_PATH=/models/expansion/expansion_head.json
+   ```
 4. Khởi động kèm overlay demo (tự động mount `../outputs/demo_models:/models:ro` và `../data/replay:/data/replay`):
    ```bash
    docker compose --env-file .env -f serving/docker-compose.yml -f serving/docker-compose.demo.yml --profile app --profile web up -d --build
@@ -182,7 +199,8 @@ Ba thư mục dưới đây tách biệt hoàn toàn với `serving/` (được 
 - **Compose không nhận biến trong `.env`:** Luôn thêm cờ `--env-file .env` khi chạy `docker compose` từ thư mục gốc với `-f serving/docker-compose.yml`.
 - **Trùng cổng (port already in use):** Bỏ comment và đổi các biến `*_HOST_PORT` ở cuối file `.env` (ví dụ `API_HOST_PORT`, `WEB_HOST_PORT`, `POSTGRES_HOST_PORT`, `MINIO_HOST_PORT`, `KAFKA_HOST_PORT`, `SPARK_UI_HOST_PORT`, `MODEL_SERVICE_HOST_PORT`).
 - **Máy bị thiếu RAM khi chạy CPU:** Giữ `IMAGES_PER_FRAME=1` và `COLLECTOR_MAX_CONCURRENT_CHANNELS=2` trong `.env`, hoặc tạm dừng các ứng dụng nặng trước khi bật `--profile app --profile web`.
-- **Thiếu dữ liệu video hoặc trọng số model trong bản ZIP:** Dữ liệu livestream thô (`data/`), trọng số model (`outputs/`, `*.onnx`, `*.pt`) và file secret (`.env`) được loại bỏ có chủ đích để đảm bảo gọn nhẹ và an toàn bảo mật.
+- **Thiếu dữ liệu video hoặc trọng số model:** Kho Git không lưu dữ liệu livestream thô (`data/`), trọng số model (`outputs/`, `*.onnx`, `*.pt`) hay file secret (`.env`).
+  Bản ZIP phân phối sẵn có đính kèm bộ model ONNX hoạt động trong `outputs/demo_models/` và file `.env` sạch không chứa secret, nhưng vẫn loại bỏ video livestream thô và toàn bộ API key.
 
 ## Tài liệu kiến trúc chi tiết
 
