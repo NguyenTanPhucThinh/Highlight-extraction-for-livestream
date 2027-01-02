@@ -45,7 +45,7 @@ WHERE enabled = TRUE
   AND (last_checked_at IS NULL OR last_checked_at + make_interval(secs => poll_interval_sec) <= NOW())
 ORDER BY
     CASE priority WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END ASC,
-    (lease_owner = :lease_owner) NULLS FIRST,
+    CASE WHEN lease_owner = :lease_owner AND lease_expires_at >= NOW() THEN 1 ELSE 0 END ASC,
     last_checked_at NULLS FIRST,
     id
 LIMIT :limit
@@ -402,7 +402,13 @@ class PostgresChannelStore:
                 eligible.sort(
                     key=lambda row: (
                         _PRIORITY_RANK.get(str(row["priority"] or "normal"), 3),
-                        0 if row["lease_owner"] is None else (1 if row["lease_owner"] == lease_owner else 2),
+                        1
+                        if (
+                            row["lease_owner"] == lease_owner
+                            and (lease_exp := _parse_utc(row["lease_expires_at"])) is not None
+                            and lease_exp >= now_utc
+                        )
+                        else 0,
                         0 if row["last_checked_at"] is None else 1,
                         _parse_utc(row["last_checked_at"]) or datetime.min.replace(tzinfo=UTC),
                         str(row["id"]),

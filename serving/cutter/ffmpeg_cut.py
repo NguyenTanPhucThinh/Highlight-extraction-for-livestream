@@ -431,7 +431,20 @@ def cut_clip_from_segments(
                 abs(probe.duration_sec - requested_duration),
             )
             if reencode_drift > 0.5:
-                raise MediaProbeError("re-encode output bounds differ from requested clip duration")
+                source_probe = _probe_clip(input_ts_path, policy)
+                available_duration = max(0.0, source_probe.duration_sec - local_start)
+                input_shortfall = requested_duration - available_duration
+                max_overhang_shortfall = max(0.5, 0.08 * len(ordered))
+                available_drift = max(
+                    abs(probe.video_duration_sec - available_duration),
+                    abs(probe.duration_sec - available_duration),
+                )
+                if not (
+                    0.0 < input_shortfall <= max_overhang_shortfall
+                    and available_duration >= 1.0
+                    and available_drift <= 0.5
+                ):
+                    raise MediaProbeError("re-encode output bounds differ from requested clip duration")
             _validate_av_sync(probe, "re-encode", max_av_sync_drift_sec, duration_sync_tolerance)
 
         candidate_path.replace(output_path)

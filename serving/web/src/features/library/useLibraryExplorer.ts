@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { matchPath, useLocation, useNavigate } from 'react-router-dom';
 import { api, errorMessage } from '../../shared/api/client';
 import type {
   ClipReviewStatus,
@@ -12,11 +13,30 @@ import {
   hasActiveLibraryFilters,
   type LibraryFilterState,
 } from './CrossLibraryFilterBar';
+import {
+  fallbackChannelSummary,
+  fallbackSessionSummary,
+  libraryChannelPath,
+  libraryRootPath,
+  librarySessionPath,
+} from './libraryHelpers';
 
 const LIBRARY_SESSIONS_BATCH = 20;
 const LIBRARY_CLIPS_BATCH = 24;
 
 export function useLibraryExplorer() {
+  const location = useLocation();
+  const navigate = useNavigate();
+
+  const sessionMatch = matchPath('/library/channels/:channelId/sessions/:sessionId', location.pathname);
+  const channelMatch = sessionMatch ?? matchPath('/library/channels/:channelId', location.pathname);
+  const routeChannelId = channelMatch?.params.channelId
+    ? decodeURIComponent(channelMatch.params.channelId)
+    : null;
+  const routeSessionId = sessionMatch?.params.sessionId
+    ? decodeURIComponent(sessionMatch.params.sessionId)
+    : null;
+
   const [channels, setChannels] = useState<LibraryChannelSummary[]>([]);
   const [sessions, setSessions] = useState<LibrarySessionSummary[]>([]);
   const [hasMoreSessions, setHasMoreSessions] = useState(false);
@@ -25,8 +45,8 @@ export function useLibraryExplorer() {
   const [totalClips, setTotalClips] = useState(0);
   const [loadingMoreClips, setLoadingMoreClips] = useState(false);
 
-  const [selectedChannel, setSelectedChannel] = useState<LibraryChannelSummary | null>(null);
-  const [selectedSession, setSelectedSession] = useState<LibrarySessionSummary | null>(null);
+  const [cachedChannel, setCachedChannel] = useState<LibraryChannelSummary | null>(null);
+  const [cachedSession, setCachedSession] = useState<LibrarySessionSummary | null>(null);
   const [filters, setFilters] = useState<LibraryFilterState>(DEFAULT_LIBRARY_FILTERS);
 
   const [pendingChannels, setPendingChannels] = useState(true);
@@ -39,6 +59,37 @@ export function useLibraryExplorer() {
   const [busyClipId, setBusyClipId] = useState<string | null>(null);
 
   const filterActive = hasActiveLibraryFilters(filters);
+
+  const selectedChannel = useMemo(() => {
+    if (!routeChannelId) return null;
+    return (
+      channels.find(channel => channel.channel_id === routeChannelId) ??
+      (cachedChannel?.channel_id === routeChannelId ? cachedChannel : fallbackChannelSummary(routeChannelId))
+    );
+  }, [cachedChannel, channels, routeChannelId]);
+
+  const selectedSession = useMemo(() => {
+    if (!routeSessionId) return null;
+    return (
+      sessions.find(session => session.session_id === routeSessionId) ??
+      (cachedSession?.session_id === routeSessionId
+        ? cachedSession
+        : fallbackSessionSummary(routeChannelId ?? 'unassigned', routeSessionId, totalClips))
+    );
+  }, [cachedSession, routeChannelId, routeSessionId, sessions, totalClips]);
+
+  useEffect(() => {
+    setSelectedClipIds([]);
+    setPreviewClip(null);
+    setFilters(DEFAULT_LIBRARY_FILTERS);
+    setClips([]);
+    setTotalClips(0);
+  }, [routeChannelId, routeSessionId]);
+
+  useEffect(() => {
+    setSessions([]);
+    setHasMoreSessions(false);
+  }, [routeChannelId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -61,12 +112,12 @@ export function useLibraryExplorer() {
   }, []);
 
   useEffect(() => {
-    if (!selectedChannel || filterActive) return;
+    if (!routeChannelId || filterActive) return;
     const controller = new AbortController();
     setPendingSessions(true);
     api
       .getLibraryChannelSessions(
-        selectedChannel.channel_id,
+        routeChannelId,
         { limit: LIBRARY_SESSIONS_BATCH + 1, offset: 0 },
         controller.signal,
       )
@@ -84,17 +135,13 @@ export function useLibraryExplorer() {
         if (!controller.signal.aborted) setPendingSessions(false);
       });
     return () => controller.abort();
-  }, [selectedChannel, filterActive]);
+  }, [routeChannelId, filterActive]);
 
   useEffect(() => {
-    if (!selectedSession && !filterActive) return;
+    if (!routeSessionId && !filterActive) return;
     const controller = new AbortController();
     setPendingClips(true);
-    const query = filtersToQuery(
-      filters,
-      selectedChannel?.channel_id ?? null,
-      selectedSession?.session_id ?? null,
-    );
+    const query = filtersToQuery(filters, routeChannelId, routeSessionId);
     api
       .searchLibraryClips({ ...query, limit: LIBRARY_CLIPS_BATCH, offset: 0 }, controller.signal)
       .then(page => {
@@ -111,14 +158,56 @@ export function useLibraryExplorer() {
         if (!controller.signal.aborted) setPendingClips(false);
       });
     return () => controller.abort();
-  }, [filters, selectedChannel, selectedSession, filterActive]);
+  }, [filters, routeChannelId, routeSessionId, filterActive]);
+
+  const openAllChannels = useCallback(() => {
+    setFilters(DEFAULT_LIBRARY_FILTERS);
+    setSelectedClipIds([]);
+    setPreviewClip(null);
+    const target = libraryRootPath();
+    if (location.pathname !== target) navigate(target);
+  }, [location.pathname, navigate]);
+
+  const openChannel = useCallback(
+    (channel: LibraryChannelSummary) => {
+      setCachedChannel(channel);
+      setFilters(DEFAULT_LIBRARY_FILTERS);
+      setSelectedClipIds([]);
+      setPreviewClip(null);
+      navigate(libraryChannelPath(channel.channel_id));
+    },
+    [navigate],
+  );
+
+  const openSession = useCallback(
+    (session: LibrarySessionSummary) => {
+      setCachedSession(session);
+      setSelectedClipIds([]);
+      setPreviewClip(null);
+      const targetChannelId = routeChannelId ?? session.channel_id ?? 'unassigned';
+      navigate(librarySessionPath(targetChannelId, session.session_id));
+    },
+    [navigate, routeChannelId],
+  );
+
+  const backToChannel = useCallback(() => {
+    setFilters(DEFAULT_LIBRARY_FILTERS);
+    setSelectedClipIds([]);
+    setPreviewClip(null);
+    if (routeChannelId) {
+      navigate(libraryChannelPath(routeChannelId));
+    } else {
+      const target = libraryRootPath();
+      if (location.pathname !== target) navigate(target);
+    }
+  }, [location.pathname, navigate, routeChannelId]);
 
   const loadMoreSessions = useCallback(async () => {
-    if (!selectedChannel || loadingMoreSessions || !hasMoreSessions) return;
+    if (!routeChannelId || loadingMoreSessions || !hasMoreSessions) return;
     setLoadingMoreSessions(true);
     setError('');
     try {
-      const result = await api.getLibraryChannelSessions(selectedChannel.channel_id, {
+      const result = await api.getLibraryChannelSessions(routeChannelId, {
         limit: LIBRARY_SESSIONS_BATCH + 1,
         offset: sessions.length,
       });
@@ -133,18 +222,14 @@ export function useLibraryExplorer() {
     } finally {
       setLoadingMoreSessions(false);
     }
-  }, [hasMoreSessions, loadingMoreSessions, selectedChannel, sessions.length]);
+  }, [hasMoreSessions, loadingMoreSessions, routeChannelId, sessions.length]);
 
   const loadMoreClips = useCallback(async () => {
-    if ((!selectedSession && !filterActive) || loadingMoreClips || clips.length >= totalClips) return;
+    if ((!routeSessionId && !filterActive) || loadingMoreClips || clips.length >= totalClips) return;
     setLoadingMoreClips(true);
     setError('');
     try {
-      const query = filtersToQuery(
-        filters,
-        selectedChannel?.channel_id ?? null,
-        selectedSession?.session_id ?? null,
-      );
+      const query = filtersToQuery(filters, routeChannelId, routeSessionId);
       const page = await api.searchLibraryClips({
         ...query,
         limit: LIBRARY_CLIPS_BATCH,
@@ -160,7 +245,7 @@ export function useLibraryExplorer() {
     } finally {
       setLoadingMoreClips(false);
     }
-  }, [clips.length, filterActive, filters, loadingMoreClips, selectedChannel, selectedSession, totalClips]);
+  }, [clips.length, filterActive, filters, loadingMoreClips, routeChannelId, routeSessionId, totalClips]);
 
   const toggleSelectClip = useCallback((clipId: string) => {
     setSelectedClipIds(current =>
@@ -219,9 +304,11 @@ export function useLibraryExplorer() {
     loadingMoreClips,
     loadMoreClips,
     selectedChannel,
-    setSelectedChannel,
     selectedSession,
-    setSelectedSession,
+    openAllChannels,
+    openChannel,
+    openSession,
+    backToChannel,
     filters,
     setFilters,
     filterActive,

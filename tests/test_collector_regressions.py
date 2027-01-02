@@ -1406,3 +1406,76 @@ def test_phase1_ac8_lease_lost_propagates_from_ws_status_update(
                 stall.set()
 
     assert any(isinstance(exc, LeaseLost) for exc in drain_errors)
+
+
+def test_proxy_transport_state_suppress_errors_ignores_upstream_errors() -> None:
+    from serving.collector import media_proxy
+
+    state = media_proxy.ProxyTransportState()
+    state.suppress_errors = True
+    state.record_error(media_proxy.UpstreamTransportError("Upstream read failed (ConnectionResetError)."))
+    assert state.error is None
+
+    state.suppress_errors = False
+    state.record_error(media_proxy.UpstreamTransportError("Upstream read failed (ConnectionResetError)."))
+    assert state.error == "Upstream read failed (ConnectionResetError)."
+
+
+def test_drain_capture_ignores_upstream_rst_on_intentional_stop(
+    sqlite_collector_db: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import nullcontext
+    from serving.collector import media_proxy
+
+    failure_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(worker, "record_collection_failure", lambda **kwargs: failure_calls.append(kwargs))
+
+    class _FakeStdout:
+        async def readline(self) -> bytes:
+            await asyncio.sleep(0)
+            return b""
+
+    class _FakeProcess:
+        def __init__(self) -> None:
+            self.stdout = _FakeStdout()
+            self.returncode: int | None = None
+
+    class _FakeFence:
+        session_id = "00000000-0000-4000-8000-000000000099"
+
+        def transaction(self):
+            return nullcontext()
+
+    class _FakeAdapter:
+        async def listen(self, **_kwargs: Any) -> str:
+            await asyncio.Future()
+            return "CLOSED"
+
+    stop_event = Event()
+    stop_event.set()
+    control = worker._CaptureControl(stop=stop_event, lease_lost=Event())
+    transport = media_proxy.ProxyTransportState()
+    process = _FakeProcess()
+
+    async def _fake_stop_capture(proc: Any) -> None:
+        # Simulate TikTok CDN sending TCP RST when FFmpeg disconnects on graceful shutdown.
+        assert transport.suppress_errors is True
+        transport.error = "Upstream read failed (ConnectionResetError)."
+        proc.returncode = -15
+
+    monkeypatch.setattr(worker, "_stop_capture", _fake_stop_capture)
+
+    collector = worker.CollectorWorker(
+        Settings(seg_duration_sec=10),
+        db_engine=sqlite_collector_db,
+        s3_client=FakeS3Client(),
+        kafka_producer=FakeKafkaProducer(),
+    )
+
+    result = asyncio.run(
+        collector._drain_capture(
+            process, _FakeFence(), _FakeAdapter(), "room-graceful-stop", tmp_path, control, transport,
+        )
+    )
+    assert result == 0
+    assert failure_calls == []

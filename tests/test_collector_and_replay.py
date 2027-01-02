@@ -2108,3 +2108,42 @@ def test_ac9_phase2_checklists_checked_off_preserving_phase1() -> None:
     assert len(re.findall(r"^- \[x\]", phase1_match.group(0), flags=re.MULTILINE)) == 5
     assert len(re.findall(r"^- \[ \]", phase2_match.group(0), flags=re.MULTILINE)) == 0
     assert len(re.findall(r"^- \[x\]", phase2_match.group(0), flags=re.MULTILINE)) == 5
+
+
+def test_probe_media_prefers_video_duration_and_falls_back_for_audio_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorder_mod = importlib.import_module("serving.collector.recorder")
+    sample_ts = tmp_path / "seg.ts"
+    sample_ts.write_bytes(b"placeholder")
+    sample_flac = tmp_path / "seg.flac"
+    sample_flac.write_bytes(b"placeholder")
+
+    def _fake_ts_run(*_args, **_kwargs):
+        payload = {
+            "format": {"duration": "10.049300"},
+            "streams": [
+                {"codec_type": "video", "codec_name": "h264", "duration": "9.999300", "disposition": {"attached_pic": 0}},
+                {"codec_type": "audio", "codec_name": "aac", "duration": "10.022700", "sample_rate": "44100", "channels": 2},
+            ],
+        }
+        return subprocess.CompletedProcess(args=["ffprobe"], returncode=0, stdout=json.dumps(payload).encode(), stderr=b"")
+
+    monkeypatch.setattr(recorder_mod, "_run_media_command", _fake_ts_run)
+    ts_probe = recorder_mod.probe_media(sample_ts)
+    assert ts_probe.duration_sec == pytest.approx(9.9993, abs=1e-6)
+    assert ts_probe.has_video is True and ts_probe.has_audio is True
+
+    def _fake_flac_run(*_args, **_kwargs):
+        payload = {
+            "format": {"duration": "11.936300"},
+            "streams": [
+                {"codec_type": "audio", "codec_name": "flac", "sample_rate": "16000", "channels": 1},
+            ],
+        }
+        return subprocess.CompletedProcess(args=["ffprobe"], returncode=0, stdout=json.dumps(payload).encode(), stderr=b"")
+
+    monkeypatch.setattr(recorder_mod, "_run_media_command", _fake_flac_run)
+    flac_probe = recorder_mod.probe_media(sample_flac)
+    assert flac_probe.duration_sec == pytest.approx(11.9363, abs=1e-6)
+    assert flac_probe.has_video is False and flac_probe.has_audio is True

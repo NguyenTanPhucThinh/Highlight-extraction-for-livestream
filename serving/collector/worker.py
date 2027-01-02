@@ -569,7 +569,12 @@ class CollectorWorker:
         try:
             while True:
                 control.check_lease()
-                if transport.error is not None:
+                if control.stop.is_set() and process.returncode is None:
+                    intentional_stop = True
+                if intentional_stop:
+                    transport.suppress_errors = True
+                    await _stop_capture(process)
+                if transport.error is not None and not intentional_stop and not control.stop.is_set():
                     error = MediaError(transport.error)
                     await asyncio.to_thread(
                         record_collection_failure,
@@ -579,10 +584,6 @@ class CollectorWorker:
                     raise error
                 if ws_supervisor.done():
                     ws_supervisor.result()
-                if control.stop.is_set() and process.returncode is None:
-                    intentional_stop = True
-                if intentional_stop:
-                    await _stop_capture(process)
                 if started_at is None and first_frame.done():
                     started_at = first_frame.result()
                     while waiting_for_clock:
@@ -611,7 +612,10 @@ class CollectorWorker:
                 exited = returncode is not None
                 if exited and not progress.done():
                     await progress
-                    if transport.error is not None or (started_at is None and first_frame.done()):
+                    if (
+                        (transport.error is not None and not intentional_stop and not control.stop.is_set())
+                        or (started_at is None and first_frame.done())
+                    ):
                         continue
                 if exited and returncode != 0 and not (intentional_stop and returncode in {-signal.SIGTERM, 255}):
                     if recorder is None:
@@ -642,7 +646,10 @@ class CollectorWorker:
                     ):
                         await asyncio.sleep(_SEGMENT_POLL_SEC)
                         continue
-                    if transport.error is not None or (not exited and process.returncode is not None):
+                    if (
+                        (transport.error is not None and not intentional_stop and not control.stop.is_set())
+                        or (not exited and process.returncode is not None)
+                    ):
                         continue
                     control.check_lease()
                     artifact = await asyncio.to_thread(
@@ -672,6 +679,7 @@ class CollectorWorker:
                 else:
                     await asyncio.sleep(_SEGMENT_POLL_SEC)
         finally:
+            transport.suppress_errors = True
             await _stop_capture(process)
             ws_supervisor.cancel()
             await asyncio.gather(ws_supervisor, progress, return_exceptions=True)

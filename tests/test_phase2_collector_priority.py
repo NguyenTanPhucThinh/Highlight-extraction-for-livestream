@@ -310,3 +310,29 @@ def test_ac8_skip_reasons_cover_all_six_states(db_engine: Engine) -> None:
     reclaimed = watcher.poll_once()
     assert any(lease.channel_id == ch_low for lease, _sid in reclaimed)
     assert _skip_reason(ch_low) is None
+
+
+def test_claim_channels_does_not_starve_expired_dead_collector_lease(db_engine: Engine) -> None:
+    watcher_mod = _watcher_mod()
+    normalized = " ".join(watcher_mod.CLAIM_CHANNELS_SQL.upper().split())
+    assert "(LEASE_OWNER = :LEASE_OWNER) NULLS FIRST" not in normalized
+    assert "CASE WHEN LEASE_OWNER = :LEASE_OWNER AND LEASE_EXPIRES_AT >= NOW() THEN 1 ELSE 0 END ASC" in normalized
+
+    now = datetime.now(UTC)
+    ch_expired = _insert_channel(db_engine, "expired_live", priority="normal", last_checked_at=now - timedelta(minutes=10))
+    _insert_channel(db_engine, "unleased_offline", priority="normal", last_checked_at=now - timedelta(minutes=1))
+    with db_engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE channels SET lease_owner = :owner, lease_expires_at = :exp WHERE id = :id"
+            ),
+            {
+                "id": ch_expired,
+                "owner": "dead-collector",
+                "exp": (now - timedelta(minutes=2)).isoformat(),
+            },
+        )
+
+    store = watcher_mod.PostgresChannelStore(db_engine)
+    leases = store.claim_channels(lease_owner="new-collector", limit=1, lease_ttl_sec=90)
+    assert [lease.unique_id for lease in leases] == ["expired_live"]

@@ -259,11 +259,13 @@ test('sidebar navigation, Operator Mode persistence, Live Overview, Channels, Se
   await page.goto('/');
   await expect(page).toHaveTitle('LiveCut - Livestream Highlight Studio');
   await expect(page.locator('head meta[name="theme-color"]')).toHaveAttribute('content', '#0f172a');
-  await expect(page.locator('head link[rel="icon"]')).toHaveAttribute('type', 'image/svg+xml');
-  await expect(page.locator('head link[rel="icon"]')).toHaveAttribute('href', '/favicon.svg');
-  const faviconResponse = await page.request.get('/favicon.svg');
+  await expect(page.locator('head link[rel="icon"][type="image/svg+xml"]')).toHaveAttribute('href', /^\/favicon\.svg(\?.*)?$/);
+  const faviconResponse = await page.request.get('/favicon.svg?v=2');
   expect(faviconResponse.status()).toBe(200);
   expect(faviconResponse.headers()['content-type']).toContain('image/svg+xml');
+  const pngFaviconResponse = await page.request.get('/favicon-32x32.png?v=2');
+  expect(pngFaviconResponse.status()).toBe(200);
+  expect(pngFaviconResponse.headers()['content-type']).toContain('image/png');
 
   const sidebar = page.getByTestId('app-sidebar');
   await expect(page.locator('header')).toBeHidden();

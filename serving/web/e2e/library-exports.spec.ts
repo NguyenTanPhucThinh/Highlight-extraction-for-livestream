@@ -207,6 +207,7 @@ test('Google Drive Shorts Library, List|Grid toggle, Unassigned ZIP, Selection B
 
   // 2. Level 2: Sessions inside Main Shop Live
   await page.getByTestId(`channel-folder-${libraryChannels[0].channel_id}`).click();
+  await expect(page).toHaveURL(new RegExp(`/library/channels/${libraryChannels[0].channel_id}$`));
   const sessionList = page.getByTestId('library-session-list');
   await expect(sessionList).toContainText('Flash sale cotton tees');
   await expect(sessionList).toContainText('Ao thun cotton form rong');
@@ -227,6 +228,22 @@ test('Google Drive Shorts Library, List|Grid toggle, Unassigned ZIP, Selection B
 
   // 3. Level 3: Shorts Drive Table + Floating Tray Expanded Screenshot (showing progress bar)
   await sessionList.getByTestId(`session-folder-${librarySessions[0].session_id}`).click();
+  await expect(page).toHaveURL(
+    new RegExp(`/library/channels/${libraryChannels[0].channel_id}/sessions/${librarySessions[0].session_id}$`),
+  );
+  // Verify Browser Back steps folder-by-folder (Level 3 -> Level 2 -> Level 1) then return to Level 3
+  await page.goBack();
+  await expect(page).toHaveURL(new RegExp(`/library/channels/${libraryChannels[0].channel_id}$`));
+  await expect(page.getByTestId('library-session-list')).toBeVisible();
+  await page.goBack();
+  await expect(page).toHaveURL(/\/library$/);
+  await expect(page.getByTestId('library-channel-list')).toBeVisible();
+  await page.goForward();
+  await expect(page).toHaveURL(new RegExp(`/library/channels/${libraryChannels[0].channel_id}$`));
+  await page.goForward();
+  await expect(page).toHaveURL(
+    new RegExp(`/library/channels/${libraryChannels[0].channel_id}/sessions/${librarySessions[0].session_id}$`),
+  );
   const clipList = page.getByTestId('library-clip-list');
   await expect(clipList).toContainText('Ao thun cotton form rong');
   await expect(clipList).toContainText('00:10 - 01:00');

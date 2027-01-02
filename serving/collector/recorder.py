@@ -284,7 +284,7 @@ def probe_media(media_path: Path, *, policy: MediaSubprocessPolicy = DEFAULT_MED
             "-protocol_whitelist",
             "file",
             "-show_entries",
-            "format=duration:stream=codec_type,codec_name,sample_rate,channels",
+            "format=duration:stream=codec_type,codec_name,duration,sample_rate,channels:stream_disposition=attached_pic",
             "-of",
             "json",
             str(path.resolve()),
@@ -301,22 +301,36 @@ def probe_media(media_path: Path, *, policy: MediaSubprocessPolicy = DEFAULT_MED
     except (TypeError, ValueError) as exc:
         raise MediaError("ffprobe returned unreadable media metadata.") from exc
     try:
-        duration = float(metadata["format"]["duration"])
+        format_duration = float(metadata["format"]["duration"])
     except (KeyError, TypeError, ValueError) as exc:
         raise MediaError("ffprobe could not determine the media duration.") from exc
-    if not math.isfinite(duration) or duration <= 0:
+    if not math.isfinite(format_duration) or format_duration <= 0:
         raise MediaError("media duration must be finite and positive.")
     streams = metadata.get("streams") or []
     if not isinstance(streams, list):
         streams = []
     video_stream = next(
-        (stream for stream in streams if isinstance(stream, Mapping) and stream.get("codec_type") == "video"),
+        (
+            stream
+            for stream in streams
+            if isinstance(stream, Mapping)
+            and stream.get("codec_type") == "video"
+            and not (isinstance(stream.get("disposition"), Mapping) and stream["disposition"].get("attached_pic"))
+        ),
         None,
     )
     audio_stream = next(
         (stream for stream in streams if isinstance(stream, Mapping) and stream.get("codec_type") == "audio"),
         None,
     )
+    duration = format_duration
+    if video_stream is not None and video_stream.get("duration") is not None:
+        try:
+            video_duration = float(video_stream["duration"])
+        except (TypeError, ValueError):
+            video_duration = None
+        if video_duration is not None and math.isfinite(video_duration) and video_duration > 0:
+            duration = video_duration
     return ProbeResult(
         duration_sec=duration,
         has_video=video_stream is not None,

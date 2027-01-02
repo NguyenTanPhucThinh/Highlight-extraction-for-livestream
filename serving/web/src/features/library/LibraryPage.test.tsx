@@ -1,6 +1,6 @@
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../../shared/api/client';
 import { libraryChannels, libraryClips, librarySessions } from '../../test/fixtures';
@@ -416,5 +416,94 @@ describe('LibraryPage', () => {
     renderLibrary();
     expect(await screen.findByText(/No completed shorts in the library yet/i)).toBeInTheDocument();
     expect(screen.getByText(/Livestream Sessions/i)).toBeInTheDocument();
+  });
+
+  it('uses nested URL routes for folder navigation, browser back history, and deep links', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, 'getLibraryChannels').mockResolvedValue(libraryChannels);
+    vi.spyOn(api, 'getLibraryChannelSessions').mockResolvedValue(librarySessions);
+    vi.spyOn(api, 'searchLibraryClips').mockResolvedValue({
+      items: libraryClips,
+      total: libraryClips.length,
+      limit: 24,
+      offset: 0,
+    });
+
+    function LocationProbe() {
+      const location = useLocation();
+      const navigate = useNavigate();
+      return (
+        <div>
+          <span data-testid="current-path">{location.pathname}</span>
+          <button type="button" onClick={() => navigate(-1)}>
+            Browser Back
+          </button>
+        </div>
+      );
+    }
+
+    const firstRender = render(
+      <MemoryRouter initialEntries={['/sessions', '/library']} initialIndex={1}>
+        <DownloadTrayProvider>
+          <LocationProbe />
+          <Routes>
+            <Route path="/sessions" element={<div>Sessions View</div>} />
+            <Route path="/library" element={<LibraryPage />} />
+            <Route path="/library/channels/:channelId" element={<LibraryPage />} />
+            <Route path="/library/channels/:channelId/sessions/:sessionId" element={<LibraryPage />} />
+          </Routes>
+          <DownloadTray />
+        </DownloadTrayProvider>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByTestId('current-path')).toHaveTextContent('/library');
+    await user.click(await screen.findByTestId(`channel-folder-${libraryChannels[0].channel_id}`));
+    expect(screen.getByTestId('current-path')).toHaveTextContent(
+      `/library/channels/${libraryChannels[0].channel_id}`,
+    );
+    expect(await screen.findByTestId('library-session-list')).toBeInTheDocument();
+
+    await user.click(screen.getByTestId(`session-folder-${librarySessions[0].session_id}`));
+    expect(screen.getByTestId('current-path')).toHaveTextContent(
+      `/library/channels/${libraryChannels[0].channel_id}/sessions/${librarySessions[0].session_id}`,
+    );
+    expect(await screen.findByTestId('library-clip-list')).toBeInTheDocument();
+
+    // Browser Back: Level 3 -> Level 2 -> Level 1 -> /sessions
+    await user.click(screen.getByRole('button', { name: 'Browser Back' }));
+    expect(screen.getByTestId('current-path')).toHaveTextContent(
+      `/library/channels/${libraryChannels[0].channel_id}`,
+    );
+    expect(await screen.findByTestId('library-session-list')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Browser Back' }));
+    expect(screen.getByTestId('current-path')).toHaveTextContent('/library');
+    expect(await screen.findByTestId('library-channel-list')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Browser Back' }));
+    expect(screen.getByTestId('current-path')).toHaveTextContent('/sessions');
+    expect(screen.getByText('Sessions View')).toBeInTheDocument();
+
+    firstRender.unmount();
+
+    // Direct deep-link mount at Level 3 loads clips and breadcrumb directly
+    render(
+      <MemoryRouter
+        initialEntries={[
+          `/library/channels/${libraryChannels[0].channel_id}/sessions/${librarySessions[0].session_id}`,
+        ]}
+      >
+        <DownloadTrayProvider>
+          <LibraryPage />
+          <DownloadTray />
+        </DownloadTrayProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByTestId('library-clip-list')).toBeInTheDocument();
+    const breadcrumb = screen.getByRole('navigation', { name: 'Library breadcrumb' });
+    expect(within(breadcrumb).getByRole('button', { name: 'Main Shop Live' })).toBeInTheDocument();
+    expect(within(breadcrumb).getByText('Flash sale cotton tees')).toBeInTheDocument();
   });
 });

@@ -21,9 +21,12 @@ class ProxyTransportState:
     """Retain upstream failures independently of FFmpeg's subprocess result."""
 
     error: str | None = None
+    suppress_errors: bool = False
 
     def record_error(self, error: BaseException) -> None:
         """Preserve the first upstream error, excluding downstream disconnects."""
+        if self.suppress_errors:
+            return
         if isinstance(error, BaseExceptionGroup):
             for nested in error.exceptions:
                 self.record_error(nested)

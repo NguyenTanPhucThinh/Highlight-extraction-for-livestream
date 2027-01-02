@@ -1367,3 +1367,111 @@ def test_ac7_cutter_worker_forwards_max_av_sync_drift_and_records_trace_telemetr
                     assert meta["av_sync_drift_sec"] > 0.05
     finally:
         trace_engine.dispose()
+
+
+def test_ac8_reencode_allows_bounded_overhang_shortfall_but_rejects_large_gap(tmp_path: Path) -> None:
+    SegmentSource = _api("ffmpeg_cut", "SegmentSource")
+    cut_clip_from_segments = _api("ffmpeg_cut", "cut_clip_from_segments")
+    MediaProbeError = _api("ffmpeg_cut", "MediaProbeError")
+    probe_clip = _api("ffmpeg_cut", "probe_clip")
+
+    # Build 10 contiguous 1s segments (total ~10s) so max_overhang_shortfall = max(0.5, 0.08 * 10) = 0.8s.
+    seg_dir = tmp_path / "segs"
+    seg_dir.mkdir()
+    subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=15:duration=10",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=10",
+            "-c:v", "libx264", "-g", "15", "-keyint_min", "15", "-sc_threshold", "0", "-bf", "0",
+            "-c:a", "aac", "-f", "segment", "-segment_time", "1", "-segment_format", "mpegts",
+            "-reset_timestamps", "0", str(seg_dir / "seg_%02d.ts"),
+        ],
+        check=True,
+        timeout=30,
+    )
+    seg_paths = sorted(seg_dir.glob("seg_*.ts"))
+    assert len(seg_paths) >= 10
+    sources: list = []
+    cursor = 0.0
+    for idx, p in enumerate(seg_paths):
+        dur = probe_clip(p).duration_sec
+        sources.append(
+            SegmentSource(segment_index=idx, local_path=p, actual_start_sec=cursor, actual_end_sec=cursor + dur)
+        )
+        cursor += dur
+
+    # Request 0.7s past the real media end: exceeds the 0.5s reencode_drift limit,
+    # but sits within max_overhang_shortfall (0.08 * len(sources) >= 0.8s).
+    out_ok = tmp_path / "bounded_overhang.mp4"
+    res = cut_clip_from_segments(
+        sources,
+        out_ok,
+        1.0,
+        cursor + 0.7,
+        mode="accurate_reencode",
+        max_av_sync_drift_sec=0.05,
+    )
+    assert res.cut_mode == "accurate_reencode"
+    assert res.av_sync_drift_sec <= 0.05
+
+    # Shortfall of 5.0s exceeds max_overhang_shortfall -> must still fail with MediaProbeError.
+    with pytest.raises(MediaProbeError, match="re-encode output bounds differ"):
+        cut_clip_from_segments(
+            sources,
+            tmp_path / "missing_segment_gap.mp4",
+            1.0,
+            cursor + 5.0,
+            mode="accurate_reencode",
+            max_av_sync_drift_sec=0.05,
+        )
+
+
+def test_ac8_cutter_worker_loads_trailing_safety_segment_without_polluting_event(
+    engine: Engine, ts_segments_fast_gop, tmp_path: Path,
+) -> None:
+    CutterWorker = _api("worker", "CutterWorker")
+    SegmentInputCache = _api("ffmpeg_cut", "SegmentInputCache")
+
+    now = datetime(2026, 12, 29, 10, 5, 0, tzinfo=UTC)
+    sid, seed_id = _seed_session(engine, seed_created_at=now - timedelta(seconds=12))
+    # Seed segments 0, 1, 2 in DB.
+    _seed_media_segments(engine, sid, ts_segments_fast_gop[:3])
+    store = MemoryS3()
+    for idx, path, _s, _e in ts_segments_fast_gop[:3]:
+        store.put_bytes(build_s3_uri(BUCKET, session_segment_ts_key(sid, idx)), path.read_bytes())
+
+    full_refs = _seg_refs(sid, ts_segments_fast_gop[:3])
+    # Highlight ends 0.2s before seg 1 end (< trailing_margin of 1.5s), so seg 2 is a trailing safety segment.
+    seg1_end = float(ts_segments_fast_gop[1][3])
+    item = _make_highlight(
+        engine,
+        sid,
+        seed_id,
+        1.0,
+        seg1_end - 0.2,
+        full_refs[:2],
+        seed_sec=5.0,
+    )
+    event = HighlightsReadyEvent(
+        session_id=sid, batch_seq=0, is_final_batch=False, finalized_until_sec=30.0,
+        total_highlights_emitted=1, highlights=[item],
+    )
+    captured_source_indices: list[int] = []
+    real_cut = _api("ffmpeg_cut", "cut_clip_from_segments")
+
+    def _spy_cut(sources, *args, **kwargs):
+        captured_source_indices.extend(src.segment_index for src in sources)
+        return real_cut(sources, *args, **kwargs)
+
+    worker = CutterWorker(
+        _settings(), engine, store, producer=RecordingProducer(),
+        cache=SegmentInputCache(tmp_path / "cache_safety"),
+        cut_fn=_spy_cut,
+        clock=lambda: now,
+    )
+    emitted = worker.handle_event(event)
+    assert len(emitted) == 1
+    assert isinstance(emitted[0], ClipCutEvent)
+    assert captured_source_indices == [0, 1, 2]
+    assert emitted[0].frames_tar_uris == [ref.frames_tar_uri for ref in full_refs[:2]]
