@@ -377,7 +377,12 @@ def test_probe_broker_topology_ignores_uncommitted_empty_partitions(monkeypatch)
     def admin_factory(_cfg):
         return SimpleNamespace(
             list_topics=lambda timeout=None: SimpleNamespace(
-                topics={"livestream.highlights.ready": SimpleNamespace(partitions={0: None, 1: None, 2: None}, error=None)}
+                topics={
+                    "livestream.highlights.ready": SimpleNamespace(
+                        partitions={0: None, 1: None, 2: None},
+                        error=None,
+                    )
+                }
             ),
             list_offsets=list_offsets,
         )

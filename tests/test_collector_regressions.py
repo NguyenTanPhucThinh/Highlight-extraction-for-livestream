@@ -1425,6 +1425,7 @@ def test_drain_capture_ignores_upstream_rst_on_intentional_stop(
     sqlite_collector_db: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from contextlib import nullcontext
+
     from serving.collector import media_proxy
 
     failure_calls: list[dict[str, Any]] = []

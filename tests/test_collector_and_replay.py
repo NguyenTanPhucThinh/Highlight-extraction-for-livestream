@@ -2123,11 +2123,27 @@ def test_probe_media_prefers_video_duration_and_falls_back_for_audio_only(
         payload = {
             "format": {"duration": "10.049300"},
             "streams": [
-                {"codec_type": "video", "codec_name": "h264", "duration": "9.999300", "disposition": {"attached_pic": 0}},
-                {"codec_type": "audio", "codec_name": "aac", "duration": "10.022700", "sample_rate": "44100", "channels": 2},
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "duration": "9.999300",
+                    "disposition": {"attached_pic": 0},
+                },
+                {
+                    "codec_type": "audio",
+                    "codec_name": "aac",
+                    "duration": "10.022700",
+                    "sample_rate": "44100",
+                    "channels": 2,
+                },
             ],
         }
-        return subprocess.CompletedProcess(args=["ffprobe"], returncode=0, stdout=json.dumps(payload).encode(), stderr=b"")
+        return subprocess.CompletedProcess(
+            args=["ffprobe"],
+            returncode=0,
+            stdout=json.dumps(payload).encode(),
+            stderr=b"",
+        )
 
     monkeypatch.setattr(recorder_mod, "_run_media_command", _fake_ts_run)
     ts_probe = recorder_mod.probe_media(sample_ts)
@@ -2141,7 +2157,12 @@ def test_probe_media_prefers_video_duration_and_falls_back_for_audio_only(
                 {"codec_type": "audio", "codec_name": "flac", "sample_rate": "16000", "channels": 1},
             ],
         }
-        return subprocess.CompletedProcess(args=["ffprobe"], returncode=0, stdout=json.dumps(payload).encode(), stderr=b"")
+        return subprocess.CompletedProcess(
+            args=["ffprobe"],
+            returncode=0,
+            stdout=json.dumps(payload).encode(),
+            stderr=b"",
+        )
 
     monkeypatch.setattr(recorder_mod, "_run_media_command", _fake_flac_run)
     flac_probe = recorder_mod.probe_media(sample_flac)
