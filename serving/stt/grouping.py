@@ -41,26 +41,42 @@ def _exceeds(elapsed: float, limit: float) -> bool:
     return elapsed > limit and not isclose(elapsed, limit, rel_tol=0.0, abs_tol=1e-9)
 
 
-def _clip_word(word: TranscriptWord, start: float, end: float) -> TranscriptWord:
+def _validate_interval(start: float, end: float, label: str) -> None:
+    if not isfinite(start) or not isfinite(end) or start < 0.0 or end < start:
+        raise ValueError(f"{label} has invalid timestamps")
+
+
+def _clip_word_optional(word: TranscriptWord, start: float, end: float) -> TranscriptWord | None:
+    _validate_interval(word.start_sec, word.end_sec, "word")
     clipped_start = max(start, word.start_sec)
     clipped_end = min(end, word.end_sec)
-    if not isfinite(word.end_sec) or clipped_end <= clipped_start:
-        raise ValueError("word does not have a positive interval within its bounds")
+    if clipped_end <= clipped_start:
+        return None
     return word.model_copy(update={"start_sec": clipped_start, "end_sec": clipped_end})
+
 
 def normalize_segments(segments: Sequence[TranscriptSegment], *, duration: float) -> list[TranscriptSegment]:
     """Trim intersecting segment boundaries and keep aligned words within them."""
+    if not isfinite(duration) or duration <= 0.0:
+        raise ValueError("duration must be finite and positive")
     result: list[TranscriptSegment] = []
     end_sec = 0.0
     for segment in sorted(segments, key=lambda item: item.start_sec):
+        _validate_interval(segment.start_sec, segment.end_sec, "segment")
         start_sec = max(end_sec, segment.start_sec)
-        text = segment.text.strip()
         clipped_end = min(duration, segment.end_sec)
-        if not isfinite(segment.end_sec) or clipped_end <= start_sec:
-            raise ValueError("segment does not have a positive interval within its bounds")
+        if clipped_end <= start_sec:
+            continue
+        text = segment.text.strip()
         if not text:
             continue
-        words = [_clip_word(word, start_sec, clipped_end) for word in segment.words if word.text.strip()]
+        words: list[TranscriptWord] = []
+        for word in segment.words:
+            if not word.text.strip():
+                continue
+            clipped = _clip_word_optional(word, start_sec, clipped_end)
+            if clipped is not None:
+                words.append(clipped)
         result.append(segment.model_copy(update={"start_sec": start_sec, "end_sec": clipped_end,
                                                  "text": text, "words": words}))
         end_sec = clipped_end
@@ -74,14 +90,22 @@ def group_words_into_segments(
     """Group timestamped words on silence, sentence endings, or segment size limits."""
     if max_words < 1 or max_gap_sec < 0 or max_duration_sec <= 0:
         raise ValueError("grouping requires positive size limits and a non-negative gap")
+    if duration is not None and (not isfinite(duration) or duration <= 0.0):
+        raise ValueError("duration must be finite and positive")
     groups: list[list[TranscriptWord]] = []
     group: list[TranscriptWord] = []
     end_sec = 0.0
 
     for word in sorted(words, key=lambda item: item.start_sec):
-        if duration is not None and word.text.strip():
-            word = _clip_word(word, 0.0, duration)
-        if not word.text.strip() or not isfinite(word.end_sec) or word.end_sec <= word.start_sec:
+        _validate_interval(word.start_sec, word.end_sec, "word")
+        if not word.text.strip():
+            continue
+        if duration is not None:
+            clipped = _clip_word_optional(word, 0.0, duration)
+            if clipped is None:
+                continue
+            word = clipped
+        if word.end_sec <= word.start_sec:
             continue
         if group and (
             _exceeds(word.start_sec - end_sec, max_gap_sec)
@@ -115,7 +139,9 @@ def group_words_into_segments(
                 end = next_start
             else:
                 end = latest_start + (deadlines[index + 1] - latest_start) / (len(groups) - index)
-        aligned = [_clip_word(word, start, end) for word in group]
+        if end <= start:
+            continue
+        aligned = [w for word in group if (w := _clip_word_optional(word, start, end)) is not None]
         confidence = [word.confidence for word in group if word.confidence is not None and isfinite(word.confidence)]
         segments.append(TranscriptSegment(
             start_sec=start, end_sec=end, text=" ".join(word.text.strip() for word in group),

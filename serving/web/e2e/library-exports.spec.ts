@@ -157,6 +157,7 @@ test('Google Drive Shorts Library, List|Grid toggle, Unassigned ZIP, Selection B
   const channelList = page.getByTestId('library-channel-list');
   await expect(channelList).toContainText('Main Shop Live');
   await expect(channelList).toContainText('Unassigned Uploads');
+  await expect(channelList.getByText(/^(Recording|Live|Offline|Error)$/i)).toHaveCount(0);
   for (const header of ['Name', 'Group', 'Contents', 'Last Modified', 'Actions']) {
     await expect(channelList.getByRole('columnheader', { name: header })).toBeVisible();
   }
@@ -198,6 +199,7 @@ test('Google Drive Shorts Library, List|Grid toggle, Unassigned ZIP, Selection B
   await viewToggle.getByRole('button', { name: 'Grid' }).click();
   const channelGrid = page.getByTestId('library-channel-grid');
   await expect(channelGrid).toBeVisible();
+  await expect(channelGrid.getByText(/^(Recording|Live|Offline|Error)$/i)).toHaveCount(0);
   await expect(channelGrid.getByRole('button', { name: 'Download Main Shop Live ZIP' })).toBeVisible();
   await expect(channelGrid.getByRole('button', { name: 'Download Unassigned Uploads ZIP' })).toBeVisible();
   await viewToggle.getByRole('button', { name: 'List' }).click();
@@ -205,9 +207,13 @@ test('Google Drive Shorts Library, List|Grid toggle, Unassigned ZIP, Selection B
 
   // 2. Level 2: Sessions inside Main Shop Live
   await page.getByTestId(`channel-folder-${libraryChannels[0].channel_id}`).click();
+  await expect(page).toHaveURL(new RegExp(`/library/channels/${libraryChannels[0].channel_id}$`));
   const sessionList = page.getByTestId('library-session-list');
   await expect(sessionList).toContainText('Flash sale cotton tees');
   await expect(sessionList).toContainText('Ao thun cotton form rong');
+  await expect(
+    sessionList.getByText(/^(Recording Live|Processing Stream|Finalizing Shorts|Ready|Partially Ready|Failed|Streaming)$/i),
+  ).toHaveCount(0);
   for (const header of ['Name', 'Duration', 'Contents', 'Top Product', 'Last Modified', 'Actions']) {
     await expect(sessionList.getByRole('columnheader', { name: header })).toBeVisible();
   }
@@ -222,11 +228,30 @@ test('Google Drive Shorts Library, List|Grid toggle, Unassigned ZIP, Selection B
 
   // 3. Level 3: Shorts Drive Table + Floating Tray Expanded Screenshot (showing progress bar)
   await sessionList.getByTestId(`session-folder-${librarySessions[0].session_id}`).click();
+  await expect(page).toHaveURL(
+    new RegExp(`/library/channels/${libraryChannels[0].channel_id}/sessions/${librarySessions[0].session_id}$`),
+  );
+  // Verify Browser Back steps folder-by-folder (Level 3 -> Level 2 -> Level 1) then return to Level 3
+  await page.goBack();
+  await expect(page).toHaveURL(new RegExp(`/library/channels/${libraryChannels[0].channel_id}$`));
+  await expect(page.getByTestId('library-session-list')).toBeVisible();
+  await page.goBack();
+  await expect(page).toHaveURL(/\/library$/);
+  await expect(page.getByTestId('library-channel-list')).toBeVisible();
+  await page.goForward();
+  await expect(page).toHaveURL(new RegExp(`/library/channels/${libraryChannels[0].channel_id}$`));
+  await page.goForward();
+  await expect(page).toHaveURL(
+    new RegExp(`/library/channels/${libraryChannels[0].channel_id}/sessions/${librarySessions[0].session_id}$`),
+  );
   const clipList = page.getByTestId('library-clip-list');
   await expect(clipList).toContainText('Ao thun cotton form rong');
   await expect(clipList).toContainText('00:10 - 01:00');
   await expect(clipList).toContainText('93%');
-  for (const header of ['Name', 'Duration', 'Confidence', 'Status', 'Actions']) {
+  await expect(clipList.getByRole('columnheader', { name: 'Status' })).toHaveCount(0);
+  await expect(clipList.getByText(/^AI\s+(Ready|Pending|Failed)$/i)).toHaveCount(0);
+  await expect(clipList.getByText('Approved')).toBeVisible();
+  for (const header of ['Name', 'Duration', 'Confidence', 'Review', 'Actions']) {
     await expect(clipList.getByRole('columnheader', { name: header })).toBeVisible();
   }
 
@@ -310,6 +335,7 @@ test('Google Drive Shorts Library, List|Grid toggle, Unassigned ZIP, Selection B
   await viewToggle.getByRole('button', { name: 'Grid' }).click();
   const clipGrid = page.getByTestId('library-clip-grid');
   await expect(clipGrid).toBeVisible();
+  await expect(clipGrid.getByText(/^AI\s+(Ready|Pending|Failed)$/i)).toHaveCount(0);
   await expect(clipGrid.getByRole('button', { name: 'Download Ao thun cotton form rong MP4' })).toBeVisible();
   expect(await page.evaluate(() => window.localStorage.getItem('library.viewMode'))).toBe('grid');
   await captureScreenshot(page, 'drive-library-grid-desktop.png');
@@ -374,7 +400,14 @@ test('Google Drive Shorts Library, List|Grid toggle, Unassigned ZIP, Selection B
   await clipList.getByRole('button', { name: 'Preview' }).click();
   const previewModal = page.getByTestId('clip-preview-modal');
   await expect(previewModal.getByTestId('preview-modal-video')).toBeVisible();
+  await expect(
+    previewModal.getByText(/^(AI Ready|AI Pending|AI Failed|Cut Ready|Recording|Streaming)$/i),
+  ).toHaveCount(0);
   await previewModal.getByRole('button', { name: 'Close' }).click();
+
+  const filterBar = page.getByTestId('cross-library-filter-bar');
+  await expect(filterBar.getByLabel('Review status')).toBeVisible();
+  await expect(filterBar.getByLabel(/AI Details/i)).toHaveCount(0);
 
   await page.goto('/exports');
   await expect(page).toHaveURL(/\/library$/);

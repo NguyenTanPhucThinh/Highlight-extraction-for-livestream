@@ -1,15 +1,30 @@
-"""Isolated commercial and local post-clip VLM provider implementations."""
+"""Isolated commercial and local post-clip VLM and explanation LLM provider implementations."""
 
 import httpx
 
 from serving.common.config import Settings, get_settings
 
 from ..contracts import VLMProvider
+from .explanation import (
+    GeminiExplanationLLMProvider,
+    MockExplanationLLMProvider,
+    OpenAICompatibleExplanationLLMProvider,
+    create_explanation_provider,
+)
 from .gemini import GeminiVLMProvider
 from .mock import MockVLMProvider
 from .openai_compatible import OpenAICompatibleVLMProvider
 
-__all__ = ["GeminiVLMProvider", "MockVLMProvider", "OpenAICompatibleVLMProvider", "create_vlm_provider"]
+__all__ = [
+    "GeminiExplanationLLMProvider",
+    "GeminiVLMProvider",
+    "MockExplanationLLMProvider",
+    "MockVLMProvider",
+    "OpenAICompatibleExplanationLLMProvider",
+    "OpenAICompatibleVLMProvider",
+    "create_explanation_provider",
+    "create_vlm_provider",
+]
 
 
 def create_vlm_provider(settings: Settings | None = None, *, http_client: httpx.Client | None = None) -> VLMProvider:

@@ -97,7 +97,7 @@ export function LibraryClipGrid({
     return (
       <Card>
         <p className="rounded-lg bg-canvas p-6 text-center text-sm text-muted">
-          No shorts matched your current selection or filters.
+          No completed shorts matched your current selection or filters.
         </p>
       </Card>
     );
@@ -112,19 +112,19 @@ export function LibraryClipGrid({
 
         <div
           data-testid="library-clip-list"
-          className="overflow-hidden rounded-xl border border-line bg-surface shadow-xs"
+          className="overflow-x-auto rounded-xl border border-line bg-surface shadow-xs"
         >
-          <table className="w-full text-left text-sm">
+          <table className="w-full text-left text-sm md:table-fixed">
             <thead className="hidden border-b border-line bg-canvas/80 text-xs font-semibold uppercase tracking-wide text-muted md:table-header-group">
               <tr>
-                <th className="w-12 px-2 py-3 text-center">
+                <th className="w-14 px-2 py-3 text-center">
                   <span className="sr-only">Select</span>
                 </th>
                 <th className="px-3 py-3">Name</th>
-                <th className="px-3 py-3">Duration</th>
-                <th className="px-3 py-3">Confidence</th>
-                <th className="px-3 py-3">Status</th>
-                <th className="px-4 py-3 text-right">Actions</th>
+                <th className="w-24 px-3 py-3">Duration</th>
+                <th className="w-32 px-3 py-3">Confidence</th>
+                <th className="w-36 px-3 py-3">Review</th>
+                <th className="w-56 px-4 py-3 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="block divide-y divide-line md:table-row-group">
@@ -190,10 +190,7 @@ export function LibraryClipGrid({
                     </td>
 
                     <td className="mt-1.5 block align-middle md:mt-0 md:table-cell md:px-3 md:py-2.5">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <Badge status={clip.review_status} label={reviewLabel(clip.review_status)} />
-                        <Badge status={clip.vlm_status} label={`AI ${clip.vlm_status.toLowerCase()}`} />
-                      </div>
+                      <Badge status={clip.review_status} label={reviewLabel(clip.review_status)} />
                     </td>
 
                     <td className="mt-2 block align-middle md:mt-0 md:table-cell md:whitespace-nowrap md:px-4 md:py-2.5 md:text-right">
@@ -329,7 +326,6 @@ export function LibraryClipGrid({
 
                 <div className="flex flex-wrap items-center gap-1.5">
                   <Badge status={clip.review_status} label={reviewLabel(clip.review_status)} />
-                  <Badge status={clip.vlm_status} label={`AI ${clip.vlm_status.toLowerCase()}`} />
                   <span className="text-xs text-muted">
                     {clip.unique_id ? `@${clip.unique_id}` : 'Uploaded video'}
                   </span>

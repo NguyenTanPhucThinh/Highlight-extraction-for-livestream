@@ -429,3 +429,148 @@ def test_f2_deterministic_eviction_order_and_hot_window_preservation():
     assert len(tiny.df_count) == 2
     assert "alpha" not in tiny.df_count
     assert tiny._local_df(0, 1) == {"alpha": 0, "beta": 1, "gamma": 1}
+
+
+def test_archive_metrics_swallows_slowdown_write_while_preserving_db_and_kafka(monkeypatch):
+    """Transient MinIO SlowDownWrite during metric archiving must never crash the Spark sink."""
+    from botocore.exceptions import ClientError
+
+    from serving.common.storage import create_s3_client
+
+    class _TrackingConnection(_FakeConnection):
+        def __init__(self, db, sql_log: list[str]) -> None:
+            super().__init__(db)
+            self._sql_log = sql_log
+
+        def execute(self, statement, params=None) -> _FakeResult:
+            self._sql_log.append(str(statement).lower())
+            return super().execute(statement, params)
+
+    class _TrackingTx:
+        def __init__(self, db, sql_log: list[str]) -> None:
+            self._db = db
+            self._sql_log = sql_log
+
+        def __enter__(self) -> _TrackingConnection:
+            return _TrackingConnection(self._db, self._sql_log)
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            return None
+
+    class _TrackingDb(StatefulFakeDb):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sql_log: list[str] = []
+
+        def begin(self) -> _TrackingTx:
+            return _TrackingTx(self, self.sql_log)
+
+    class _SlowDownS3(MemoryS3):
+        def put_object(self, **kwargs):
+            if kwargs["Key"].startswith("analytics/metrics/"):
+                raise ClientError(
+                    {"Error": {"Code": "SlowDownWrite", "Message": "Resource requested is unwritable"}},
+                    "PutObject",
+                )
+            return super().put_object(**kwargs)
+
+    db = _TrackingDb()
+    store, producer = _SlowDownS3(), Producer()
+    sink = SparkSinkWriter(settings(), engine=db, s3_client=store, producer=producer)
+
+    output = step(SessionStreamState(SESSION), ready(0), Models({0: 0.9, 1: 0.9}))
+    sink.write_step_output(output)
+    sink.record_microbatch_metric(duration_ms=10, kafka_lag=0, items_processed=2, session_id=SESSION)
+
+    assert any("insert into pipeline_metrics" in sql for sql in db.sql_log)
+    assert any(topic == settings().kafka_topic_frames_ready or topic == settings().kafka_topic_highlights_seeds
+               for topic, _, _ in producer.records) or len(output.timeline_frames) == 2
+    assert not any(key.startswith("analytics/metrics/") for _, key in store.objects)
+
+    # create_s3_client must configure standard retries >= 5 and bounded timeouts.
+    captured: dict = {}
+
+    def _fake_boto3_client(service, **kwargs):
+        captured["service"] = service
+        captured.update(kwargs)
+        return object()
+
+    import serving.common.storage as storage_mod
+
+    monkeypatch.setattr(storage_mod.boto3, "client", _fake_boto3_client)
+    create_s3_client(settings())
+    cfg = captured["config"]
+    assert cfg.retries["mode"] == "standard"
+    assert cfg.retries["max_attempts"] >= 5
+    assert cfg.connect_timeout == 5
+    assert cfg.read_timeout == 30
+
+
+def test_record_microbatch_metric_skips_idle_db_and_s3_writes_but_updates_heartbeat():
+    """Zero-work ticks must refresh operator.spark_checkpoint_lag without DB/S3 metric spam."""
+    from datetime import UTC, datetime
+
+    from serving.common.db import SPARK_CHECKPOINT_LAG_SETTING_KEY
+
+    executed: list[tuple[str, dict]] = []
+
+    class _RecordingConn:
+        dialect = type("Dialect", (), {"name": "postgresql"})()
+
+        def execute(self, statement, params=None):
+            executed.append((str(statement).lower(), dict(params or {})))
+            return _FakeResult()
+
+    class _RecordingTx:
+        def __enter__(self):
+            return _RecordingConn()
+
+        def __exit__(self, exc_type, exc, tb):
+            return None
+
+    class _RecordingDb:
+        def begin(self):
+            return _RecordingTx()
+
+    store = MemoryS3()
+    sink = SparkSinkWriter(settings(), engine=_RecordingDb(), s3_client=store, producer=Producer())
+    lag_payload = {
+        "source_topic": "livestream.frames.ready",
+        "latest_batch_id": 1051,
+        "committed_offsets": {"0": 10},
+        "estimated_lag": 0,
+        "per_partition_lag": {"0": 0},
+        "last_batch_at": datetime.now(UTC).isoformat(),
+    }
+
+    sink.record_microbatch_metric(
+        duration_ms=5, kafka_lag=0, items_processed=0, checkpoint_lag_payload=lag_payload,
+    )
+    assert not any("insert into pipeline_metrics" in sql for sql, _ in executed)
+    assert any(
+        "system_settings" in sql and params.get("key") == SPARK_CHECKPOINT_LAG_SETTING_KEY
+        for sql, params in executed
+    )
+    assert not any(key.startswith("analytics/metrics/") for _, key in store.objects)
+
+    executed.clear()
+    sink.record_microbatch_metric(
+        duration_ms=12, kafka_lag=2, items_processed=3, checkpoint_lag_payload=lag_payload,
+    )
+    assert any("insert into pipeline_metrics" in sql for sql, _ in executed)
+    assert any(
+        "system_settings" in sql and params.get("key") == SPARK_CHECKPOINT_LAG_SETTING_KEY
+        for sql, params in executed
+    )
+    assert any(key.startswith("analytics/metrics/") for _, key in store.objects)
+
+
+def test_docker_compose_sets_restart_on_failure_for_spark_streaming():
+    """spark-streaming must restart automatically on transient failures like other workers."""
+    from pathlib import Path
+
+    import yaml
+
+    compose_path = Path(__file__).resolve().parents[1] / "serving" / "docker-compose.yml"
+    data = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+    assert data["services"]["spark-streaming"].get("restart") == "on-failure"

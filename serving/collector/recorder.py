@@ -11,6 +11,7 @@ import socket
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
@@ -79,7 +80,7 @@ def finish_session(db_engine: Any, session_id: str, *, error: Exception | None =
                 "status = CASE WHEN total_segments = 0 THEN 'FAILED' "
                 "WHEN :failed THEN 'PARTIAL' ELSE status END, "
                 "error_message = COALESCE(:failure, error_message), "
-                "ws_status = CASE WHEN ws_status = 'CONNECTED' THEN 'DISCONNECTED' ELSE ws_status END "
+                "ws_status = CASE WHEN :failed AND ws_status = 'CONNECTED' THEN 'DISCONNECTED' ELSE ws_status END "
                 "WHERE id = :session_id AND status IN ('RECORDING', 'STREAMING', 'FINALIZING')"
             ),
             {"session_id": session_id, "failed": error is not None, "failure": type(error).__name__ if error else None},
@@ -283,7 +284,7 @@ def probe_media(media_path: Path, *, policy: MediaSubprocessPolicy = DEFAULT_MED
             "-protocol_whitelist",
             "file",
             "-show_entries",
-            "format=duration:stream=codec_type,codec_name,sample_rate,channels",
+            "format=duration:stream=codec_type,codec_name,duration,sample_rate,channels:stream_disposition=attached_pic",
             "-of",
             "json",
             str(path.resolve()),
@@ -300,22 +301,36 @@ def probe_media(media_path: Path, *, policy: MediaSubprocessPolicy = DEFAULT_MED
     except (TypeError, ValueError) as exc:
         raise MediaError("ffprobe returned unreadable media metadata.") from exc
     try:
-        duration = float(metadata["format"]["duration"])
+        format_duration = float(metadata["format"]["duration"])
     except (KeyError, TypeError, ValueError) as exc:
         raise MediaError("ffprobe could not determine the media duration.") from exc
-    if not math.isfinite(duration) or duration <= 0:
+    if not math.isfinite(format_duration) or format_duration <= 0:
         raise MediaError("media duration must be finite and positive.")
     streams = metadata.get("streams") or []
     if not isinstance(streams, list):
         streams = []
     video_stream = next(
-        (stream for stream in streams if isinstance(stream, Mapping) and stream.get("codec_type") == "video"),
+        (
+            stream
+            for stream in streams
+            if isinstance(stream, Mapping)
+            and stream.get("codec_type") == "video"
+            and not (isinstance(stream.get("disposition"), Mapping) and stream["disposition"].get("attached_pic"))
+        ),
         None,
     )
     audio_stream = next(
         (stream for stream in streams if isinstance(stream, Mapping) and stream.get("codec_type") == "audio"),
         None,
     )
+    duration = format_duration
+    if video_stream is not None and video_stream.get("duration") is not None:
+        try:
+            video_duration = float(video_stream["duration"])
+        except (TypeError, ValueError):
+            video_duration = None
+        if video_duration is not None and math.isfinite(video_duration) and video_duration > 0:
+            duration = video_duration
     return ProbeResult(
         duration_sec=duration,
         has_video=video_stream is not None,
@@ -558,6 +573,7 @@ class RollingSegmentRecorder:
         self.policy = policy
         self._fence = fence
         self.worker_id = worker_id or os.getenv("WORKER_ID") or f"collector-{socket.gethostname()}-{os.getpid()}"
+        self._ws_lock = threading.RLock()
         self._ws_status: WsStatusLiteral = ws_status
         self._has_chat_enabled = bool(has_chat_enabled)
         self._synchronizer = EventSynchronizer(recording_started_at, frame_sec=settings.frame_sec)
@@ -573,11 +589,13 @@ class RollingSegmentRecorder:
 
     @property
     def ws_status(self) -> WsStatusLiteral:
-        return self._ws_status
+        with self._ws_lock:
+            return self._ws_status
 
     @property
     def has_chat_enabled(self) -> bool:
-        return self._has_chat_enabled
+        with self._ws_lock:
+            return self._has_chat_enabled
 
     @property
     def active_shopping_snapshot(self) -> ActiveShoppingSnapshot | None:
@@ -594,27 +612,52 @@ class RollingSegmentRecorder:
 
     def mark_ws_degraded(self, reason: str | None = None) -> None:
         """Degrade WebSocket metadata while keeping media capture active."""
-        self._ws_status = "DEGRADED"
-        self._has_chat_enabled = False
-        if self.db_engine is None:
-            return
-        try:
-            with self._transaction() as connection:
-                connection.execute(
-                    text(
-                        "UPDATE sessions SET ws_status = :ws_status, error_message = :error_message, "
-                        "updated_at = NOW() WHERE id = :session_id"
-                    ),
-                    {
-                        "ws_status": "DEGRADED",
-                        "error_message": reason,
-                        "session_id": self.session_id,
-                    },
-                )
-        except LeaseLost:
-            raise
-        except Exception:
-            logger.warning("Failed to persist degraded ws_status for session")
+        with self._ws_lock:
+            self._ws_status = "DEGRADED"
+            self._has_chat_enabled = False
+            if self.db_engine is None:
+                return
+            try:
+                with self._transaction() as connection:
+                    connection.execute(
+                        text(
+                            "UPDATE sessions SET ws_status = :ws_status, error_message = :error_message, "
+                            "updated_at = NOW() WHERE id = :session_id"
+                        ),
+                        {
+                            "ws_status": "DEGRADED",
+                            "error_message": reason,
+                            "session_id": self.session_id,
+                        },
+                    )
+            except LeaseLost:
+                raise
+            except Exception:
+                logger.warning("Failed to persist degraded ws_status for session")
+
+    def mark_ws_connected(self) -> None:
+        """Restore WebSocket metadata to CONNECTED after a successful reconnect."""
+        with self._ws_lock:
+            self._ws_status = "CONNECTED"
+            self._has_chat_enabled = True
+            if self.db_engine is None:
+                return
+            try:
+                with self._transaction() as connection:
+                    connection.execute(
+                        text(
+                            "UPDATE sessions SET ws_status = :ws_status, error_message = NULL, "
+                            "updated_at = NOW() WHERE id = :session_id"
+                        ),
+                        {
+                            "ws_status": "CONNECTED",
+                            "session_id": self.session_id,
+                        },
+                    )
+            except LeaseLost:
+                raise
+            except Exception:
+                logger.warning("Failed to persist connected ws_status for session")
 
     def _upload_file(self, local_path: Path, bucket: str, key: str, content_type: str) -> None:
         upload_file = getattr(self.s3_client, "upload_file", None)
@@ -714,6 +757,9 @@ class RollingSegmentRecorder:
         started = perf_counter()
         if isinstance(segment_index, bool) or not isinstance(segment_index, int) or segment_index < 0:
             raise ValueError("segment_index must be a non-negative integer")
+        with self._ws_lock:
+            ws_status = self._ws_status
+            has_chat_enabled = self._has_chat_enabled
         segment_path = Path(ts_path)
         try:
             if self._fence is not None:
@@ -765,8 +811,8 @@ class RollingSegmentRecorder:
                 actual_start_sec,
                 actual_end_sec,
                 raw_events,
-                ws_status=self._ws_status,
-                has_chat_enabled=self._has_chat_enabled,
+                ws_status=ws_status,
+                has_chat_enabled=has_chat_enabled,
                 is_final_segment=is_final_segment,
                 timed_events=timed_events,
             )
@@ -802,7 +848,7 @@ class RollingSegmentRecorder:
             event = MediaSegmentEvent(
                 session_id=self.session_id,
                 source_mode=self.source_mode,
-                ws_status=self._ws_status,
+                ws_status=ws_status,
                 segment_index=segment_index,
                 is_final_segment=is_final_segment,
                 actual_start_sec=actual_start_sec,

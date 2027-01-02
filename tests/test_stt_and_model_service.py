@@ -998,3 +998,89 @@ def test_ac05_deepgram_honors_alternate_wav_mime_type(stt_request):
     assert [(segment.start_sec, segment.end_sec, segment.text) for segment in response.segments] == [
         (0, 0.8, "Áo cotton"),
     ]
+
+
+def _make_wav_request(duration_sec: float = 1.0) -> STTRequest:
+    audio = io.BytesIO()
+    with wave.open(audio, "wb") as writer:
+        writer.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        writer.writeframes(b"\0\0" * int(16000 * duration_sec))
+    return STTRequest(
+        session_id=SESSION_ID, segment_index=1, audio_bytes=audio.getvalue(), mime_type="audio/wav",
+    )
+
+
+def test_deepgram_drops_zero_duration_word_and_keeps_utterance_text():
+    req = _make_wav_request(2.0)
+
+    def handler(_request):
+        return httpx.Response(200, json={"results": {"utterances": [{
+            "start": 0.1, "end": 1.8, "transcript": "Xin chào mọi người ơi",
+            "words": [
+                {"start": 0.1, "end": 0.5, "word": "xin", "punctuated_word": "Xin"},
+                {"start": 1.8, "end": 1.8, "word": "ơi", "punctuated_word": "ơi"},
+            ],
+        }]}})
+
+    response = _commercial_provider("deepgram", httpx.MockTransport(handler)).transcribe(req)
+    assert len(response.segments) == 1
+    seg = response.segments[0]
+    assert seg.text == "Xin chào mọi người ơi"
+    assert seg.start_sec == pytest.approx(0.1)
+    assert seg.end_sec == pytest.approx(1.8)
+    assert [w.text for w in seg.words] == ["Xin"]
+
+
+def test_deepgram_clamps_trailing_word_and_utterance_past_chunk_duration():
+    req = _make_wav_request(2.0)
+
+    def handler(_request):
+        return httpx.Response(200, json={"results": {"utterances": [{
+            "start": 0.2, "end": 2.45, "transcript": "Năm mươi nghìn",
+            "words": [
+                {"start": 0.2, "end": 1.9, "word": "năm", "punctuated_word": "Năm"},
+                {"start": 1.9, "end": 2.0, "word": "mươi", "punctuated_word": "mươi"},
+                {"start": 2.0, "end": 2.45, "word": "nghìn", "punctuated_word": "nghìn"},
+            ],
+        }]}})
+
+    response = _commercial_provider("deepgram", httpx.MockTransport(handler)).transcribe(req)
+    assert len(response.segments) == 1
+    seg = response.segments[0]
+    assert seg.text == "Năm mươi nghìn"
+    assert seg.end_sec == pytest.approx(2.0)
+    assert [w.text for w in seg.words] == ["Năm", "mươi"]
+    assert all(w.end_sec <= 2.0 for w in seg.words)
+
+
+def test_deepgram_word_fallback_skips_zero_and_past_duration_words():
+    req = _make_wav_request(2.0)
+
+    def handler(_request):
+        return httpx.Response(200, json={"results": {"channels": [{"alternatives": [{"words": [
+            {"start": 0.1, "end": 0.6, "word": "chốt", "punctuated_word": "Chốt"},
+            {"start": 0.6, "end": 0.6, "word": "ạ", "punctuated_word": "ạ"},
+            {"start": 0.7, "end": 2.3, "word": "đơn", "punctuated_word": "đơn"},
+            {"start": 2.3, "end": 2.6, "word": "nhé", "punctuated_word": "nhé"},
+        ]}]}]}})
+
+    response = _commercial_provider("deepgram", httpx.MockTransport(handler)).transcribe(req)
+    assert len(response.segments) == 1
+    seg = response.segments[0]
+    assert seg.text == "Chốt đơn"
+    assert seg.end_sec == pytest.approx(2.0)
+    assert [w.text for w in seg.words] == ["Chốt", "đơn"]
+
+
+@pytest.mark.parametrize("payload", [
+    {"results": {"utterances": [{"start": 1.2, "end": 0.8, "transcript": "bad"}]}},
+    {"results": {"utterances": [{"start": 0.1, "end": 0.9, "transcript": "bad",
+                                  "words": [{"start": 0.5, "end": 0.4, "word": "bad"}]}]}},
+    {"results": {"channels": [{"alternatives": [{"words": [{"start": 0.9, "end": 0.3, "word": "bad"}]}]}]}},
+])
+def test_deepgram_inverted_timestamps_still_raise(payload):
+    contracts = public_module("serving.stt.contracts")
+    req = _make_wav_request(2.0)
+    provider = _commercial_provider("deepgram", httpx.MockTransport(lambda _r: httpx.Response(200, json=payload)))
+    with pytest.raises(contracts.STTError, match="deepgram returned invalid timestamps"):
+        provider.transcribe(req)

@@ -34,9 +34,11 @@ export function LibraryPage() {
     loadingMoreClips,
     loadMoreClips,
     selectedChannel,
-    setSelectedChannel,
     selectedSession,
-    setSelectedSession,
+    openAllChannels,
+    openChannel,
+    openSession,
+    backToChannel,
     filters,
     setFilters,
     filterActive,
@@ -83,7 +85,7 @@ export function LibraryPage() {
           <p className="eyebrow">Livestream Extraction</p>
           <h1>Shorts Library</h1>
           <p className="mt-1 text-sm text-muted">
-            Browse extracted shorts by channel and session, or search across your entire catalog.
+            Browse completed shorts by channel and session, or search across your finished archive.
           </p>
         </div>
 
@@ -124,11 +126,7 @@ export function LibraryPage() {
       <nav aria-label="Library breadcrumb" className="flex flex-wrap items-center gap-1 text-sm">
         <button
           type="button"
-          onClick={() => {
-            setSelectedChannel(null);
-            setSelectedSession(null);
-            setFilters(DEFAULT_LIBRARY_FILTERS);
-          }}
+          onClick={openAllChannels}
           className="inline-flex min-h-11 items-center rounded-md px-2 font-medium text-accent hover:bg-blue-50"
         >
           All Channels
@@ -139,7 +137,7 @@ export function LibraryPage() {
             <ChevronRight size={15} className="text-muted" aria-hidden="true" />
             <button
               type="button"
-              onClick={() => setSelectedSession(null)}
+              onClick={backToChannel}
               className="inline-flex min-h-11 items-center rounded-md px-2 font-medium text-accent hover:bg-blue-50"
             >
               {channelLabel}
@@ -215,7 +213,7 @@ export function LibraryPage() {
           loadingMore={loadingMoreSessions}
           onLoadMore={() => void loadMoreSessions()}
           viewMode={viewMode}
-          onSelectSession={session => setSelectedSession(session)}
+          onSelectSession={openSession}
           onDirectDownloadSession={session =>
             void startZipDownload(
               {
@@ -241,10 +239,7 @@ export function LibraryPage() {
           channels={channels}
           pending={pendingChannels}
           viewMode={viewMode}
-          onSelectChannel={channel => {
-            setSelectedChannel(channel);
-            setSelectedSession(null);
-          }}
+          onSelectChannel={openChannel}
           onDirectDownloadChannel={channel =>
             void startZipDownload(
               {

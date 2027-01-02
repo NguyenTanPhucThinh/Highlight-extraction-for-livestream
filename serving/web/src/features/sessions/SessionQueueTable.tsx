@@ -66,6 +66,7 @@ export function SessionQueueTable({
         <h2>{title}</h2>
         {headerAction}
       </div>
+      <div className="overflow-x-auto">
       <table
         aria-label={title}
         data-testid="session-queue-table"
@@ -73,22 +74,22 @@ export function SessionQueueTable({
       >
         <thead className="sr-only lg:not-sr-only">
           <tr className="border-b border-line text-xs text-muted">
-            <th scope="col" className="w-[30%] py-2">
+            <th scope="col" className="w-[26%] py-2 pr-3">
               Channel & Livestream
             </th>
-            <th scope="col" className="py-2">
+            <th scope="col" className="w-[18%] px-2 py-2">
               Status
             </th>
-            <th scope="col" className="py-2">
+            <th scope="col" className="w-[20%] px-2 py-2">
               Stage Progress
             </th>
-            <th scope="col" className="py-2">
+            <th scope="col" className="w-[14%] px-2 py-2">
               Duration & Shorts
             </th>
-            <th scope="col" className="py-2">
+            <th scope="col" className="w-[12%] px-2 py-2">
               Started
             </th>
-            <th scope="col" className="py-2 text-right">
+            <th scope="col" className="w-[10%] py-2 pl-2 text-right">
               Actions
             </th>
           </tr>
@@ -150,10 +151,10 @@ export function SessionQueueTable({
                     </button>
                   </div>
                 </th>
-                <td className="lg:py-3">
+                <td className="lg:px-2 lg:py-3">
                   <Badge status={session.status} label={formatSessionStatus(session.status)} />
                 </td>
-                <td className="min-w-0 lg:py-3 lg:pr-3">
+                <td className="min-w-0 lg:px-2 lg:py-3">
                   <div className="space-y-1">
                     <Progress value={progressPct} aria-label={`Stage progress for ${channelLabel}`} />
                     <p className="numeric text-xs text-muted">
@@ -161,14 +162,14 @@ export function SessionQueueTable({
                     </p>
                   </div>
                 </td>
-                <td className="numeric text-xs lg:py-3">
+                <td className="numeric text-xs lg:px-2 lg:py-3">
                   <span>{durationLabel(session.duration_sec)}</span>
                   <span className="block text-muted">
                     {session.clip_count} {session.clip_count === 1 ? 'short' : 'shorts'}
                   </span>
                 </td>
-                <td className="numeric text-xs text-muted lg:py-3">{dateLabel(session.started_at)}</td>
-                <td className="col-span-2 flex justify-end gap-1 lg:table-cell lg:py-3 lg:text-right">
+                <td className="numeric text-xs text-muted lg:px-2 lg:py-3">{dateLabel(session.started_at)}</td>
+                <td className="col-span-2 flex justify-end gap-1 lg:table-cell lg:py-3 lg:pl-2 lg:text-right">
                   <Button asChild variant="ghost" className="min-h-11 min-w-11 px-2">
                     <Link aria-label={`Open ${channelLabel}`} to={`/sessions/${session.session_id}`}>
                       <ArrowUpRight size={17} />
@@ -209,6 +210,7 @@ export function SessionQueueTable({
           )}
         </tbody>
       </table>
+      </div>
       {!sessions.length && (
         pending ? (
           <TableRowsSkeleton rows={5} columns={5} label="Loading sessions..." />

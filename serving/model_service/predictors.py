@@ -68,7 +68,14 @@ def validated_artifact(uri: str, mode: str, s3_client: Any | None = None) -> Ite
             raise TransientModelStorageError("model storage is unavailable") from error
         except ClientError as error:
             code = str(error.response.get("Error", {}).get("Code", ""))
-            if code in {"SlowDown", "RequestTimeout", "ServiceUnavailable", "InternalError"}:
+            if code in {
+                "SlowDown",
+                "SlowDownWrite",
+                "SlowDownRead",
+                "RequestTimeout",
+                "ServiceUnavailable",
+                "InternalError",
+            }:
                 raise TransientModelStorageError("model storage is temporarily unavailable") from error
             raise ModelLoadError("model artifact or config manifest not found") from error
         except Exception as error:

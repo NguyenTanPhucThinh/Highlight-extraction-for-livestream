@@ -56,7 +56,7 @@ services:
       - '127.0.0.1:${MINIO_HOST_PORT:-9000}:9000'
       - '127.0.0.1:${MINIO_CONSOLE_HOST_PORT:-9001}:9001'
     volumes:
-      - minio-data:/bitnami/minio/data
+      - ${MINIO_DATA_SOURCE:-minio-data}:/bitnami/minio/data
     healthcheck:
       test: [CMD, curl, --fail, --silent, 'http://127.0.0.1:9000/minio/health/ready']
       interval: 5s
@@ -257,6 +257,7 @@ services:
 
   feature-fanout:
     <<: *app
+    image: highlight-spark:3.5.8
     mem_limit: 256m
     restart: on-failure
     command: [python3.11, -m, serving.spark.feature_fanout]
@@ -270,7 +271,7 @@ services:
       STT_HALLUCINATION_BLOCKLIST: ${STT_HALLUCINATION_BLOCKLIST:-dang ky kenh,la la school,cam on cac ban da xem}
       MODEL_SERVICE_URL: ${MODEL_SERVICE_URL:-http://model-service:8001}
       ENABLE_SPEECH_EMBEDDING: ${ENABLE_SPEECH_EMBEDDING:-True}
-      FANOUT_WORKERS: ${FANOUT_WORKERS:-2}
+      FANOUT_WORKERS: ${FANOUT_WORKERS:-3}
     build:
       context: ..
       dockerfile: serving/spark/Dockerfile
@@ -294,6 +295,7 @@ services:
       CUTTER_CACHE_MAX_BYTES: ${CUTTER_CACHE_MAX_BYTES:-4294967296}
       CLIP_CUT_MODE: ${CLIP_CUT_MODE:-stream_copy}
       CLIP_MAX_KEYFRAME_SNAP_SEC: ${CLIP_MAX_KEYFRAME_SNAP_SEC:-3.5}
+      CLIP_MAX_AV_SYNC_DRIFT_SEC: ${CLIP_MAX_AV_SYNC_DRIFT_SEC:-0.05}
       DEPLOYMENT_MODE: ${DEPLOYMENT_MODE:-served_ai}
     build:
       context: ..
@@ -303,6 +305,8 @@ services:
     <<: *app
     mem_limit: 256m
     restart: on-failure
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       VLM_PROVIDER: ${VLM_PROVIDER:-mock}
       VLM_API_KEY: ${VLM_API_KEY:-}
@@ -311,6 +315,13 @@ services:
       VLM_TIMEOUT_SEC: ${VLM_TIMEOUT_SEC:-30}
       VLM_MAX_RETRIES: ${VLM_MAX_RETRIES:-3}
       VLM_RATE_LIMIT_RPM: ${VLM_RATE_LIMIT_RPM:-30}
+      EXPLANATION_LLM_PROVIDER: ${EXPLANATION_LLM_PROVIDER:-mock}
+      EXPLANATION_LLM_API_KEY: ${EXPLANATION_LLM_API_KEY:-}
+      EXPLANATION_LLM_BASE_URL: ${EXPLANATION_LLM_BASE_URL:-}
+      EXPLANATION_LLM_MODEL: ${EXPLANATION_LLM_MODEL:-codex}
+      EXPLANATION_LLM_TIMEOUT_SEC: ${EXPLANATION_LLM_TIMEOUT_SEC:-60}
+      EXPLANATION_LLM_MAX_RETRIES: ${EXPLANATION_LLM_MAX_RETRIES:-3}
+      EXPLANATION_LLM_RATE_LIMIT_RPM: ${EXPLANATION_LLM_RATE_LIMIT_RPM:-30}
       DEPLOYMENT_MODE: ${DEPLOYMENT_MODE:-served_ai}
     build:
       context: ..
@@ -320,6 +331,7 @@ services:
     <<: *app
     image: highlight-spark:3.5.8
     mem_limit: 1024m
+    restart: on-failure
     build: *spark-build
     command:
       - /opt/spark/bin/spark-submit

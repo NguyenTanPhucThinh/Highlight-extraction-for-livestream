@@ -994,3 +994,97 @@ def test_ac15_telemetry_summary_preserves_existing_fields_and_adds_descriptive_m
         groups = body["stage_latency_groups"]
         assert set(groups["end_to_end_ms"]) == {"end_to_end_cut", "end_to_end_vlm"}
         assert set(groups["per_stage_ms"]) == set(PIPELINE_METRIC_STAGES) - {"end_to_end_cut", "end_to_end_vlm"}
+
+
+def test_operator_kafka_computes_live_lag_against_broker_high_offsets(operator_stack):
+    """When broker high_offset advances past stale Spark committed offsets, report the real lag."""
+    engine, _, _, build_app = operator_stack
+    stale_at = (datetime.now(UTC) - timedelta(minutes=10)).isoformat()
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO system_settings (key, value_json, updated_at) "
+                "VALUES ('operator.spark_checkpoint_lag', :val, :at)"
+            ),
+            {
+                "val": json.dumps(
+                    {
+                        "source_topic": "livestream.frames.ready",
+                        "latest_batch_id": 1050,
+                        "committed_offsets": {"0": 10, "1": 20},
+                        "estimated_lag": 0,
+                        "per_partition_lag": {"0": 0, "1": 0},
+                        "last_batch_at": stale_at,
+                    }
+                ),
+                "at": stale_at,
+            },
+        )
+
+    def _advancing_probe(_settings):
+        topo = _sample_topology_ok()
+        for t in topo["topics"]:
+            if t["topic"] == "livestream.frames.ready":
+                t["partitions"] = [
+                    {"partition": 0, "low_offset": 0, "high_offset": 15, "message_count": 15},
+                    {"partition": 1, "low_offset": 0, "high_offset": 27, "message_count": 27},
+                ]
+                t["total_messages"] = 42
+        return topo
+
+    with TestClient(build_app(operator_kafka_probe=_advancing_probe)) as client:
+        res = client.get("/api/v1/operator/kafka")
+        assert res.status_code == 200
+        spark_lag = res.json()["spark_checkpoint_lag"]
+        assert spark_lag["per_partition_lag"] == {"0": 5, "1": 7}
+        assert spark_lag["estimated_lag"] == 12
+
+
+def test_operator_services_reports_stale_spark_with_pending_segments_as_error(operator_stack):
+    """Stale Spark heartbeat (>60s) with FEATURES_READY segments must report status=error and queue_depth."""
+    engine, settings, _, build_app = operator_stack
+    sid = _insert_session(engine, status="STREAMING")
+    now_iso = datetime.now(UTC).isoformat()
+    stale_at = (datetime.now(UTC) - timedelta(seconds=120)).isoformat()
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO media_segments "
+                "(id, session_id, segment_index, actual_start_sec, actual_end_sec, audio_overlap_sec, "
+                "is_final_segment, video_ts_uri, audio_flac_uri, frames_tar_uri, events_jsonl_uri, "
+                "status, created_at, updated_at) "
+                "VALUES (:id, :sid, 0, 0.0, 10.0, 2.0, FALSE, 's3://b/v.ts', 's3://b/a.flac', "
+                "'s3://b/f.tar', 's3://b/e.jsonl', 'FEATURES_READY', :at, :at)"
+            ),
+            {"id": str(uuid4()), "sid": sid, "at": now_iso},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO system_settings (key, value_json, updated_at) "
+                "VALUES ('operator.spark_checkpoint_lag', :val, :at)"
+            ),
+            {
+                "val": json.dumps(
+                    {
+                        "source_topic": "livestream.frames.ready",
+                        "latest_batch_id": 1050,
+                        "committed_offsets": {"0": 10},
+                        "estimated_lag": 0,
+                        "per_partition_lag": {"0": 0},
+                        "last_batch_at": stale_at,
+                    }
+                ),
+                "at": stale_at,
+            },
+        )
+
+    with TestClient(build_app()) as client:
+        res = client.get("/api/v1/operator/services")
+        assert res.status_code == 200
+        services = {svc["service_name"]: svc for svc in res.json()["services"]}
+        spark_svc = services["spark"]
+        assert spark_svc["status"] == "error"
+        assert spark_svc["queue_depth"] == 1
+        assert spark_svc["config_summary"]["pending_segments"] == 1
+        assert spark_svc["config_summary"]["last_batch_at"]
+        assert "stale" in (spark_svc["last_error"] or "").lower()

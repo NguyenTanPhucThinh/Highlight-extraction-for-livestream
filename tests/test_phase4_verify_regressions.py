@@ -365,6 +365,52 @@ def test_dlq_probe_handles_malformed_bytes_and_zero_sample_limit(monkeypatch):
     assert res_zero["dlq_preview"] == []
 
 
+def test_probe_broker_topology_ignores_uncommitted_empty_partitions(monkeypatch):
+    def list_offsets(specs, **_kwargs):
+        results = {}
+        for tp, spec in specs.items():
+            is_latest = "Latest" in type(spec).__name__
+            off = 22 if (is_latest and tp.partition == 1) else 0
+            results[tp] = SimpleNamespace(result=lambda offset=off: SimpleNamespace(offset=offset))
+        return results
+
+    def admin_factory(_cfg):
+        return SimpleNamespace(
+            list_topics=lambda timeout=None: SimpleNamespace(
+                topics={
+                    "livestream.highlights.ready": SimpleNamespace(
+                        partitions={0: None, 1: None, 2: None},
+                        error=None,
+                    )
+                }
+            ),
+            list_offsets=list_offsets,
+        )
+
+    def consumer_factory(_cfg):
+        return SimpleNamespace(
+            committed=lambda parts, timeout=None: [
+                SimpleNamespace(partition=0, offset=-1001, error=None),
+                SimpleNamespace(partition=1, offset=22, error=None),
+                SimpleNamespace(partition=2, offset=-1001, error=None),
+            ],
+            close=lambda: None,
+        )
+
+    monkeypatch.setattr(kafka_lag_probe, "AdminClient", admin_factory)
+    monkeypatch.setattr(kafka_lag_probe, "Consumer", consumer_factory)
+
+    res = kafka_lag_probe.probe_broker_topology(
+        "broker:9092",
+        ["livestream.highlights.ready"],
+        [("clip-cutter", "livestream.highlights.ready")],
+        timeout_sec=1.0,
+    )
+    topic = res["topics"][0]
+    assert topic["status_reason"] == "ok"
+    assert topic["consumer_groups"] == [{"group_id": "clip-cutter", "committed_offset": 22, "lag": 0}]
+
+
 def test_trace_savepoint_isolation_on_check_constraint_and_nested_list_sanitization(phase4_env, caplog):
     engine, _settings, _build_app = phase4_env
     sid = str(uuid4())

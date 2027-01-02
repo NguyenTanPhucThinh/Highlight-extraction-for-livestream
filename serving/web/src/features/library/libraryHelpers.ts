@@ -36,6 +36,54 @@ export function sessionDisplayLabel(session: LibrarySessionSummary): string {
   return session.room_title?.trim() || dateLabel(session.started_at);
 }
 
+export function libraryRootPath(): string {
+  return '/library';
+}
+
+export function libraryChannelPath(channelId: string): string {
+  return `/library/channels/${encodeURIComponent(channelId)}`;
+}
+
+export function librarySessionPath(channelId: string, sessionId: string): string {
+  return `/library/channels/${encodeURIComponent(channelId)}/sessions/${encodeURIComponent(sessionId)}`;
+}
+
+export function fallbackChannelSummary(channelId: string): LibraryChannelSummary {
+  return {
+    channel_id: channelId,
+    unique_id: channelId,
+    display_name: channelId === 'unassigned' ? 'Unassigned Uploads' : null,
+    priority: 'normal',
+    group_name: null,
+    live_status: 'OFFLINE',
+    session_count: 0,
+    clip_count: 0,
+    approved_count: 0,
+    latest_session_id: null,
+    latest_session_at: null,
+  };
+}
+
+export function fallbackSessionSummary(
+  channelId: string,
+  sessionId: string,
+  clipCount: number,
+): LibrarySessionSummary {
+  return {
+    session_id: sessionId,
+    channel_id: channelId === 'unassigned' ? null : channelId,
+    source_mode: 'live',
+    room_title: `Session ${sessionId.slice(0, 8)}`,
+    status: 'READY',
+    started_at: new Date(0).toISOString(),
+    duration_sec: null,
+    clip_count: clipCount,
+    approved_count: 0,
+    cover_thumbnail_url: null,
+    top_product_name: null,
+  };
+}
+
 export interface LibraryActionTarget {
   statusLabel: string;
   primaryLabel: string;

@@ -1,6 +1,6 @@
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../../shared/api/client';
 import { libraryChannels, libraryClips, librarySessions } from '../../test/fixtures';
@@ -117,17 +117,20 @@ describe('LibraryPage', () => {
 
     renderLibrary();
 
-    // Level 1: Default Drive List table including Unassigned Uploads
+    // Level 1: Default Drive List table including Unassigned Uploads without live_status badges
     const channelList = await screen.findByTestId('library-channel-list');
     expect(channelList).toHaveTextContent('Main Shop Live');
     expect(channelList).toHaveTextContent('Unassigned Uploads');
+    expect(within(channelList).queryAllByText(/^(Recording|Live|Offline|Error)$/i)).toHaveLength(0);
     const viewToggle = screen.getByTestId('library-view-toggle');
     expect(within(viewToggle).getByRole('button', { name: 'List' })).toHaveAttribute('aria-pressed', 'true');
 
-    // Toggle to Grid mode and verify localStorage persistence
+    // Toggle to Grid mode and verify localStorage persistence + zero live_status badges
     await user.click(within(viewToggle).getByRole('button', { name: 'Grid' }));
     expect(window.localStorage.getItem('library.viewMode')).toBe('grid');
-    expect(await screen.findByTestId('library-channel-grid')).toHaveTextContent('Main Shop Live');
+    const channelGrid = await screen.findByTestId('library-channel-grid');
+    expect(channelGrid).toHaveTextContent('Main Shop Live');
+    expect(within(channelGrid).queryAllByText(/^(Recording|Live|Offline|Error)$/i)).toHaveLength(0);
     await user.click(within(viewToggle).getByRole('button', { name: 'List' }));
     expect(window.localStorage.getItem('library.viewMode')).toBe('list');
     await screen.findByTestId('library-channel-list');
@@ -154,6 +157,11 @@ describe('LibraryPage', () => {
     const sessionList = await screen.findByTestId('library-session-list');
     expect(sessionList).toHaveTextContent('Flash sale cotton tees');
     expect(sessionList).toHaveTextContent('Ao thun cotton form rong');
+    expect(
+      within(sessionList).queryAllByText(
+        /^(Recording Live|Processing Stream|Finalizing Shorts|Ready|Partially Ready|Failed|Streaming)$/i,
+      ),
+    ).toHaveLength(0);
 
     // Action bar shows Download Channel (.zip) and Download with options...
     const actionBar = screen.getByTestId('library-export-bar');
@@ -174,17 +182,28 @@ describe('LibraryPage', () => {
     const clipList = await screen.findByTestId('library-clip-list');
     expect(clipList).toHaveTextContent('Ao thun cotton form rong');
     expect(clipList).toHaveTextContent('99.000d');
+    expect(within(clipList).getByRole('columnheader', { name: 'Review' })).toBeInTheDocument();
+    expect(within(clipList).queryByRole('columnheader', { name: 'Status' })).not.toBeInTheDocument();
+    expect(within(clipList).queryAllByText(/^AI\s+(Ready|Pending|Failed)$/i)).toHaveLength(0);
+    expect(within(clipList).getByText('Approved')).toBeInTheDocument();
 
     // Direct MP4 download records in DownloadTray
     await user.click(within(clipList).getByRole('button', { name: 'Download Ao thun cotton form rong MP4' }));
     expect(tray).toHaveTextContent('Ao thun cotton form rong.mp4');
     expect(tray).toHaveTextContent('Downloaded');
 
-    // Inline preview modal
+    // Inline preview modal (zero system status badges, preserves summary, reason & review actions)
     await user.click(within(clipList).getByRole('button', { name: 'Preview' }));
     const previewModal = screen.getByTestId('clip-preview-modal');
     expect(within(previewModal).getByTestId('preview-modal-video')).toBeInTheDocument();
     expect(previewModal).toHaveTextContent('Flash Deal');
+    expect(previewModal).toHaveTextContent(libraryClips[0].explanation!.summary);
+    expect(previewModal).toHaveTextContent(libraryClips[0].explanation!.special_reason);
+    expect(within(previewModal).getByRole('button', { name: /Approve/i })).toBeInTheDocument();
+    expect(within(previewModal).getByRole('button', { name: /Reject/i })).toBeInTheDocument();
+    expect(
+      within(previewModal).queryAllByText(/^(AI Ready|AI Pending|AI Failed|Cut Ready|Recording|Streaming)$/i),
+    ).toHaveLength(0);
     await user.click(within(previewModal).getByRole('button', { name: 'Close' }));
 
     // Quick Reject toggle
@@ -233,6 +252,10 @@ describe('LibraryPage', () => {
     expect(filtersToggle).toHaveAttribute('aria-expanded', 'false');
     await user.click(filtersToggle);
     expect(filtersToggle).toHaveAttribute('aria-expanded', 'true');
+    expect(within(filterBar).queryByLabelText(/AI Details/i)).not.toBeInTheDocument();
+    expect(within(filterBar).queryByText(/AI Details/i)).not.toBeInTheDocument();
+    expect(filterBar.innerHTML).toContain('lg:grid-cols-5');
+    expect(filterBar.innerHTML).not.toContain('lg:grid-cols-6');
 
     await user.type(within(filterBar).getByLabelText('Search shorts'), 'cotton');
     await user.selectOptions(within(filterBar).getByLabelText('Review status'), 'APPROVED');
@@ -253,6 +276,7 @@ describe('LibraryPage', () => {
       }),
       expect.any(AbortSignal),
     );
+    expect(searchClipsSpy.mock.calls.at(-1)?.[0]).not.toHaveProperty('vlm_status');
   });
 
   it('paginates Level 2 sessions (batch 20 via 21 lookahead) and Level 3 shorts (batch 24) with Load more', async () => {
@@ -327,5 +351,159 @@ describe('LibraryPage', () => {
 
     resolveChannels(libraryChannels);
     expect(await screen.findByTestId('library-channel-list')).toBeInTheDocument();
+  });
+
+  it('strips all system status badges in Grid mode across Levels 1-3 and shows finished-archive empty copy', async () => {
+    const user = userEvent.setup();
+    window.localStorage.setItem('library.viewMode', 'grid');
+
+    const diverseChannels = [
+      { ...libraryChannels[0], live_status: 'RECORDING' as const },
+      { ...libraryChannels[0], channel_id: 'chan-live', unique_id: 'live_shop', display_name: 'Live Shop', live_status: 'LIVE' as const },
+      { ...libraryChannels[0], channel_id: 'chan-off', unique_id: 'off_shop', display_name: 'Offline Shop', live_status: 'OFFLINE' as const },
+      { ...libraryChannels[0], channel_id: 'chan-err', unique_id: 'err_shop', display_name: 'Error Shop', live_status: 'ERROR' as const },
+    ];
+    const diverseSessions = [
+      { ...librarySessions[0], session_id: 's-stream', room_title: 'Stream Session', status: 'STREAMING' as const },
+      { ...librarySessions[0], session_id: 's-rec', room_title: 'Rec Session', status: 'RECORDING' as const },
+      { ...librarySessions[0], session_id: 's-fin', room_title: 'Fin Session', status: 'FINALIZING' as const },
+      { ...librarySessions[0], session_id: 's-ready', room_title: 'Ready Session', status: 'READY' as const },
+      { ...librarySessions[0], session_id: 's-part', room_title: 'Partial Session', status: 'PARTIAL' as const },
+      { ...librarySessions[0], session_id: 's-fail', room_title: 'Failed Session', status: 'FAILED' as const },
+    ];
+    const diverseClips = [
+      { ...libraryClips[0], clip_id: 'c-app', review_status: 'APPROVED' as const, vlm_status: 'READY' as const },
+      { ...libraryClips[0], clip_id: 'c-rej', review_status: 'REJECTED' as const, vlm_status: 'PENDING' as const },
+      { ...libraryClips[0], clip_id: 'c-unrev', review_status: 'UNREVIEWED' as const, vlm_status: 'FAILED' as const },
+    ];
+
+    vi.spyOn(api, 'getLibraryChannels')
+      .mockResolvedValueOnce(diverseChannels)
+      .mockResolvedValueOnce([]);
+    vi.spyOn(api, 'getLibraryChannelSessions').mockResolvedValue(diverseSessions);
+    vi.spyOn(api, 'searchLibraryClips').mockResolvedValue({
+      items: diverseClips,
+      total: diverseClips.length,
+      limit: 60,
+      offset: 0,
+    });
+
+    const firstRender = renderLibrary();
+
+    const channelGrid = await screen.findByTestId('library-channel-grid');
+    expect(channelGrid).toHaveTextContent('Live Shop');
+    expect(within(channelGrid).queryAllByText(/^(Recording|Live|Offline|Error)$/i)).toHaveLength(0);
+
+    await user.click(screen.getByTestId(`channel-folder-${diverseChannels[0].channel_id}`));
+    const sessionGrid = await screen.findByTestId('library-session-grid');
+    expect(sessionGrid).toHaveTextContent('Stream Session');
+    expect(
+      within(sessionGrid).queryAllByText(
+        /^(Recording Live|Processing Stream|Finalizing Shorts|Ready|Partially Ready|Failed|Streaming)$/i,
+      ),
+    ).toHaveLength(0);
+
+    await user.click(within(sessionGrid).getByTestId('session-folder-s-stream'));
+    const clipGrid = await screen.findByTestId('library-clip-grid');
+    expect(within(clipGrid).queryAllByText(/^AI\s+(Ready|Pending|Failed)$/i)).toHaveLength(0);
+    expect(within(clipGrid).getByText('Approved')).toBeInTheDocument();
+    expect(within(clipGrid).getByText('Rejected')).toBeInTheDocument();
+    expect(within(clipGrid).getByText('Unreviewed')).toBeInTheDocument();
+
+    firstRender.unmount();
+
+    // Empty library copy reflects pure finished-shorts archive
+    renderLibrary();
+    expect(await screen.findByText(/No completed shorts in the library yet/i)).toBeInTheDocument();
+    expect(screen.getByText(/Livestream Sessions/i)).toBeInTheDocument();
+  });
+
+  it('uses nested URL routes for folder navigation, browser back history, and deep links', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, 'getLibraryChannels').mockResolvedValue(libraryChannels);
+    vi.spyOn(api, 'getLibraryChannelSessions').mockResolvedValue(librarySessions);
+    vi.spyOn(api, 'searchLibraryClips').mockResolvedValue({
+      items: libraryClips,
+      total: libraryClips.length,
+      limit: 24,
+      offset: 0,
+    });
+
+    function LocationProbe() {
+      const location = useLocation();
+      const navigate = useNavigate();
+      return (
+        <div>
+          <span data-testid="current-path">{location.pathname}</span>
+          <button type="button" onClick={() => navigate(-1)}>
+            Browser Back
+          </button>
+        </div>
+      );
+    }
+
+    const firstRender = render(
+      <MemoryRouter initialEntries={['/sessions', '/library']} initialIndex={1}>
+        <DownloadTrayProvider>
+          <LocationProbe />
+          <Routes>
+            <Route path="/sessions" element={<div>Sessions View</div>} />
+            <Route path="/library" element={<LibraryPage />} />
+            <Route path="/library/channels/:channelId" element={<LibraryPage />} />
+            <Route path="/library/channels/:channelId/sessions/:sessionId" element={<LibraryPage />} />
+          </Routes>
+          <DownloadTray />
+        </DownloadTrayProvider>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByTestId('current-path')).toHaveTextContent('/library');
+    await user.click(await screen.findByTestId(`channel-folder-${libraryChannels[0].channel_id}`));
+    expect(screen.getByTestId('current-path')).toHaveTextContent(
+      `/library/channels/${libraryChannels[0].channel_id}`,
+    );
+    expect(await screen.findByTestId('library-session-list')).toBeInTheDocument();
+
+    await user.click(screen.getByTestId(`session-folder-${librarySessions[0].session_id}`));
+    expect(screen.getByTestId('current-path')).toHaveTextContent(
+      `/library/channels/${libraryChannels[0].channel_id}/sessions/${librarySessions[0].session_id}`,
+    );
+    expect(await screen.findByTestId('library-clip-list')).toBeInTheDocument();
+
+    // Browser Back: Level 3 -> Level 2 -> Level 1 -> /sessions
+    await user.click(screen.getByRole('button', { name: 'Browser Back' }));
+    expect(screen.getByTestId('current-path')).toHaveTextContent(
+      `/library/channels/${libraryChannels[0].channel_id}`,
+    );
+    expect(await screen.findByTestId('library-session-list')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Browser Back' }));
+    expect(screen.getByTestId('current-path')).toHaveTextContent('/library');
+    expect(await screen.findByTestId('library-channel-list')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Browser Back' }));
+    expect(screen.getByTestId('current-path')).toHaveTextContent('/sessions');
+    expect(screen.getByText('Sessions View')).toBeInTheDocument();
+
+    firstRender.unmount();
+
+    // Direct deep-link mount at Level 3 loads clips and breadcrumb directly
+    render(
+      <MemoryRouter
+        initialEntries={[
+          `/library/channels/${libraryChannels[0].channel_id}/sessions/${librarySessions[0].session_id}`,
+        ]}
+      >
+        <DownloadTrayProvider>
+          <LibraryPage />
+          <DownloadTray />
+        </DownloadTrayProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByTestId('library-clip-list')).toBeInTheDocument();
+    const breadcrumb = screen.getByRole('navigation', { name: 'Library breadcrumb' });
+    expect(within(breadcrumb).getByRole('button', { name: 'Main Shop Live' })).toBeInTheDocument();
+    expect(within(breadcrumb).getByText('Flash sale cotton tees')).toBeInTheDocument();
   });
 });

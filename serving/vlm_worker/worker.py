@@ -13,7 +13,7 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from threading import Event
-from typing import Any
+from typing import Any, TypeVar
 from uuid import UUID
 
 from confluent_kafka import KafkaException
@@ -39,8 +39,14 @@ from serving.common.events import (
 )
 from serving.common.kafka import create_consumer, create_producer, publish_event
 from serving.common.storage import build_s3_uri, clip_product_image_key, create_s3_client, validate_uuid_str
-from serving.common.stt import VLMExtractRequest, VLMExtractResponse, VLMProvider
-from serving.common.tracing import record_trace_event
+from serving.common.stt import (
+    HighlightExplanationProvider,
+    HighlightExplanationRequest,
+    VLMExtractRequest,
+    VLMExtractResponse,
+    VLMProvider,
+)
+from serving.common.tracing import record_trace_event, sanitize_error_message
 
 from .context import (
     load_clip_boundary_context,
@@ -50,12 +56,14 @@ from .context import (
 )
 from .contracts import VLMConfigurationError, VLMError, VLMRetryableError
 from .keyframes import select_keyframes
-from .providers import create_vlm_provider
+from .providers import create_explanation_provider, create_vlm_provider
 from .throttling import TokenBucket, compute_backoff_sec, is_rate_limit_error
 
 logger = logging.getLogger(__name__)
 _UNKNOWN_SESSION_ID = str(UUID(int=0))
 _HEARTBEAT_SLICE_SEC = 5.0
+_UNSET = object()
+_T = TypeVar("_T")
 
 _SEED_ANCHOR_SQL = text(
     """
@@ -101,8 +109,16 @@ def _invalid_message_session_id(raw_value: bytes | None) -> str:
     return _UNKNOWN_SESSION_ID
 
 
+def _sanitize_explanation_error(exc: Exception, *, secrets: tuple[str, ...]) -> str:
+    cleaned = sanitize_error_message(exc) or type(exc).__name__
+    for secret in secrets:
+        if secret and secret in cleaned:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    return cleaned
+
+
 class VLMWorker:
-    """Consume ``livestream.clips.cut``, enrich products via VLM, and publish ``livestream.clips.ready``."""
+    """Consume ``livestream.clips.cut``, enrich products via VLM, explain via LLM, and publish ``clips.ready``."""
 
     CONSUMER_GROUP = "vlm-worker"
 
@@ -113,9 +129,11 @@ class VLMWorker:
         s3_client: Any,
         *,
         provider: VLMProvider | None = None,
+        explanation_provider: HighlightExplanationProvider | None | Any = _UNSET,
         producer: Any | None = None,
         consumer: Any | None = None,
         token_bucket: TokenBucket | None = None,
+        explanation_token_bucket: TokenBucket | None = None,
         deployment_mode: str | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         clock: Callable[[], datetime] | None = None,
@@ -131,10 +149,20 @@ class VLMWorker:
         self.engine = engine
         self.s3_client = s3_client
         self.provider = provider if provider is not None else create_vlm_provider(settings)
+        self.explanation_provider: HighlightExplanationProvider | None = (
+            create_explanation_provider(settings)
+            if explanation_provider is _UNSET
+            else explanation_provider
+        )
         self._owns_producer = producer is None
         self.producer = producer
         self.consumer = consumer
         self.token_bucket = token_bucket if token_bucket is not None else TokenBucket(settings.vlm_rate_limit_rpm)
+        self.explanation_token_bucket = (
+            explanation_token_bucket
+            if explanation_token_bucket is not None
+            else TokenBucket(settings.explanation_llm_rate_limit_rpm)
+        )
         resolved_mode = deployment_mode if deployment_mode is not None else os.getenv(
             "DEPLOYMENT_MODE", DeploymentMode.served_ai.value,
         )
@@ -160,32 +188,41 @@ class VLMWorker:
     def _publish(self, topic: str, key: str, event: ClipsReadyEvent | PipelineDlqEvent) -> None:
         publish_event(self._get_producer(), topic, key, event, flush=True)
 
-    def _sleep_with_heartbeat(self, total_sec: float, heartbeat_cb: Callable[[], None] | None) -> None:
+    def _sleep_with_heartbeat(
+        self,
+        total_sec: float,
+        heartbeat_cb: Callable[[], None] | None,
+        token_bucket: TokenBucket | None = None,
+    ) -> None:
         if total_sec <= 0:
             return
+        bucket = token_bucket or self.token_bucket
         remaining = total_sec
         while remaining > 0:
             chunk = min(remaining, _HEARTBEAT_SLICE_SEC)
             if heartbeat_cb is not None:
                 heartbeat_cb()
-            t0 = self.token_bucket.now()
+            t0 = bucket.now()
             self._sleep(chunk)
-            t1 = self.token_bucket.now()
+            t1 = bucket.now()
             if self._sleep is not time.sleep:
                 shortfall = chunk - max(0.0, t1 - t0)
                 if shortfall > 0.0:
-                    self.token_bucket.credit_elapsed(shortfall)
+                    bucket.credit_elapsed(shortfall)
             remaining -= chunk
 
-    def _extract_with_throttling(
+    def _invoke_with_throttling(
         self,
-        request: VLMExtractRequest,
+        fn: Callable[[], _T],
         *,
+        bucket: TokenBucket,
+        max_retries: int,
+        label: str,
         pause_cb: Callable[[], None] | None,
         resume_cb: Callable[[], None] | None,
         heartbeat_cb: Callable[[], None] | None,
         attempt_stats: dict[str, int] | None = None,
-    ) -> VLMExtractResponse:
+    ) -> _T:
         paused = False
         throttle_waits = 0
         non_429_retries = 0
@@ -199,21 +236,21 @@ class VLMWorker:
 
         try:
             while True:
-                wait_sec = self.token_bucket.acquire_wait_sec()
+                wait_sec = bucket.acquire_wait_sec()
                 if wait_sec > 0.0:
                     ensure_paused()
-                    self._sleep_with_heartbeat(wait_sec, heartbeat_cb)
+                    self._sleep_with_heartbeat(wait_sec, heartbeat_cb, bucket)
                     continue
 
                 try:
-                    return self.provider.extract_product(request)
+                    return fn()
                 except VLMConfigurationError:
                     raise
                 except VLMRetryableError as exc:
                     if is_rate_limit_error(exc):
                         throttle_waits += 1
                         if throttle_waits > self.max_throttle_waits:
-                            raise VLMError("VLM rate-limit throttling exceeded max waits") from exc
+                            raise VLMError(f"{label} rate-limit throttling exceeded max waits") from exc
                         ensure_paused()
                         delay = compute_backoff_sec(
                             throttle_waits,
@@ -222,11 +259,11 @@ class VLMWorker:
                             max_delay_sec=self.max_backoff_sec,
                             rng=self._rng,
                         )
-                        self._sleep_with_heartbeat(delay, heartbeat_cb)
+                        self._sleep_with_heartbeat(delay, heartbeat_cb, bucket)
                         continue
 
                     non_429_retries += 1
-                    if non_429_retries > self.settings.vlm_max_retries:
+                    if non_429_retries > max_retries:
                         raise
                     delay = compute_backoff_sec(
                         non_429_retries,
@@ -235,12 +272,32 @@ class VLMWorker:
                         max_delay_sec=self.max_backoff_sec,
                         rng=self._rng,
                     )
-                    self._sleep_with_heartbeat(delay, heartbeat_cb)
+                    self._sleep_with_heartbeat(delay, heartbeat_cb, bucket)
         finally:
             if attempt_stats is not None:
                 attempt_stats["retry_count"] = non_429_retries + throttle_waits
             if paused and resume_cb is not None:
                 resume_cb()
+
+    def _extract_with_throttling(
+        self,
+        request: VLMExtractRequest,
+        *,
+        pause_cb: Callable[[], None] | None,
+        resume_cb: Callable[[], None] | None,
+        heartbeat_cb: Callable[[], None] | None,
+        attempt_stats: dict[str, int] | None = None,
+    ) -> VLMExtractResponse:
+        return self._invoke_with_throttling(
+            lambda: self.provider.extract_product(request),
+            bucket=self.token_bucket,
+            max_retries=self.settings.vlm_max_retries,
+            label="VLM",
+            pause_cb=pause_cb,
+            resume_cb=resume_cb,
+            heartbeat_cb=heartbeat_cb,
+            attempt_stats=attempt_stats,
+        )
 
     def _update_clip_vlm(self, conn: Connection, payload: dict[str, Any], now: datetime) -> None:
         if conn.dialect.name == "postgresql":
@@ -344,6 +401,63 @@ class VLMWorker:
 
             frame_map = {kf.frame_index: kf.image_bytes for kf in keyframes}
             best_idx = response.best_frame_index if response.best_frame_index in frame_map else keyframes[0].frame_index
+
+            final_explanation = response.explanation
+            explanation_model: str | None = None
+            explanation_latency_ms: int | None = None
+            explanation_status = "SKIPPED"
+            explanation_error: str | None = None
+            expl_attempt_stats: dict[str, int] = {"retry_count": 0}
+            if self.explanation_provider is not None:
+                expl_request = HighlightExplanationRequest(
+                    session_id=event.session_id,
+                    clip_id=event.clip_id,
+                    highlight_id=event.highlight_id,
+                    start_sec=event.start_sec,
+                    end_sec=event.end_sec,
+                    clip_start_sec=event.start_sec,
+                    clip_end_sec=event.end_sec,
+                    product_name=response.product_name,
+                    price_text=response.price_text,
+                    promo_text=response.promo_text,
+                    product_confidence=response.product_confidence,
+                    best_frame_index=best_idx,
+                    visual_summary=response.visual_summary,
+                    transcript=transcript,
+                    transcript_segments=transcript_segments,
+                    shopping_snapshots=shopping_snapshots,
+                    interaction_stats=interaction_stats,
+                    boundary_context=boundary_context,
+                )
+                try:
+                    expl_response = self._invoke_with_throttling(
+                        lambda: self.explanation_provider.explain(expl_request),
+                        bucket=self.explanation_token_bucket,
+                        max_retries=self.settings.explanation_llm_max_retries,
+                        label="Explanation LLM",
+                        pause_cb=pause_cb,
+                        resume_cb=resume_cb,
+                        heartbeat_cb=heartbeat_cb,
+                        attempt_stats=expl_attempt_stats,
+                    )
+                    explanation_model = expl_response.model
+                    explanation_latency_ms = expl_response.latency_ms
+                    if expl_response.explanation is not None:
+                        final_explanation = expl_response.explanation
+                    explanation_status = "SUCCEEDED"
+                except VLMError as expl_exc:
+                    explanation_status = "FAILED"
+                    explanation_error = _sanitize_explanation_error(
+                        expl_exc,
+                        secrets=(self.settings.explanation_llm_api_key, self.settings.vlm_api_key),
+                    )
+                    logger.warning(
+                        "Explanation LLM failed for clip %s (session %s); retaining Step 1 product metadata: %s",
+                        event.clip_id,
+                        event.session_id,
+                        explanation_error,
+                    )
+
             product_key = clip_product_image_key(event.session_id, event.highlight_id)
             self.s3_client.put_object(
                 Bucket=self.settings.minio_bucket,
@@ -354,7 +468,7 @@ class VLMWorker:
             product_image_uri = build_s3_uri(self.settings.minio_bucket, product_key)
             now = _as_utc(self._clock())
             explanation_payload = (
-                response.explanation.model_dump(mode="json") if response.explanation is not None else None
+                final_explanation.model_dump(mode="json") if final_explanation is not None else None
             )
 
             with self.engine.begin() as conn:
@@ -401,6 +515,22 @@ class VLMWorker:
                         "items_processed": 1,
                     },
                 )
+                trace_metadata: dict[str, Any] = {
+                    "clip_id": event.clip_id,
+                    "highlight_id": event.highlight_id,
+                    "provider": response.provider,
+                    "model": response.model,
+                    "vlm_model": response.model,
+                    "keyframe_count": keyframe_count,
+                    "confidence": response.product_confidence,
+                    "explanation_status": explanation_status,
+                }
+                if explanation_model is not None:
+                    trace_metadata["explanation_model"] = explanation_model
+                if explanation_latency_ms is not None:
+                    trace_metadata["explanation_latency_ms"] = explanation_latency_ms
+                if explanation_error is not None:
+                    trace_metadata["explanation_error"] = explanation_error
                 record_trace_event(
                     conn,
                     session_id=event.session_id,
@@ -414,15 +544,8 @@ class VLMWorker:
                     started_at=started_at,
                     finished_at=now,
                     processing_ms=response.latency_ms,
-                    retry_count=attempt_stats["retry_count"],
-                    metadata_json={
-                        "clip_id": event.clip_id,
-                        "highlight_id": event.highlight_id,
-                        "provider": response.provider,
-                        "model": response.model,
-                        "keyframe_count": keyframe_count,
-                        "confidence": response.product_confidence,
-                    },
+                    retry_count=attempt_stats["retry_count"] + expl_attempt_stats["retry_count"],
+                    metadata_json=trace_metadata,
                 )
                 clip_count = self._resolve_clip_count(conn, event.session_id)
 
@@ -598,6 +721,8 @@ def main() -> None:
         cleanup.callback(store.close)
         worker = VLMWorker(settings, engine, store)
         cleanup.callback(getattr(worker.provider, "close", lambda: None))
+        if worker.explanation_provider is not None:
+            cleanup.callback(getattr(worker.explanation_provider, "close", lambda: None))
 
         def stop(_signal: int, _frame: object) -> None:
             worker.stop()

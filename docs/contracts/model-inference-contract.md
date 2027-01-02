@@ -10,7 +10,7 @@
 | Method | Path | Pipeline Stage | Notes |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/health` | Readiness | Reports independent status, version, mode (`mock`/`pytorch`/`onnx`/`learned`/`fixed`), and artifact URI for `encoder`, `model2`, and `expansion` (fails closed `503` if internal `text_encoder` fails startup) |
-| `POST` | `/v1/encode` | Tier 0B (Stateless) | Runs SigLIP (`siglip-base-patch16-224`, `IMAGES_PER_FRAME=1..5` averaged without L2 normalization) + pure-NumPy 7-stat audio extractor + optional PhoBERT comment encoder ONCE per 5s frame; writes `features/<session_id>/frames_<from>_<to>.parquet` |
+| `POST` | `/v1/encode` | Tier 0B (Stateless) | Runs SigLIP (`siglip-base-patch16-224`, `IMAGES_PER_FRAME=1..5` averaged without L2 normalization) + pure-NumPy 7-stat audio extractor + optional PhoBERT `COMMENT_V=2` comment encoder (all comments per 5s frame packed into `<= 256`-token chunks and mean-pooled) ONCE per 5s frame; writes `features/<session_id>/frames_<from>_<to>.parquet` |
 | `POST` | `/v1/encode-text` | Tier 0B (Stateless) | Runs PhoBERT `[CLS]` text encoder ONCE per 5s speech frame; writes immutable `features/<session_id>/speech_<from>_<to>.parquet` |
 | `POST` | `/v1/model2/predict` | Pipeline 1 (5s Detector) | Causal 5-branch (`vision`, `speech`, `audio`, `comment`, `events`) `CTX=12` 5s highlight detector with missing-modality flags and backward-compatible mock/legacy support |
 | `POST` | `/v1/expand` | Pipeline 2 (Expansion) | `O(1)` 6-feature linear expansion using `expansion_head.json` + `[-60s, +120s]` safe fallback |
@@ -39,7 +39,7 @@ The `models` object preserves the exact three keys `{"encoder", "model2", "expan
 ## 3. `POST /v1/encode` (Single-Pass Multimodal Feature Extractor)
 
 Consumes a batch of 5-second frames from one rolling 10s segment and reads JPEGs from `frames_tar_uri`.
-It runs SigLIP once per frame sample (averaging samples per frame into raw finite `float16[768]` without L2 unit normalization), strips `audio_overlap_sec` before computing pure-NumPy 7-dim `audio_stats` (`[db_mean, db_max, db_std, f0_mean, f0_std, silence_ratio, spectral_centroid_mean]`), optionally reads last-5 comments per frame from MinIO `events_jsonl_uri` via `TextEncoder`, and writes immutable 8-column `features/<session_id>/frames_<from>_<to>.parquet` to MinIO.
+It runs SigLIP once per frame sample (averaging samples per frame into raw finite `float16[768]` without L2 unit normalization), strips `audio_overlap_sec` before computing pure-NumPy 7-dim `audio_stats` (`[db_mean, db_max, db_std, f0_mean, f0_std, silence_ratio, spectral_centroid_mean]`), optionally reads all non-empty comments per frame from MinIO `events_jsonl_uri` and encodes them with `TextEncoder` (`COMMENT_V=2`: word-segmented, packed into `<= 256`-token chunks, mean-pooled per frame), and writes immutable 8-column `features/<session_id>/frames_<from>_<to>.parquet` to MinIO.
 
 **Request:**
 ```json

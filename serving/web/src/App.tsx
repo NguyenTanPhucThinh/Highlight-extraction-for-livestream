@@ -156,6 +156,8 @@ export function App() {
             }
           />
           <Route path="/library" element={<LibraryPage />} />
+          <Route path="/library/channels/:channelId" element={<LibraryPage />} />
+          <Route path="/library/channels/:channelId/sessions/:sessionId" element={<LibraryPage />} />
           <Route path="/exports" element={<Navigate to="/library" replace />} />
           <Route path="/downloads" element={<Navigate to="/library" replace />} />
           <Route path="/telemetry" element={telemetryElement} />

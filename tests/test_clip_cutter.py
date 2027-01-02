@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from collections.abc import Iterator
@@ -16,9 +17,10 @@ from uuid import uuid4
 import pytest
 from botocore.exceptions import ClientError
 from confluent_kafka import KafkaError, KafkaException, TopicPartition
-from sqlalchemy import Engine, create_engine, text
+from sqlalchemy import Engine, create_engine, event, text
 
 from serving.common.config import Settings
+from serving.common.db import sqlite_compat_schema_statements
 from serving.common.events import (
     ActiveShoppingSnapshot,
     ClipCutEvent,
@@ -238,39 +240,49 @@ class RecordingProducer:
         return 0
 
 
-def _build_ts_segments(directory: Path, *, gop_frames: int) -> list[tuple[int, Path, float, float]]:
-    """Generate 3 real 10s MPEG-TS segments with controlled GOP interval via ffmpeg."""
-    source = directory / f"source_g{gop_frames}.mp4"
+def _build_ts_segments(
+    directory: Path,
+    *,
+    gop_frames: int,
+    sample_rate_hz: int = 16000,
+    no_bframes: bool = False,
+    output_ts_offset_sec: float | None = None,
+    duration_sec: int = 30,
+) -> list[tuple[int, Path, float, float]]:
+    """Generate real 10s MPEG-TS segments with controlled GOP interval via ffmpeg."""
+    source = directory / f"source_g{gop_frames}_sr{sample_rate_hz}.mp4"
+    video_args = [
+        "-c:v", "libx264", "-g", str(gop_frames), "-keyint_min", str(gop_frames), "-sc_threshold", "0",
+    ]
+    if no_bframes:
+        video_args.extend(["-bf", "0"])
     subprocess.run(
         [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
             "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=15",
-            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000",
-            "-t", "30",
-            "-c:v", "libx264", "-g", str(gop_frames), "-keyint_min", str(gop_frames), "-sc_threshold", "0",
+            "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate={sample_rate_hz}",
+            "-t", str(duration_sec),
+            *video_args,
             "-c:a", "aac",
             str(source),
         ],
         check=True,
         timeout=30,
     )
-    seg_pattern = directory / f"seg_g{gop_frames}_%05d.ts"
-    subprocess.run(
-        [
-            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-            "-i", str(source),
-            "-c", "copy", "-f", "segment", "-segment_time", "10", "-reset_timestamps", "0",
-            str(seg_pattern),
-        ],
-        check=True,
-        timeout=20,
-    )
+    seg_pattern = directory / f"seg_g{gop_frames}_sr{sample_rate_hz}_%05d.ts"
+    seg_cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-i", str(source),
+        "-c", "copy", "-f", "segment", "-segment_time", "10", "-reset_timestamps", "0",
+    ]
+    if output_ts_offset_sec is not None:
+        seg_cmd.extend(["-output_ts_offset", str(output_ts_offset_sec)])
+    seg_cmd.append(str(seg_pattern))
+    subprocess.run(seg_cmd, check=True, timeout=20)
     probe_clip = _api("ffmpeg_cut", "probe_clip")
     segments: list[tuple[int, Path, float, float]] = []
     cursor = 0.0
-    for idx in range(3):
-        seg_path = directory / f"seg_g{gop_frames}_{idx:05d}.ts"
-        assert seg_path.is_file(), f"missing generated segment {seg_path}"
+    for idx, seg_path in enumerate(sorted(directory.glob(f"seg_g{gop_frames}_sr{sample_rate_hz}_*.ts"))):
         probed = probe_clip(seg_path)
         end = round(cursor + probed.duration_sec, 3)
         segments.append((idx, seg_path, cursor, end))
@@ -284,8 +296,30 @@ def ts_segments_fast_gop(tmp_path_factory: pytest.TempPathFactory) -> list[tuple
 
 
 @pytest.fixture(scope="module")
+def ts_segments_keyframed(tmp_path_factory: pytest.TempPathFactory) -> list[tuple[int, Path, float, float]]:
+    return _build_ts_segments(
+        tmp_path_factory.mktemp("ts_keyframed"),
+        gop_frames=15,
+        sample_rate_hz=48000,
+        no_bframes=True,
+    )
+
+
+@pytest.fixture(scope="module")
 def ts_segments_sparse_gop(tmp_path_factory: pytest.TempPathFactory) -> list[tuple[int, Path, float, float]]:
     return _build_ts_segments(tmp_path_factory.mktemp("ts_sparse"), gop_frames=150)
+
+
+@pytest.fixture(scope="module")
+def ts_segments_nonzero_pts_4s_gop(tmp_path_factory: pytest.TempPathFactory) -> list[tuple[int, Path, float, float]]:
+    return _build_ts_segments(
+        tmp_path_factory.mktemp("ts_nonzero_pts"),
+        gop_frames=60,
+        sample_rate_hz=48000,
+        no_bframes=True,
+        output_ts_offset_sec=100.0,
+        duration_sec=32,
+    )
 
 
 @pytest.fixture
@@ -470,23 +504,25 @@ def test_ac1_command_builders_reject_single_invalid_bound(tmp_path: Path, local_
         build_reencode(manifest, out, local_start, local_end)
 
 
-def test_ac1_multi_segment_stream_copy_cut_real_ffmpeg(ts_segments_fast_gop, tmp_path: Path) -> None:
+def test_ac1_multi_segment_stream_copy_cut_real_ffmpeg(ts_segments_keyframed, tmp_path: Path) -> None:
     SegmentSource = _api("ffmpeg_cut", "SegmentSource")
     cut_clip_from_segments = _api("ffmpeg_cut", "cut_clip_from_segments")
     probe_clip = _api("ffmpeg_cut", "probe_clip")
 
     sources = [
         SegmentSource(segment_index=idx, local_path=path, actual_start_sec=start, actual_end_sec=end)
-        for idx, path, start, end in ts_segments_fast_gop[:2]
+        for idx, path, start, end in ts_segments_keyframed[:2]
     ]
     out = tmp_path / "fast_copy.mp4"
-    result = cut_clip_from_segments(sources, out, 3.2, 14.5)
+    result = cut_clip_from_segments(sources, out, 2.0, 16.0)
     assert result.cut_mode == "stream_copy"
     assert result.duration_sec > 0
     assert result.keyframe_drift_sec <= 3.5
+    assert result.av_sync_drift_sec <= 0.05
     assert result.file_size_bytes == out.stat().st_size
     probed = probe_clip(out)
     assert probed.has_video and probed.has_audio and probed.duration_sec > 0
+    assert probed.av_sync_drift_sec <= 0.05
 
 
 def test_ac2_drift_over_3_5s_triggers_filter_free_reencode_fallback(ts_segments_sparse_gop, tmp_path: Path) -> None:
@@ -554,7 +590,7 @@ def test_ac1_probe_rejects_corrupt_media_and_cache_lifecycle(tmp_path: Path) -> 
 
 
 def test_ac3_cutter_worker_cuts_persists_metrics_and_emits_clip_cut(
-    engine: Engine, ts_segments_fast_gop, tmp_path: Path,
+    engine: Engine, ts_segments_keyframed, tmp_path: Path,
 ) -> None:
     CutterWorker = _api("worker", "CutterWorker")
     SegmentInputCache = _api("ffmpeg_cut", "SegmentInputCache")
@@ -563,17 +599,17 @@ def test_ac3_cutter_worker_cuts_persists_metrics_and_emits_clip_cut(
     now = datetime(2026, 12, 29, 10, 1, 0, tzinfo=UTC)
     sid, seed_id = _seed_session(engine, seed_created_at=now - timedelta(seconds=12))
     _seed_media_segments(
-        engine, sid, ts_segments_fast_gop[:2],
+        engine, sid, ts_segments_keyframed[:2],
         custom_events_uri={0: f"s3://{BUCKET}/custom/events_00000.jsonl"},
     )
     store = MemoryS3()
-    for idx, path, _s, _e in ts_segments_fast_gop:
+    for idx, path, _s, _e in ts_segments_keyframed:
         store.put_bytes(build_s3_uri(BUCKET, session_segment_ts_key(sid, idx)), path.read_bytes())
 
     snap = ActiveShoppingSnapshot(
         product_id="prod-101", title="Ao thun cotton", price_text="99.000d", pinned_at_sec=1.5,
     )
-    refs = _seg_refs(sid, ts_segments_fast_gop[:2])
+    refs = _seg_refs(sid, ts_segments_keyframed[:2])
     item = _make_highlight(engine, sid, seed_id, 2.0, 16.0, refs, seed_sec=8.0, snapshot=snap)
     event = HighlightsReadyEvent(
         session_id=sid, batch_seq=0, is_final_batch=False, finalized_until_sec=30.0,
@@ -890,6 +926,7 @@ def test_ac5_cutter_run_forever_commits_only_after_success(
 def test_ac11_cutter_exports_and_dockerfile_guardrails() -> None:
     expected = (
         "DEFAULT_CUT_POLICY",
+        "DEFAULT_MAX_AV_SYNC_DRIFT_SEC",
         "DEFAULT_MAX_KEYFRAME_SNAP_SEC",
         "ClipProbeResult",
         "CutMode",
@@ -913,3 +950,528 @@ def test_ac11_cutter_exports_and_dockerfile_guardrails() -> None:
     dockerfile = (ROOT / "serving" / "cutter" / "Dockerfile").read_text(encoding="utf-8")
     assert "serving.cutter.worker" in dockerfile
     assert "ffmpeg" in dockerfile
+
+
+def test_cutter_worker_backfills_missing_covering_segments_from_db(
+    engine: Engine, ts_segments_fast_gop, tmp_path: Path,
+) -> None:
+    CutterWorker = _api("worker", "CutterWorker")
+    SegmentInputCache = _api("ffmpeg_cut", "SegmentInputCache")
+
+    now = datetime(2026, 12, 29, 10, 5, 0, tzinfo=UTC)
+    sid, seed_id = _seed_session(engine, seed_created_at=now - timedelta(seconds=12))
+    # Seed all 3 segments in DB, but pass only segments 0 and 2 in highlight.segments
+    _seed_media_segments(engine, sid, ts_segments_fast_gop[:3])
+    store = MemoryS3()
+    for idx, path, _s, _e in ts_segments_fast_gop[:3]:
+        store.put_bytes(build_s3_uri(BUCKET, session_segment_ts_key(sid, idx)), path.read_bytes())
+
+    full_refs = _seg_refs(sid, ts_segments_fast_gop[:3])
+    sparse_refs = [full_refs[0], full_refs[2]]
+    item = _make_highlight(
+        engine,
+        sid,
+        seed_id,
+        1.0,
+        float(ts_segments_fast_gop[2][3]) - 0.5,
+        sparse_refs,
+        seed_sec=8.0,
+    )
+    event = HighlightsReadyEvent(
+        session_id=sid, batch_seq=0, is_final_batch=False, finalized_until_sec=30.0,
+        total_highlights_emitted=1, highlights=[item],
+    )
+    producer = RecordingProducer()
+    worker = CutterWorker(
+        _settings(), engine, store, producer=producer,
+        cache=SegmentInputCache(tmp_path / "cache"), clock=lambda: now,
+    )
+    emitted = worker.handle_event(event)
+    assert len(emitted) == 1
+    assert isinstance(emitted[0], ClipCutEvent)
+    # Segment 1 must have been backfilled from media_segments and downloaded
+    downloaded_keys = {key for _b, key in store.downloads}
+    assert downloaded_keys == {
+        session_segment_ts_key(sid, 0),
+        session_segment_ts_key(sid, 1),
+        session_segment_ts_key(sid, 2),
+    }
+
+
+def test_ac2_mpegts_command_builders_and_zero_edit_guardrail(tmp_path: Path) -> None:
+    default_av_drift = _api("ffmpeg_cut", "DEFAULT_MAX_AV_SYNC_DRIFT_SEC")
+    join_mpegts = _api("ffmpeg_cut", "join_mpegts_segments")
+    build_mpegts_copy = _api("ffmpeg_cut", "build_mpegts_stream_copy_command")
+    build_mpegts_reencode = _api("ffmpeg_cut", "build_mpegts_reencode_command")
+    build_concat_reencode = _api("ffmpeg_cut", "build_concat_reencode_command")
+    assert default_av_drift == 0.05
+
+    seg_a = tmp_path / "seg_00000.ts"
+    seg_b = tmp_path / "seg_00001.ts"
+    seg_a.write_bytes(b"ts-part-a|")
+    seg_b.write_bytes(b"ts-part-b")
+    joined = join_mpegts([seg_a, seg_b], tmp_path / "joined.ts")
+    assert joined.read_bytes() == b"ts-part-a|ts-part-b"
+
+    with pytest.raises(ValueError):
+        join_mpegts([], tmp_path / "empty.ts")
+
+    output = tmp_path / "out.mp4"
+    copy_cmd = build_mpegts_copy(joined, output, 2.5, 14.0)
+    reencode_cmd = build_mpegts_reencode(joined, output, 2.5, 14.0)
+    concat_manifest = tmp_path / "concat.txt"
+    concat_manifest.write_text("file 'seg_00000.ts'\n", encoding="utf-8")
+    concat_reencode_cmd = build_concat_reencode(concat_manifest, output, 2.5, 14.0)
+
+    banned = {
+        "-vf", "-af", "-filter_complex", "drawtext", "subtitles=",
+        "crop=", "overlay=", "setpts=", "loudnorm", "scale=",
+    }
+    for cmd in (copy_cmd, reencode_cmd, concat_reencode_cmd):
+        assert not (banned & set(cmd))
+        assert "-ss" in cmd and "-to" in cmd
+        assert cmd[-3:] == ["-movflags", "+faststart", str(output)]
+
+    for cmd in (copy_cmd, reencode_cmd):
+        assert "-f" in cmd and cmd[cmd.index("-f") + 1] == "mpegts"
+        assert "-fflags" in cmd and cmd[cmd.index("-fflags") + 1] == "+genpts"
+        assert "-i" in cmd and cmd[cmd.index("-i") + 1] == str(joined)
+
+    assert copy_cmd[copy_cmd.index("-c"):-3] == ["-c", "copy", "-avoid_negative_ts", "make_zero"]
+    assert "-avoid_negative_ts" not in reencode_cmd
+    assert reencode_cmd[reencode_cmd.index("-fps_mode"):-3] == [
+        "-fps_mode", "cfr", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac",
+    ]
+    assert "-fps_mode" in concat_reencode_cmd
+    assert concat_reencode_cmd[concat_reencode_cmd.index("-fps_mode") + 1] == "cfr"
+    assert "-fflags" in concat_reencode_cmd
+    assert concat_reencode_cmd[concat_reencode_cmd.index("-fflags") + 1] == "+genpts"
+
+
+@pytest.mark.parametrize(
+    ("local_start", "local_end"),
+    [(-0.1, 5.0), (5.0, 5.0), (6.0, 4.0), (float("nan"), 5.0), (0.0, float("inf"))],
+)
+def test_ac2_mpegts_command_builders_reject_single_invalid_bound(
+    tmp_path: Path, local_start: float, local_end: float,
+) -> None:
+    build_mpegts_copy = _api("ffmpeg_cut", "build_mpegts_stream_copy_command")
+    build_mpegts_reencode = _api("ffmpeg_cut", "build_mpegts_reencode_command")
+    joined = tmp_path / "joined.ts"
+    joined.write_bytes(b"ts")
+    out = tmp_path / "out.mp4"
+    with pytest.raises(ValueError):
+        build_mpegts_copy(joined, out, local_start, local_end)
+    with pytest.raises(ValueError):
+        build_mpegts_reencode(joined, out, local_start, local_end)
+
+
+def test_ac3_probe_clip_exposes_audio_metrics_and_handles_video_only(
+    ts_segments_keyframed, tmp_path: Path,
+) -> None:
+    probe_clip = _api("ffmpeg_cut", "probe_clip")
+    ClipProbeResult = _api("ffmpeg_cut", "ClipProbeResult")
+    CutResult = _api("ffmpeg_cut", "CutResult")
+
+    # Positional compatibility with pre-Phase-2 dataclass signatures
+    legacy_probe = ClipProbeResult(10.0, 0.0, True, False)
+    assert legacy_probe.audio_start_sec is None and legacy_probe.av_sync_drift_sec == 0.0
+    legacy_cut = CutResult(tmp_path / "a.mp4", "stream_copy", 0.0, 10.0, 10.0, 123, 50, 0.0)
+    assert legacy_cut.retry_count == 0 and legacy_cut.av_sync_drift_sec == 0.0
+
+    # Real video+audio TS segment
+    probed_av = probe_clip(ts_segments_keyframed[0][1])
+    assert probed_av.has_video is True and probed_av.has_audio is True
+    assert probed_av.video_duration_sec > 0.0
+    assert probed_av.audio_start_sec is not None
+    assert probed_av.audio_duration_sec is not None and probed_av.audio_duration_sec > 0.0
+    assert probed_av.av_sync_drift_sec == pytest.approx(
+        abs(probed_av.video_start_sec - probed_av.audio_start_sec), abs=1e-6,
+    )
+
+    # Real video-only MP4 (-an)
+    video_only = tmp_path / "video_only.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=15",
+            "-t", "2", "-an", "-c:v", "libx264",
+            str(video_only),
+        ],
+        check=True,
+        timeout=20,
+    )
+    probed_v = probe_clip(video_only)
+    assert probed_v.has_video is True and probed_v.has_audio is False
+    assert probed_v.video_duration_sec > 0.0
+    assert probed_v.audio_start_sec is None
+    assert probed_v.audio_duration_sec is None
+    assert probed_v.av_sync_drift_sec == 0.0
+
+
+@pytest.mark.parametrize("bad_audio_duration", ["0.0", "-0.5", "N/A"])
+def test_ac3_probe_clip_rejects_invalid_audio_duration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_audio_duration: str,
+) -> None:
+    probe_clip = _api("ffmpeg_cut", "probe_clip")
+    MediaProbeError = _api("ffmpeg_cut", "MediaProbeError")
+    ffmpeg_cut_mod = import_module("serving.cutter.ffmpeg_cut")
+
+    sample = tmp_path / "sample.mp4"
+    sample.write_bytes(b"mp4-placeholder")
+    payload = {
+        "streams": [
+            {"codec_type": "video", "start_time": "0.000000", "duration": "10.000000"},
+            {"codec_type": "audio", "start_time": "0.000000", "duration": bad_audio_duration},
+        ],
+        "format": {"start_time": "0.000000", "duration": "10.000000"},
+    }
+    completed = subprocess.CompletedProcess(
+        args=["ffprobe"], returncode=0, stdout=json.dumps(payload), stderr="",
+    )
+    monkeypatch.setattr(ffmpeg_cut_mod.subprocess, "run", lambda *_args, **_kwargs: completed)
+
+    with pytest.raises(MediaProbeError):
+        probe_clip(sample)
+
+
+def test_ac4_continuous_mpegts_3plus_segments_nonzero_pts_av_sync(
+    ts_segments_nonzero_pts_4s_gop, tmp_path: Path,
+) -> None:
+    SegmentSource = _api("ffmpeg_cut", "SegmentSource")
+    cut_clip_from_segments = _api("ffmpeg_cut", "cut_clip_from_segments")
+    probe_clip = _api("ffmpeg_cut", "probe_clip")
+
+    assert len(ts_segments_nonzero_pts_4s_gop) >= 3
+    sources = [
+        SegmentSource(segment_index=idx, local_path=path, actual_start_sec=start, actual_end_sec=end)
+        for idx, path, start, end in ts_segments_nonzero_pts_4s_gop
+    ]
+    out = tmp_path / "nonzero_3seg_sync.mp4"
+    result = cut_clip_from_segments(sources, out, 2.5, 26.5)
+    assert result.cut_mode == "accurate_reencode"
+    assert result.av_sync_drift_sec <= 0.05
+    assert result.duration_sec == pytest.approx(24.0, abs=0.35)
+
+    probed = probe_clip(out)
+    assert probed.has_video and probed.has_audio
+    assert probed.audio_start_sec is not None and probed.audio_duration_sec is not None
+    assert probed.av_sync_drift_sec <= 0.05
+    assert abs(probed.video_start_sec - probed.audio_start_sec) <= 0.05
+    assert probed.video_duration_sec == pytest.approx(24.0, abs=0.35)
+    assert probed.audio_duration_sec == pytest.approx(24.0, abs=0.35)
+    assert abs(probed.video_duration_sec - probed.audio_duration_sec) <= 0.15
+
+
+@pytest.mark.parametrize(
+    "bad_drift",
+    [-0.01, float("nan"), float("inf"), float("-inf"), True, False],
+)
+def test_ac5_rejects_invalid_max_av_sync_drift_sec(
+    ts_segments_keyframed, tmp_path: Path, bad_drift,
+) -> None:
+    SegmentSource = _api("ffmpeg_cut", "SegmentSource")
+    cut_clip_from_segments = _api("ffmpeg_cut", "cut_clip_from_segments")
+
+    sources = [
+        SegmentSource(segment_index=idx, local_path=path, actual_start_sec=start, actual_end_sec=end)
+        for idx, path, start, end in ts_segments_keyframed[:2]
+    ]
+    with pytest.raises(ValueError):
+        cut_clip_from_segments(
+            sources, tmp_path / "bad_drift.mp4", 2.0, 14.0, max_av_sync_drift_sec=bad_drift,
+        )
+
+
+def test_ac5_av_sync_skew_triggers_reencode_even_when_keyframe_snap_within_limit(
+    ts_segments_fast_gop, tmp_path: Path,
+) -> None:
+    SegmentSource = _api("ffmpeg_cut", "SegmentSource")
+    cut_clip_from_segments = _api("ffmpeg_cut", "cut_clip_from_segments")
+    MediaProbeError = _api("ffmpeg_cut", "MediaProbeError")
+    probe_clip = _api("ffmpeg_cut", "probe_clip")
+
+    sources = [
+        SegmentSource(segment_index=idx, local_path=path, actual_start_sec=start, actual_end_sec=end)
+        for idx, path, start, end in ts_segments_fast_gop[:2]
+    ]
+    # 1s GOP cut at 3.2..14.5 has <=1s keyframe snap (<= 3.5s) but > 0.05s A/V skew
+    with pytest.raises(MediaProbeError):
+        cut_clip_from_segments(
+            sources,
+            tmp_path / "skew_strict.mp4",
+            3.2,
+            14.5,
+            mode="stream_copy",
+            max_av_sync_drift_sec=0.05,
+            allow_fallback=False,
+        )
+
+    out_reencoded = tmp_path / "skew_fallback.mp4"
+    result = cut_clip_from_segments(
+        sources,
+        out_reencoded,
+        3.2,
+        14.5,
+        mode="stream_copy",
+        max_av_sync_drift_sec=0.05,
+        allow_fallback=True,
+    )
+    assert result.cut_mode == "accurate_reencode"
+    assert result.av_sync_drift_sec <= 0.05
+    probed = probe_clip(out_reencoded)
+    assert probed.audio_duration_sec is not None
+    assert probed.av_sync_drift_sec <= 0.05
+    assert abs(probed.video_duration_sec - probed.audio_duration_sec) <= 0.15
+
+
+def test_ac5_duration_mismatch_beyond_tolerance_raises_or_rechecks_fallback(tmp_path: Path) -> None:
+    SegmentSource = _api("ffmpeg_cut", "SegmentSource")
+    cut_clip_from_segments = _api("ffmpeg_cut", "cut_clip_from_segments")
+    MediaProbeError = _api("ffmpeg_cut", "MediaProbeError")
+    probe_clip = _api("ffmpeg_cut", "probe_clip")
+
+    # 15s video + 10s audio so start_time aligns (<= 0.05s) and only duration difference (> 0.15s) fails
+    mismatch_ts = tmp_path / "mismatch.ts"
+    subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=15:duration=15",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=10",
+            "-c:v", "libx264", "-g", "15", "-keyint_min", "15", "-sc_threshold", "0", "-bf", "0",
+            "-c:a", "aac", "-f", "mpegts", str(mismatch_ts),
+        ],
+        check=True,
+        timeout=30,
+    )
+    probed_src = probe_clip(mismatch_ts)
+    sources = [
+        SegmentSource(
+            segment_index=0,
+            local_path=mismatch_ts,
+            actual_start_sec=0.0,
+            actual_end_sec=round(probed_src.duration_sec, 3),
+        )
+    ]
+
+    with pytest.raises(MediaProbeError):
+        cut_clip_from_segments(
+            sources,
+            tmp_path / "mismatch_strict.mp4",
+            0.0,
+            14.0,
+            mode="stream_copy",
+            max_av_sync_drift_sec=0.05,
+            allow_fallback=False,
+        )
+
+    with pytest.raises(MediaProbeError):
+        cut_clip_from_segments(
+            sources,
+            tmp_path / "mismatch_fallback.mp4",
+            0.0,
+            14.0,
+            mode="stream_copy",
+            max_av_sync_drift_sec=0.05,
+            allow_fallback=True,
+        )
+
+
+def test_ac7_cutter_worker_forwards_max_av_sync_drift_and_records_trace_telemetry(
+    ts_segments_fast_gop, tmp_path: Path,
+) -> None:
+    CutterWorker = _api("worker", "CutterWorker")
+    SegmentInputCache = _api("ffmpeg_cut", "SegmentInputCache")
+
+    trace_engine = create_engine(f"sqlite:///{tmp_path / 'cutter_trace.db'}")
+
+    @event.listens_for(trace_engine, "connect")
+    def _configure(connection, _record):
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.create_function("NOW", 0, lambda: datetime.now(UTC).isoformat())
+        connection.create_function("GREATEST", 2, max)
+
+    try:
+        with trace_engine.begin() as conn:
+            for stmt in sqlite_compat_schema_statements():
+                conn.exec_driver_sql(stmt)
+
+        for label, max_drift, expected_mode in (
+            ("strict_005", 0.05, "accurate_reencode"),
+            ("relaxed_20", 2.0, "stream_copy"),
+        ):
+            sid = str(uuid4())
+            seed_id = make_seed_id(sid, 4, 8)
+            now_iso = datetime(2026, 12, 29, 10, 0, 0, tzinfo=UTC).isoformat()
+            with trace_engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO sessions (id, source_mode, status, ws_status, started_at, updated_at) "
+                        "VALUES (:id, 'replay', 'STREAMING', 'CONNECTED', :at, :at)"
+                    ),
+                    {"id": sid, "at": now_iso},
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO highlight_seeds "
+                        "(id, session_id, run_start_frame, run_end_frame, seed_frame, seed_sec, "
+                        "run_frame_count, confidence, model_version, status, created_at) "
+                        "VALUES (:id, :sid, 4, 8, 8, 40.0, 5, 0.9, 'model2-v1-mock', 'EXPANDED', :at)"
+                    ),
+                    {"id": seed_id, "sid": sid, "at": now_iso},
+                )
+            store = MemoryS3()
+            for idx, path, _s, _e in ts_segments_fast_gop[:2]:
+                store.put_bytes(build_s3_uri(BUCKET, session_segment_ts_key(sid, idx)), path.read_bytes())
+
+            refs = _seg_refs(sid, ts_segments_fast_gop[:2])
+            item = _make_highlight(trace_engine, sid, seed_id, 2.0, 16.0, refs, seed_sec=8.0)
+            hl_event = HighlightsReadyEvent(
+                session_id=sid,
+                batch_seq=0,
+                is_final_batch=False,
+                finalized_until_sec=25.0,
+                total_highlights_emitted=1,
+                highlights=[item],
+            )
+            worker = CutterWorker(
+                _settings(clip_max_av_sync_drift_sec=max_drift),
+                trace_engine,
+                store,
+                producer=RecordingProducer(),
+                cache=SegmentInputCache(tmp_path / f"cache_{label}"),
+            )
+            emitted = worker.handle_event(hl_event)
+            assert len(emitted) == 1 and isinstance(emitted[0], ClipCutEvent)
+
+            with trace_engine.connect() as conn:
+                cut_mode = conn.execute(
+                    text("SELECT cut_mode FROM clips WHERE highlight_id = :hid"),
+                    {"hid": item.highlight_id},
+                ).scalar_one()
+                assert cut_mode == expected_mode
+
+                raw_meta = conn.execute(
+                    text(
+                        "SELECT metadata_json FROM pipeline_trace_events "
+                        "WHERE session_id = :sid AND stage = 'clip_cut' AND status = 'SUCCEEDED'"
+                    ),
+                    {"sid": sid},
+                ).scalar_one()
+                meta = json.loads(raw_meta) if isinstance(raw_meta, str) else raw_meta
+                assert "av_sync_drift_sec" in meta
+                assert isinstance(meta["av_sync_drift_sec"], float)
+                if max_drift == 0.05:
+                    assert meta["av_sync_drift_sec"] <= 0.05
+                else:
+                    assert meta["av_sync_drift_sec"] > 0.05
+    finally:
+        trace_engine.dispose()
+
+
+def test_ac8_reencode_allows_bounded_overhang_shortfall_but_rejects_large_gap(tmp_path: Path) -> None:
+    SegmentSource = _api("ffmpeg_cut", "SegmentSource")
+    cut_clip_from_segments = _api("ffmpeg_cut", "cut_clip_from_segments")
+    MediaProbeError = _api("ffmpeg_cut", "MediaProbeError")
+    probe_clip = _api("ffmpeg_cut", "probe_clip")
+
+    # Build 10 contiguous 1s segments (total ~10s) so max_overhang_shortfall = max(0.5, 0.08 * 10) = 0.8s.
+    seg_dir = tmp_path / "segs"
+    seg_dir.mkdir()
+    subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=15:duration=10",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=10",
+            "-c:v", "libx264", "-g", "15", "-keyint_min", "15", "-sc_threshold", "0", "-bf", "0",
+            "-c:a", "aac", "-f", "segment", "-segment_time", "1", "-segment_format", "mpegts",
+            "-reset_timestamps", "0", str(seg_dir / "seg_%02d.ts"),
+        ],
+        check=True,
+        timeout=30,
+    )
+    seg_paths = sorted(seg_dir.glob("seg_*.ts"))
+    assert len(seg_paths) >= 10
+    sources: list = []
+    cursor = 0.0
+    for idx, p in enumerate(seg_paths):
+        dur = probe_clip(p).duration_sec
+        sources.append(
+            SegmentSource(segment_index=idx, local_path=p, actual_start_sec=cursor, actual_end_sec=cursor + dur)
+        )
+        cursor += dur
+
+    # Request 0.7s past the real media end: exceeds the 0.5s reencode_drift limit,
+    # but sits within max_overhang_shortfall (0.08 * len(sources) >= 0.8s).
+    out_ok = tmp_path / "bounded_overhang.mp4"
+    res = cut_clip_from_segments(
+        sources,
+        out_ok,
+        1.0,
+        cursor + 0.7,
+        mode="accurate_reencode",
+        max_av_sync_drift_sec=0.05,
+    )
+    assert res.cut_mode == "accurate_reencode"
+    assert res.av_sync_drift_sec <= 0.05
+
+    # Shortfall of 5.0s exceeds max_overhang_shortfall -> must still fail with MediaProbeError.
+    with pytest.raises(MediaProbeError, match="re-encode output bounds differ"):
+        cut_clip_from_segments(
+            sources,
+            tmp_path / "missing_segment_gap.mp4",
+            1.0,
+            cursor + 5.0,
+            mode="accurate_reencode",
+            max_av_sync_drift_sec=0.05,
+        )
+
+
+def test_ac8_cutter_worker_loads_trailing_safety_segment_without_polluting_event(
+    engine: Engine, ts_segments_fast_gop, tmp_path: Path,
+) -> None:
+    CutterWorker = _api("worker", "CutterWorker")
+    SegmentInputCache = _api("ffmpeg_cut", "SegmentInputCache")
+
+    now = datetime(2026, 12, 29, 10, 5, 0, tzinfo=UTC)
+    sid, seed_id = _seed_session(engine, seed_created_at=now - timedelta(seconds=12))
+    # Seed segments 0, 1, 2 in DB.
+    _seed_media_segments(engine, sid, ts_segments_fast_gop[:3])
+    store = MemoryS3()
+    for idx, path, _s, _e in ts_segments_fast_gop[:3]:
+        store.put_bytes(build_s3_uri(BUCKET, session_segment_ts_key(sid, idx)), path.read_bytes())
+
+    full_refs = _seg_refs(sid, ts_segments_fast_gop[:3])
+    # Highlight ends 0.2s before seg 1 end (< trailing_margin of 1.5s), so seg 2 is a trailing safety segment.
+    seg1_end = float(ts_segments_fast_gop[1][3])
+    item = _make_highlight(
+        engine,
+        sid,
+        seed_id,
+        1.0,
+        seg1_end - 0.2,
+        full_refs[:2],
+        seed_sec=5.0,
+    )
+    event = HighlightsReadyEvent(
+        session_id=sid, batch_seq=0, is_final_batch=False, finalized_until_sec=30.0,
+        total_highlights_emitted=1, highlights=[item],
+    )
+    captured_source_indices: list[int] = []
+    real_cut = _api("ffmpeg_cut", "cut_clip_from_segments")
+
+    def _spy_cut(sources, *args, **kwargs):
+        captured_source_indices.extend(src.segment_index for src in sources)
+        return real_cut(sources, *args, **kwargs)
+
+    worker = CutterWorker(
+        _settings(), engine, store, producer=RecordingProducer(),
+        cache=SegmentInputCache(tmp_path / "cache_safety"),
+        cut_fn=_spy_cut,
+        clock=lambda: now,
+    )
+    emitted = worker.handle_event(event)
+    assert len(emitted) == 1
+    assert isinstance(emitted[0], ClipCutEvent)
+    assert captured_source_indices == [0, 1, 2]
+    assert emitted[0].frames_tar_uris == [ref.frames_tar_uri for ref in full_refs[:2]]

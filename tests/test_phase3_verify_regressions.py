@@ -550,7 +550,7 @@ def test_library_unassigned_aggregation_empty_session_and_wildcard_search(phase3
     now = datetime.now(UTC)
 
     chan = _insert_channel(engine, "clean_shop")
-    s_empty = _insert_session(engine, channel_id=chan, started_at=(now - timedelta(minutes=2)).isoformat())
+    _insert_session(engine, channel_id=chan, started_at=(now - timedelta(minutes=2)).isoformat())
 
     s_u1 = _insert_session(engine, channel_id=None, started_at=(now - timedelta(minutes=20)).isoformat())
     s_u2 = _insert_session(engine, channel_id=None, started_at=(now - timedelta(minutes=5)).isoformat())
@@ -575,6 +575,17 @@ def test_library_unassigned_aggregation_empty_session_and_wildcard_search(phase3
         review_status="APPROVED",
         product_name="Silk Scarf",
     )
+    _, pending_vlm_cid = _insert_clip(
+        engine,
+        settings,
+        store,
+        s_u2,
+        start_sec=10.0,
+        end_sec=40.0,
+        cut_status="READY",
+        vlm_status="PENDING",
+        with_thumbnail=False,
+    )
     _, failed_cut_cid = _insert_clip(
         engine,
         settings,
@@ -586,33 +597,31 @@ def test_library_unassigned_aggregation_empty_session_and_wildcard_search(phase3
         vlm_status="FAILED",
         with_thumbnail=False,
     )
+    assert pending_vlm_cid is not None and failed_cut_cid is not None
 
     with TestClient(build_app()) as client:
-        # Level 1 aggregates both unassigned sessions into a single "unassigned" bucket
+        # Level 1 aggregates only unassigned sessions with >= 1 completed clip and hides empty channels
         channels = client.get("/api/v1/library/channels").json()
+        assert all(row["channel_id"] != chan for row in channels)
         unassigned_rows = [row for row in channels if row["channel_id"] == "unassigned"]
         assert len(unassigned_rows) == 1
-        assert unassigned_rows[0]["session_count"] == 2
-        assert unassigned_rows[0]["clip_count"] == 3
+        assert unassigned_rows[0]["session_count"] == 1
+        assert unassigned_rows[0]["clip_count"] == 2
         assert unassigned_rows[0]["approved_count"] == 2
-        assert unassigned_rows[0]["latest_session_id"] == s_u2
+        assert unassigned_rows[0]["latest_session_id"] == s_u1
 
-        # Level 2 handles session with zero clips cleanly
-        sess_rows = client.get(f"/api/v1/library/channels/{chan}/sessions").json()
-        assert len(sess_rows) == 1
-        assert sess_rows[0]["session_id"] == s_empty
-        assert sess_rows[0]["clip_count"] == 0
-        assert sess_rows[0]["approved_count"] == 0
-        assert sess_rows[0]["cover_thumbnail_url"] is None
-        assert sess_rows[0]["top_product_name"] is None
+        # Level 2 returns empty list for channel whose sessions have 0 completed clips
+        sess_res = client.get(f"/api/v1/library/channels/{chan}/sessions")
+        assert sess_res.status_code == 200
+        assert sess_res.json() == []
+        assert [row["session_id"] for row in client.get("/api/v1/library/channels/unassigned/sessions").json()] == [
+            s_u1
+        ]
 
-        # Level 3 hides stream/download URLs for failed-cut clips and respects invalid UUIDs
+        # Level 3 excludes incomplete clips (FAILED cut and PENDING vlm)
         clips_page = client.get(f"/api/v1/library/clips?session_id={s_u2}").json()
-        assert clips_page["total"] == 1
-        failed_item = clips_page["items"][0]
-        assert failed_item["clip_id"] == failed_cut_cid
-        assert failed_item["stream_url"] is None
-        assert failed_item["download_url"] is None
+        assert clips_page["total"] == 0
+        assert clips_page["items"] == []
 
         # Literal "%" search only matches items containing "%" rather than matching everything
         pct_items = client.get("/api/v1/library/clips", params={"q": "100%"}).json()["items"]

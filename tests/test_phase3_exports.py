@@ -402,7 +402,7 @@ def test_ac9_export_excludes_rejected_by_default_and_honors_filters(export_stack
         highlight_type="flash_deal",
         created_at=recent_ts,
     )
-    _, _, c_unrev = _seed_export_clip(
+    _, _, c_unrev_ready = _seed_export_clip(
         engine,
         settings,
         store,
@@ -412,9 +412,37 @@ def test_ac9_export_excludes_rejected_by_default_and_honors_filters(export_stack
         end_sec=90.0,
         confidence=0.62,
         review_status="UNREVIEWED",
-        vlm_status="PENDING",
+        vlm_status="READY",
         highlight_type="demo_proof",
         created_at=old_ts,
+    )
+    _, _, c_unrev_pending = _seed_export_clip(
+        engine,
+        settings,
+        store,
+        channel_id=chan_id,
+        session_id=sid,
+        start_sec=100.0,
+        end_sec=130.0,
+        confidence=0.88,
+        review_status="UNREVIEWED",
+        vlm_status="PENDING",
+        highlight_type="flash_deal",
+        created_at=recent_ts,
+    )
+    _, _, c_failed_vlm = _seed_export_clip(
+        engine,
+        settings,
+        store,
+        channel_id=chan_id,
+        session_id=sid,
+        start_sec=140.0,
+        end_sec=170.0,
+        confidence=0.89,
+        review_status="APPROVED",
+        vlm_status="FAILED",
+        highlight_type="flash_deal",
+        created_at=recent_ts,
     )
     _, _, c_rej = _seed_export_clip(
         engine,
@@ -422,8 +450,8 @@ def test_ac9_export_excludes_rejected_by_default_and_honors_filters(export_stack
         store,
         channel_id=chan_id,
         session_id=sid,
-        start_sec=100.0,
-        end_sec=140.0,
+        start_sec=180.0,
+        end_sec=210.0,
         confidence=0.95,
         review_status="REJECTED",
         vlm_status="READY",
@@ -432,7 +460,7 @@ def test_ac9_export_excludes_rejected_by_default_and_honors_filters(export_stack
     )
 
     with TestClient(build_app()) as client:
-        # Default include_rejected=false -> 2 clips
+        # Default include_rejected=false -> 2 completed clips (excludes PENDING, FAILED, and REJECTED)
         default_job = client.post("/api/v1/exports", json={"scope": "session", "session_id": sid}).json()
         assert default_job["total_clips"] == 2
         done_default = _wait_export_ready(client, default_job["job_id"])
@@ -440,9 +468,9 @@ def test_ac9_export_excludes_rejected_by_default_and_honors_filters(export_stack
         with zipfile.ZipFile(io.BytesIO(store.objects[f"exports/{default_job['job_id']}.zip"])) as zf:
             assert not any(n.endswith("_product.jpg") for n in zf.namelist())
             manifest = json.loads(zf.read("manifest.json"))
-            assert {item["clip_id"] for item in manifest} == {c_app, c_unrev}
+            assert {item["clip_id"] for item in manifest} == {c_app, c_unrev_ready}
 
-        # include_rejected=true -> 3 clips
+        # include_rejected=true -> 3 completed clips (still excludes PENDING and FAILED VLM)
         all_job = client.post(
             "/api/v1/exports",
             json={"scope": "session", "session_id": sid, "include_rejected": True},
@@ -470,7 +498,21 @@ def test_ac9_export_excludes_rejected_by_default_and_honors_filters(export_stack
         assert filtered.status_code == 202
         assert filtered.json()["total_clips"] == 1
         _wait_export_ready(client, filtered.json()["job_id"])
-        assert c_rej is not None
+
+        # Explicit vlm_status=["PENDING"] filter conjuncts with vlm_status='READY' -> 422 EXPORT_EMPTY_SELECTION
+        _assert_problem(
+            client.post(
+                "/api/v1/exports",
+                json={
+                    "scope": "session",
+                    "session_id": sid,
+                    "filter": {"vlm_status": ["PENDING"]},
+                },
+            ),
+            422,
+            "EXPORT_EMPTY_SELECTION",
+        )
+        assert c_unrev_pending is not None and c_failed_vlm is not None and c_rej is not None
 
 
 # ===========================================================================
@@ -777,3 +819,86 @@ def test_unassigned_channel_zip_export_happy_and_negative_paths(export_stack) ->
             manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
             assert [entry["clip_id"] for entry in manifest] == [unassigned_ready_cid]
             assert manifest[0]["channel"] == "unassigned"
+
+
+def test_phase4_export_requires_ready_cut_vlm_and_minio_uri_across_all_scopes(export_stack) -> None:
+    engine, settings, store, build_app = export_stack
+    chan_pending = str(uuid4())
+    sid_pending = str(uuid4())
+    _, _, cid_vlm_pending = _seed_export_clip(
+        engine,
+        settings,
+        store,
+        channel_id=chan_pending,
+        unique_id="shop_pending",
+        session_id=sid_pending,
+        start_sec=10.0,
+        end_sec=40.0,
+        cut_status="READY",
+        vlm_status="PENDING",
+    )
+    _, _, cid_vlm_failed = _seed_export_clip(
+        engine,
+        settings,
+        store,
+        channel_id=chan_pending,
+        unique_id="shop_pending",
+        session_id=sid_pending,
+        start_sec=50.0,
+        end_sec=80.0,
+        cut_status="READY",
+        vlm_status="FAILED",
+    )
+    _, _, cid_cut_failed = _seed_export_clip(
+        engine,
+        settings,
+        store,
+        channel_id=chan_pending,
+        unique_id="shop_pending",
+        session_id=sid_pending,
+        start_sec=90.0,
+        end_sec=120.0,
+        cut_status="FAILED",
+        vlm_status="READY",
+    )
+
+    chan_mixed = str(uuid4())
+    sid_mixed = str(uuid4())
+    _, _, cid_ready = _seed_export_clip(
+        engine,
+        settings,
+        store,
+        channel_id=chan_mixed,
+        unique_id="shop_mixed",
+        session_id=sid_mixed,
+        start_sec=10.0,
+        end_sec=40.0,
+        cut_status="READY",
+        vlm_status="READY",
+    )
+    with TestClient(build_app()) as client:
+        # Isolated single-fault exclusions -> 422 EXPORT_EMPTY_SELECTION
+        for bad_payload in (
+            {"scope": "selected", "clip_ids": [cid_vlm_pending]},
+            {"scope": "selected", "clip_ids": [cid_vlm_failed]},
+            {"scope": "selected", "clip_ids": [cid_cut_failed]},
+            {"scope": "session", "session_id": sid_pending},
+            {"scope": "channel", "channel_id": chan_pending},
+            {"scope": "channel", "channel_id": "unassigned"},
+        ):
+            _assert_problem(client.post("/api/v1/exports", json=bad_payload), 422, "EXPORT_EMPTY_SELECTION")
+
+        # Mixed selected -> packages only completed clip
+        sel_res = client.post(
+            "/api/v1/exports",
+            json={"scope": "selected", "clip_ids": [cid_ready, cid_vlm_pending, cid_vlm_failed, cid_cut_failed]},
+        )
+        assert sel_res.status_code == 202
+        assert sel_res.json()["total_clips"] == 1
+        _wait_export_ready(client, sel_res.json()["job_id"])
+
+        # Mixed channel -> packages only completed clip
+        chan_res = client.post("/api/v1/exports", json={"scope": "channel", "channel_id": chan_mixed})
+        assert chan_res.status_code == 202
+        assert chan_res.json()["total_clips"] == 1
+        _wait_export_ready(client, chan_res.json()["job_id"])

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import enum
 import importlib
 import inspect
 import json
@@ -14,13 +15,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from serving.common.events import WsStatusLiteral
-
 from .media_proxy import validate_live_url
 
 logger = logging.getLogger(__name__)
 
 StreamSource = Literal["live_core_sdk_data", "flv", "hls"]
+WsListenerResult = Literal["CONNECTED", "DEGRADED", "REPLAY", "DISCONNECTED", "LIVE_ENDED"]
 
 _EVENT_CLASS_NAMES: dict[str, tuple[str, ...]] = {
     "comment": ("CommentEvent",),
@@ -31,6 +31,12 @@ _EVENT_CLASS_NAMES: dict[str, tuple[str, ...]] = {
     "join": ("JoinEvent",),
     "viewer": ("ViewerCountUpdateEvent", "RoomUserSeqEvent"),
     "shopping": ("LiveShoppingEvent", "OecLiveShoppingEvent"),
+}
+
+_LIFECYCLE_EVENT_CLASS_NAMES: dict[str, tuple[str, ...]] = {
+    "live_end": ("LiveEndEvent",),
+    "control": ("ControlEvent",),
+    "connect": ("ConnectEvent",),
 }
 
 
@@ -241,30 +247,105 @@ def is_age_restricted_error(exc: BaseException) -> bool:
 
 
 def is_device_blocked_error(exc: BaseException) -> bool:
-    """Classify DEVICE_BLOCKED WebSocket rejections by type name or message."""
+    """Classify DEVICE_BLOCKED / WebcastBlockedError WebSocket rejections by type name or message."""
     if isinstance(exc, DeviceBlockedError):
         return True
     signature = _exception_signature(exc)
     compact = signature.replace("_", "").replace("-", "").replace(" ", "")
-    return "deviceblocked" in compact
+    return "deviceblocked" in compact or "webcastblocked" in compact
+
+
+def _safe_plain_value(value: Any, *, _depth: int = 0) -> Any:
+    if _depth > 5 or value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, bytes):
+        return None
+    if isinstance(value, enum.Enum):
+        return value.name
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, Mapping):
+        return {str(k): _safe_plain_value(v, _depth=_depth + 1) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_safe_plain_value(item, _depth=_depth + 1) for item in value]
+    if hasattr(value, "model_dump"):
+        try:
+            dumped = value.model_dump()
+            if isinstance(dumped, Mapping):
+                return {str(k): _safe_plain_value(v, _depth=_depth + 1) for k, v in dumped.items()}
+        except Exception:
+            pass
+    if hasattr(value, "to_dict"):
+        try:
+            dumped = value.to_dict()
+            if isinstance(dumped, Mapping):
+                return {str(k): _safe_plain_value(v, _depth=_depth + 1) for k, v in dumped.items()}
+        except Exception:
+            pass
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        out: dict[str, Any] = {}
+        for field in dataclasses.fields(value):
+            if field.name.startswith("_"):
+                continue
+            try:
+                out[field.name] = _safe_plain_value(getattr(value, field.name, None), _depth=_depth + 1)
+            except Exception:
+                continue
+        return out
+    if hasattr(value, "__dict__"):
+        out = {}
+        for key, item in vars(value).items():
+            if key.startswith("_"):
+                continue
+            try:
+                out[str(key)] = _safe_plain_value(item, _depth=_depth + 1)
+            except Exception:
+                continue
+        return out
+    return str(value)
 
 
 def _to_plain_dict(value: Any) -> dict[str, Any]:
-    if isinstance(value, Mapping):
-        return dict(value)
-    if hasattr(value, "model_dump"):
-        dumped = value.model_dump()
-        if isinstance(dumped, Mapping):
-            return dict(dumped)
-    if hasattr(value, "to_dict"):
-        dumped = value.to_dict()
-        if isinstance(dumped, Mapping):
-            return dict(dumped)
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return dataclasses.asdict(value)
-    if hasattr(value, "__dict__"):
-        return {key: item for key, item in vars(value).items() if not key.startswith("_")}
-    return {"value": value}
+    converted = _safe_plain_value(value)
+    if isinstance(converted, Mapping):
+        return dict(converted)
+    return {"value": converted}
+
+
+def _is_live_end_control_event(event: Any) -> bool:
+    """Return True when a TikTokLive ControlEvent indicates the stream ended."""
+    action = getattr(event, "action", None)
+    if action is None:
+        action = getattr(event, "control_action", None)
+    if action is None:
+        return False
+    if isinstance(action, enum.Enum):
+        if action.value == 3:
+            return True
+        text = str(action.name).strip().upper()
+    else:
+        enum_value = getattr(action, "value", None)
+        if isinstance(enum_value, int) and not isinstance(enum_value, bool) and enum_value == 3:
+            return True
+        enum_name = getattr(action, "name", None)
+        if isinstance(enum_name, str) and enum_name.strip():
+            text = enum_name.strip().upper()
+        elif isinstance(action, int) and not isinstance(action, bool):
+            return action == 3
+        else:
+            text = str(action).strip().upper()
+            if text == "3":
+                return True
+    if "PAUSE" in text or "RESUME" in text or "SUSPEND" in text:
+        return False
+    return (
+        "FINISH" in text
+        or "STREAM_ENDED" in text
+        or "LIVE_END" in text
+        or text in {"END", "ENDED"}
+        or text.endswith("_END")
+        or text.endswith("_ENDED")
+    )
 
 
 def _event_kind_from_name(name: str) -> str:
@@ -342,7 +423,7 @@ class TikTokLiveAdapter:
         except ImportError:
             self._event_classes = resolved
             return resolved
-        for kind, candidate_names in _EVENT_CLASS_NAMES.items():
+        for kind, candidate_names in (*_EVENT_CLASS_NAMES.items(), *_LIFECYCLE_EVENT_CLASS_NAMES.items()):
             for candidate_name in candidate_names:
                 event_cls = getattr(events_module, candidate_name, None)
                 if isinstance(event_cls, type):
@@ -389,15 +470,36 @@ class TikTokLiveAdapter:
         client = self._create_client()
         try:
             is_live_method = getattr(client, "is_live", None)
+            clean_uid = self.unique_id.lstrip("@")
+            resolved_room_id: Any = None
             try:
                 is_live = await _maybe_await(is_live_method()) if callable(is_live_method) else bool(is_live_method)
                 if not is_live:
                     return False, None, None
+                web = getattr(client, "web", None)
+                resolved_room_id = getattr(client, "room_id", None)
+                if not resolved_room_id and web is not None:
+                    fetch_room_id_api = getattr(web, "fetch_room_id_from_api", None)
+                    if callable(fetch_room_id_api):
+                        try:
+                            resolved_room_id = await _maybe_await(fetch_room_id_api(clean_uid))
+                        except Exception:
+                            resolved_room_id = None
+                    if not resolved_room_id:
+                        fetch_room_id_html = getattr(web, "fetch_room_id_from_html", None)
+                        if callable(fetch_room_id_html):
+                            try:
+                                resolved_room_id = await _maybe_await(fetch_room_id_html(clean_uid))
+                            except Exception:
+                                resolved_room_id = None
                 room_info_raw = getattr(client, "room_info", None)
                 if not room_info_raw:
-                    fetch_room_info = getattr(getattr(client, "web", None), "fetch_room_info", None)
+                    fetch_room_info = getattr(web, "fetch_room_info", None)
                     if callable(fetch_room_info):
-                        room_info_raw = await _maybe_await(fetch_room_info(unique_id=self.unique_id.lstrip("@")))
+                        if resolved_room_id is not None and str(resolved_room_id).isdecimal():
+                            room_info_raw = await _maybe_await(fetch_room_info(room_id=int(str(resolved_room_id))))
+                        else:
+                            room_info_raw = await _maybe_await(fetch_room_info(unique_id=clean_uid))
                     else:
                         fetch_room_info = getattr(client, "fetch_room_info", None)
                         if callable(fetch_room_info):
@@ -416,7 +518,7 @@ class TikTokLiveAdapter:
                 room_id = room_info.get("id_str") or room_info.get("id") or room_info.get("room_id")
                 room_id = room_id or room_info.get("roomId")
             if room_id is None:
-                room_id = getattr(client, "room_id", None)
+                room_id = getattr(client, "room_id", None) or resolved_room_id
             return True, str(room_id) if room_id is not None else None, room_info
         finally:
             await safe_teardown_client(client)
@@ -430,14 +532,30 @@ class TikTokLiveAdapter:
                 payload["type"] = kind
         elif default_kind and not _event_kind_from_name(type_value):
             payload["type"] = default_kind
+
+        def _safe_attr(obj: Any, name: str, default: Any = None) -> Any:
+            try:
+                val = getattr(obj, name, default)
+                return default if val is None else val
+            except Exception:
+                return default
+
+        common_obj = _safe_attr(event, "common")
         common = _mapping(payload.get("common"))
-        message_id = common.get("msgId") or common.get("msg_id")
+        message_id = (
+            common.get("msgId")
+            or common.get("msg_id")
+            or _safe_attr(common_obj, "msg_id")
+            or _safe_attr(common_obj, "msgId")
+        )
         if message_id and not payload.get("msg_id"):
             payload["msg_id"] = str(message_id)
         if not payload.get("timestamp_iso"):
             for value in (
                 common.get("createTime"),
                 common.get("create_time"),
+                _safe_attr(common_obj, "create_time"),
+                _safe_attr(common_obj, "createTime"),
                 payload.get("create_time"),
                 payload.get("createTime"),
                 payload.get("timestamp"),
@@ -446,10 +564,39 @@ class TikTokLiveAdapter:
                 if converted:
                     payload["timestamp_iso"] = converted
                     break
-        if default_kind == "gift" and (gift := getattr(event, "gift", None)) is not None:
-            payload["diamond_count"] = getattr(gift, "diamond_count", 0)
-            payload["streakable"] = getattr(gift, "streakable", False)
-            payload["streaking"] = getattr(event, "streaking", False)
+        if not payload.get("timestamp_iso"):
+            payload["timestamp_iso"] = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+        if default_kind == "comment":
+            comment_text = _safe_attr(event, "comment") or _safe_attr(event, "content")
+            if comment_text is not None and not payload.get("comment"):
+                payload["comment"] = str(comment_text)
+        elif default_kind == "like":
+            like_count = _safe_attr(event, "count")
+            if like_count is None:
+                like_count = _safe_attr(event, "like_count")
+            if like_count is not None and not isinstance(like_count, bool):
+                payload["count"] = int(like_count)
+        elif default_kind == "viewer":
+            viewer_count = _safe_attr(event, "m_total")
+            if viewer_count is None:
+                viewer_count = _safe_attr(event, "total")
+            if viewer_count is None:
+                viewer_count = _safe_attr(event, "viewer_count")
+            if viewer_count is not None and not isinstance(viewer_count, bool):
+                payload["viewer_count"] = int(viewer_count)
+        elif default_kind == "gift":
+            gift = _safe_attr(event, "gift")
+            if gift is not None:
+                payload["diamond_count"] = _safe_attr(gift, "diamond_count", 0)
+                payload["streakable"] = bool(_safe_attr(gift, "streakable", False))
+                payload["streaking"] = bool(_safe_attr(event, "streaking", False))
+            repeat_count = _safe_attr(event, "repeat_count")
+            if repeat_count is not None and not isinstance(repeat_count, bool):
+                payload["repeat_count"] = int(repeat_count)
+            repeat_end = _safe_attr(event, "repeat_end")
+            if repeat_end is not None and not isinstance(repeat_end, bool):
+                payload["repeat_end"] = int(repeat_end)
         return payload
 
     async def run_ws_listener(
@@ -459,34 +606,124 @@ class TikTokLiveAdapter:
         on_event: Callable[[dict[str, Any]], Any],
         on_device_blocked: Callable[[str], Any] | None = None,
         on_disconnect: Callable[[], Any] | None = None,
-    ) -> WsStatusLiteral:
-        """Run the WebSocket listener, degrading cleanly on ``DEVICE_BLOCKED``."""
+        on_live_end: Callable[[], Any] | None = None,
+        on_connect: Callable[[], Any] | None = None,
+    ) -> WsListenerResult:
+        """Run the WebSocket listener, distinguishing host live-end from transient disconnects."""
         client = self._create_client()
+        connected_notified = False
+        live_ended = False
+        live_end_notified = False
+        disconnected = False
+        ws_task: Any = None
+
+        async def _notify_connect() -> None:
+            nonlocal connected_notified
+            if connected_notified or on_connect is None:
+                return
+            connected_notified = True
+            try:
+                await _maybe_await(on_connect())
+            except Exception:
+                pass
+
+        async def _disconnect_client() -> None:
+            nonlocal disconnected
+            if disconnected:
+                return
+            disconnected = True
+            disconnect = getattr(client, "disconnect", None)
+            if callable(disconnect):
+                try:
+                    result = disconnect(close_client=False)
+                except TypeError:
+                    try:
+                        result = disconnect()
+                    except Exception:
+                        result = None
+                except Exception:
+                    result = None
+                try:
+                    await _maybe_await(result)
+                except Exception:
+                    pass
+
+        async def _handle_live_end() -> None:
+            nonlocal live_ended, live_end_notified
+            live_ended = True
+            if not live_end_notified:
+                live_end_notified = True
+                if on_live_end is not None:
+                    try:
+                        await _maybe_await(on_live_end())
+                    except Exception:
+                        pass
+            if ws_task is not None:
+                await _disconnect_client()
+
         try:
             handlers: dict[str, Callable[..., Any]] = {}
             for kind in _EVENT_CLASS_NAMES:
 
                 async def _handler(event: Any, _kind: str = kind) -> None:
-                    payload = self._event_to_dict(event, default_kind=_kind)
                     try:
+                        await _notify_connect()
+                        payload = self._event_to_dict(event, default_kind=_kind)
                         result = on_event(payload)
                         await _maybe_await(result)
                     except Exception:
                         logger.warning("TikTokLive event handler failed for %s", _kind)
 
                 handlers[kind] = _handler
+
+            async def _on_connect_event(_event: Any) -> None:
+                await _notify_connect()
+
+            async def _on_live_end_event(_event: Any) -> None:
+                await _handle_live_end()
+
+            async def _on_control_event(event: Any) -> None:
+                if _is_live_end_control_event(event):
+                    await _handle_live_end()
+
+            handlers["connect"] = _on_connect_event
+            handlers["live_end"] = _on_live_end_event
+            handlers["control"] = _on_control_event
             self.register_listeners(client, handlers)
             connect = getattr(client, "connect", None)
             start = getattr(client, "start", None)
-            options = {"room_id": int(room_id)} if room_id and room_id.isdecimal() else {}
+            options: dict[str, Any] = {"room_id": int(room_id)} if room_id and room_id.isdecimal() else {}
             try:
                 if callable(start) and (self._client_factory is None or not callable(connect)):
-                    task = await _maybe_await(start(**options))
+                    start_options = dict(options)
+                    if "room_id" in start_options:
+                        try:
+                            sig = inspect.signature(start)
+                            accepts_var_kw = any(
+                                p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                            )
+                            if accepts_var_kw or "fetch_room_info" in sig.parameters:
+                                start_options["fetch_room_info"] = False
+                            if accepts_var_kw or "fetch_live_check" in sig.parameters:
+                                start_options["fetch_live_check"] = False
+                        except (TypeError, ValueError):
+                            pass
+                    task = await _maybe_await(start(**start_options))
                     if inspect.isawaitable(task):
-                        await asyncio.shield(task)
+                        ws_task = task
+                        await _notify_connect()
+                        try:
+                            await asyncio.shield(task)
+                        except asyncio.CancelledError:
+                            current = asyncio.current_task()
+                            if live_ended and (current is None or not current.cancelling()):
+                                return "LIVE_ENDED"
+                            raise
                 elif callable(connect):
                     await _maybe_await(connect(**options))
             except Exception as exc:
+                if live_ended:
+                    return "LIVE_ENDED"
                 if is_device_blocked_error(exc):
                     reason = self._redact(str(exc) or "DEVICE_BLOCKED")
                     logger.warning("TikTokLive WebSocket degraded: %s", reason)
@@ -501,6 +738,8 @@ class TikTokLiveAdapter:
                 if is_age_restricted_error(exc):
                     raise AgeRestrictedStreamError(self._redact(str(exc) or "age restricted")) from exc
                 logger.warning("TikTokLive WebSocket disconnected: %s", self._redact(str(exc)))
+            if live_ended:
+                return "LIVE_ENDED"
             if on_disconnect is not None:
                 try:
                     await _maybe_await(on_disconnect())
@@ -508,4 +747,13 @@ class TikTokLiveAdapter:
                     pass
             return "DISCONNECTED"
         finally:
-            await safe_teardown_client(client)
+            if disconnected:
+                web = getattr(client, "web", None)
+                close = getattr(web, "close", None)
+                if callable(close):
+                    try:
+                        await _maybe_await(close())
+                    except Exception:
+                        pass
+            else:
+                await safe_teardown_client(client)

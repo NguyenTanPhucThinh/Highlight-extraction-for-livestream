@@ -20,9 +20,10 @@ import pyarrow.parquet as pq
 import pytest
 from botocore.exceptions import ClientError
 from confluent_kafka import TopicPartition
-from sqlalchemy import Engine, create_engine, text
+from sqlalchemy import Engine, create_engine, event, text
 
 from serving.common.config import Settings
+from serving.common.db import sqlite_compat_schema_statements
 from serving.common.events import (
     ActiveShoppingSnapshot,
     ClipCutEvent,
@@ -826,3 +827,584 @@ def test_ac11_vlm_worker_exports_and_lightweight_dockerfile() -> None:
     assert "serving/vlm_worker/" in dockerfile
     assert "serving/collector/" not in dockerfile
     assert "serving.vlm_worker.worker" in dockerfile
+
+
+def test_mock_vlm_caps_fallback_product_name_on_long_transcript() -> None:
+    from serving.vlm_worker.providers.mock import MockVLMProvider
+
+    VLMExtractRequest = _api("", "VLMExtractRequest")
+    VLMKeyframeInput = _api("", "VLMKeyframeInput")
+    sid = str(uuid4())
+    kf = [VLMKeyframeInput(frame_index=0, image_bytes=b"\xff\xd8\xff\xd9", mime_type="image/jpeg")]
+    long_transcript = (
+        "Mình đọc bình luận của mọi người một chút nhé. "
+        "Xin chào mọi người, hôm nay mình lên sóng sớm. "
+        * 12
+    )
+    provider = MockVLMProvider()
+    res = provider.extract_product(
+        VLMExtractRequest(
+            clip_id=str(uuid4()),
+            session_id=sid,
+            highlight_id=make_highlight_id(sid, 0.0, 30.0),
+            start_sec=0.0,
+            end_sec=30.0,
+            transcript=long_transcript,
+            keyframes=kf,
+        )
+    )
+    assert res.product_name == "Mình đọc bình luận của mọi người một chút nhé"
+
+    runon_transcript = " ".join(["sản phẩm rất đẹp cho mẹ bỉm sữa"] * 8)
+    res2 = provider.extract_product(
+        VLMExtractRequest(
+            clip_id=str(uuid4()),
+            session_id=sid,
+            highlight_id=make_highlight_id(sid, 0.0, 30.0),
+            start_sec=0.0,
+            end_sec=30.0,
+            transcript=runon_transcript,
+            keyframes=kf,
+        )
+    )
+    assert res2.product_name is not None
+    assert len(res2.product_name) <= 80
+
+
+@pytest.fixture
+def traced_engine(tmp_path: Path) -> Iterator[Engine]:
+    db = create_engine(f"sqlite:///{tmp_path / 'vlm_worker_traced.sqlite'}")
+
+    @event.listens_for(db, "connect")
+    def _configure(connection, _record):
+        connection.execute("PRAGMA foreign_keys=ON")
+
+    with db.begin() as conn:
+        for stmt in sqlite_compat_schema_statements():
+            conn.exec_driver_sql(stmt)
+    yield db
+    db.dispose()
+
+
+def _seed_traced_clip(traced_engine: Engine) -> tuple[str, str, str, str]:
+    sid = str(uuid4())
+    seed_id = make_seed_id(sid, 4, 6)
+    hid = make_highlight_id(sid, 10.0, 50.0)
+    cid = str(uuid4())
+    seed_ts = datetime(2026, 12, 29, 10, 0, 0, tzinfo=UTC).isoformat()
+    clip_uri = build_s3_uri(BUCKET, clip_video_key(sid, hid))
+    with traced_engine.begin() as conn:
+        conn.execute(
+            text("INSERT INTO sessions (id, source_mode, status) VALUES (:id, 'replay', 'READY')"),
+            {"id": sid},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO highlight_seeds "
+                "(id, session_id, run_start_frame, run_end_frame, seed_frame, seed_sec, "
+                "run_frame_count, confidence, model_version, status, created_at) "
+                "VALUES (:id, :sid, 4, 6, 6, 30.0, 3, 0.9, 'model2-v1-mock', 'EXPANDED', :ts)"
+            ),
+            {"id": seed_id, "sid": sid, "ts": seed_ts},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO highlights "
+                "(id, session_id, batch_seq, source_seed_id, start_sec, end_sec, "
+                "confidence, expansion_mode, head_version) "
+                "VALUES (:id, :sid, 0, :seed_id, 10.0, 50.0, 0.9, 'learned', 'head-v1')"
+            ),
+            {"id": hid, "sid": sid, "seed_id": seed_id},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO clips "
+                "(id, session_id, highlight_id, cut_status, clip_minio_uri, cut_mode, "
+                "actual_start_sec, actual_end_sec, duration_sec, file_size_bytes, cut_latency_ms, vlm_status) "
+                "VALUES (:id, :sid, :hid, 'READY', :uri, 'stream_copy', 10.0, 50.0, 40.0, 4096, 120, 'PENDING')"
+            ),
+            {"id": cid, "sid": sid, "hid": hid, "uri": clip_uri},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO timeline_frames_5s "
+                "(session_id, frame_index, segment_index, start_sec, end_sec, "
+                "frames_tar_uri, frame_entry, comments_count, sales_keywords_count, "
+                "likes_count, viewer_count, model2_score) "
+                "VALUES (:sid, 6, 3, 30.0, 35.0, 's3://b/t.tar', 'frame_000006.jpg', 25, 7, 90, 410, 0.91)"
+            ),
+            {"sid": sid},
+        )
+    return sid, seed_id, hid, cid
+
+
+def _build_clip_event(sid: str, cid: str, hid: str, tar_uris: list[str], ev_uris: list[str]) -> ClipCutEvent:
+    return ClipCutEvent(
+        session_id=sid,
+        clip_id=cid,
+        highlight_id=hid,
+        batch_seq=0,
+        is_final_batch=True,
+        start_sec=10.0,
+        end_sec=50.0,
+        seed_sec=30.0,
+        clip_minio_uri=build_s3_uri(BUCKET, clip_video_key(sid, hid)),
+        features_uri=build_s3_uri(BUCKET, features_prefix(sid)),
+        active_shopping_snapshot_at_start=ActiveShoppingSnapshot(
+            product_id="p-99",
+            title="Ao thun cotton",
+            price_text="99.000d",
+            pinned_at_sec=5.0,
+        ),
+        frames_tar_uris=tar_uris,
+        events_jsonl_uris=ev_uris,
+    )
+
+
+def _fetch_vlm_enrich_trace(traced_engine: Engine, clip_id: str) -> dict:
+    with traced_engine.connect() as conn:
+        row = conn.execute(
+            text(
+                "SELECT status, error_message, metadata_json "
+                "FROM pipeline_trace_events WHERE stage = 'vlm_enrich' AND entity_id = :cid"
+            ),
+            {"cid": clip_id},
+        ).one()
+    meta = json.loads(row[2]) if isinstance(row[2], str) else row[2]
+    return {"status": row[0], "error_message": row[1], "metadata_json": meta}
+
+
+def test_phase3_two_stage_worker_passes_step1_visual_summary_to_step2_and_traces_models(
+    traced_engine: Engine,
+) -> None:
+    VLMWorker = _api("worker", "VLMWorker")
+    HighlightExplanation = import_module("serving.common.stt").HighlightExplanation
+    HighlightExplanationResponse = getattr(import_module("serving.common.stt"), "HighlightExplanationResponse", None)
+    if HighlightExplanationResponse is None:
+        pytest.fail("HighlightExplanationResponse not implemented in serving.common.stt", pytrace=False)
+
+    sid, _seed_id, hid, cid = _seed_traced_clip(traced_engine)
+    store = MemoryS3()
+    tar_uris, ev_uris, _jpegs = _populate_clip_artifacts(store, sid, start_frame=2, end_frame=9)
+
+    captured_expl_requests = []
+
+    class SpyStep1VLM:
+        name = "gemini"
+
+        def extract_product(self, request):
+            return VLMExtractResponse(
+                provider="gemini",
+                model="gemini-2.5-flash",
+                latency_ms=30,
+                product_name="Ao thun cotton",
+                price_text="99.000d",
+                promo_text="Freeship hom nay",
+                product_confidence=0.95,
+                best_frame_index=request.keyframes[0].frame_index,
+                visual_summary="Host stretches white cotton tee with 99k sticker.",
+                explanation=None,
+            )
+
+    class SpyStep2LLM:
+        name = "openai_compatible"
+
+        def explain(self, request):
+            captured_expl_requests.append(request)
+            return HighlightExplanationResponse(
+                provider="openai_compatible",
+                model="codex",
+                latency_ms=42,
+                explanation=HighlightExplanation(
+                    highlight_type="flash_deal",
+                    summary="Deal hời áo thun cotton 99k freeship ngay trên live.",
+                    special_reason="Host thử co giãn trực tiếp kèm bình luận chốt đơn tăng cao.",
+                    call_to_action="Bấm giỏ hàng ngay.",
+                    uncertainties=[],
+                    confidence=0.92,
+                ),
+            )
+
+    producer = RecordingProducer()
+    worker = VLMWorker(
+        _settings(vlm_provider="mock", explanation_llm_provider="openai_compatible"),
+        traced_engine,
+        store,
+        provider=SpyStep1VLM(),
+        explanation_provider=SpyStep2LLM(),
+        producer=producer,
+    )
+    emitted = worker.handle_event(_build_clip_event(sid, cid, hid, tar_uris, ev_uris))
+
+    assert emitted.vlm_status == "READY"
+    assert len(captured_expl_requests) == 1
+    expl_req = captured_expl_requests[0]
+    assert expl_req.product_name == "Ao thun cotton"
+    assert expl_req.price_text == "99.000d"
+    assert expl_req.promo_text == "Freeship hom nay"
+    assert expl_req.product_confidence == pytest.approx(0.95)
+    assert expl_req.best_frame_index == 6
+    assert expl_req.visual_summary == "Host stretches white cotton tee with 99k sticker."
+    assert expl_req.clip_start_sec == pytest.approx(10.0)
+    assert expl_req.clip_end_sec == pytest.approx(50.0)
+    assert expl_req.transcript_segments and len(expl_req.transcript_segments) >= 1
+    assert expl_req.interaction_stats is not None
+    assert expl_req.boundary_context is not None
+
+    with traced_engine.connect() as conn:
+        row = conn.execute(
+            text("SELECT vlm_status, product_name, vlm_model, explanation_json FROM clips WHERE id = :cid"),
+            {"cid": cid},
+        ).one()
+    assert row[0] == "READY"
+    assert row[1] == "Ao thun cotton"
+    assert row[2] == "gemini-2.5-flash"
+    saved_expl = json.loads(row[3]) if isinstance(row[3], str) else row[3]
+    assert saved_expl["summary"] == "Deal hời áo thun cotton 99k freeship ngay trên live."
+
+    trace = _fetch_vlm_enrich_trace(traced_engine, cid)
+    assert trace["status"] == "SUCCEEDED"
+    meta = trace["metadata_json"]
+    assert meta["vlm_model"] == "gemini-2.5-flash"
+    assert meta["explanation_model"] == "codex"
+    assert meta["explanation_latency_ms"] == 42
+    assert meta["explanation_status"] == "SUCCEEDED"
+    assert not any(t == _settings().kafka_topic_dlq for t, _k, _v in producer.events)
+
+
+@pytest.mark.parametrize(
+    ("cfg_overrides", "pass_none_explicitly"),
+    [
+        ({"explanation_llm_provider": "disabled"}, False),
+        ({"explanation_llm_provider": "mock"}, True),
+    ],
+)
+def test_phase3_worker_skips_step2_when_disabled_or_explanation_provider_none(
+    traced_engine: Engine,
+    cfg_overrides: dict,
+    pass_none_explicitly: bool,
+) -> None:
+    VLMWorker = _api("worker", "VLMWorker")
+    sid, _seed_id, hid, cid = _seed_traced_clip(traced_engine)
+    store = MemoryS3()
+    tar_uris, ev_uris, _jpegs = _populate_clip_artifacts(store, sid, start_frame=2, end_frame=9)
+
+    producer = RecordingProducer()
+    kwargs = {"producer": producer}
+    if pass_none_explicitly:
+        kwargs["explanation_provider"] = None
+
+    worker = VLMWorker(_settings(**cfg_overrides), traced_engine, store, **kwargs)
+    assert worker.explanation_provider is None
+
+    emitted = worker.handle_event(_build_clip_event(sid, cid, hid, tar_uris, ev_uris))
+    assert emitted.vlm_status == "READY"
+    assert not any(t == _settings().kafka_topic_dlq for t, _k, _v in producer.events)
+
+    with traced_engine.connect() as conn:
+        row = conn.execute(
+            text("SELECT vlm_status, product_name, explanation_json FROM clips WHERE id = :cid"),
+            {"cid": cid},
+        ).one()
+    assert row[0] == "READY"
+    assert row[1] == "Ao thun cotton"
+    assert row[2] is None
+
+
+def test_phase3_step2_explanation_429_pauses_resumes_and_uses_explanation_token_bucket(
+    traced_engine: Engine,
+) -> None:
+    VLMWorker = _api("worker", "VLMWorker")
+    TokenBucket = _api("throttling", "TokenBucket")
+    HighlightExplanation = import_module("serving.common.stt").HighlightExplanation
+    HighlightExplanationResponse = getattr(import_module("serving.common.stt"), "HighlightExplanationResponse", None)
+    if HighlightExplanationResponse is None:
+        pytest.fail("HighlightExplanationResponse not implemented in serving.common.stt", pytrace=False)
+
+    sid, _seed_id, hid, cid = _seed_traced_clip(traced_engine)
+    store = MemoryS3()
+    tar_uris, ev_uris, _jpegs = _populate_clip_artifacts(store, sid, start_frame=2, end_frame=9)
+
+    attempts = {"count": 0}
+
+    class ThrottledStep2LLM:
+        name = "openai_compatible"
+
+        def explain(self, _request):
+            attempts["count"] += 1
+            if attempts["count"] <= 3:  # Exceeds explanation_llm_max_retries=1
+                raise VLMRetryableError("429 Too Many Requests", retry_after_sec=1.2)
+            return HighlightExplanationResponse(
+                provider="openai_compatible",
+                model="codex",
+                latency_ms=19,
+                explanation=HighlightExplanation(
+                    highlight_type="flash_deal",
+                    summary="Áo thun cotton 99k chốt nhanh.",
+                    special_reason="Tương tác tăng cao.",
+                    confidence=0.9,
+                ),
+            )
+
+    sleeps: list[float] = []
+    calls: list[str] = []
+    worker = VLMWorker(
+        _settings(vlm_max_retries=0, explanation_llm_max_retries=1, explanation_llm_rate_limit_rpm=60),
+        traced_engine,
+        store,
+        explanation_provider=ThrottledStep2LLM(),
+        explanation_token_bucket=TokenBucket(rpm=60, capacity=1.0),
+        producer=RecordingProducer(),
+        sleep_fn=sleeps.append,
+        rng=lambda: 0.0,
+    )
+    emitted = worker.handle_event(
+        _build_clip_event(sid, cid, hid, tar_uris, ev_uris),
+        pause_cb=lambda: calls.append("pause"),
+        resume_cb=lambda: calls.append("resume"),
+        heartbeat_cb=lambda: calls.append("heartbeat"),
+    )
+    assert attempts["count"] == 4
+    assert emitted.vlm_status == "READY"
+    assert len(sleeps) >= 3 and all(s >= 1.2 for s in sleeps[-3:])
+    assert "pause" in calls and "resume" in calls and "heartbeat" in calls
+
+
+def test_phase3_step2_non_429_retryable_exhausts_at_explanation_llm_max_retries(
+    traced_engine: Engine,
+) -> None:
+    VLMWorker = _api("worker", "VLMWorker")
+    sid, _seed_id, hid, cid = _seed_traced_clip(traced_engine)
+    store = MemoryS3()
+    tar_uris, ev_uris, _jpegs = _populate_clip_artifacts(store, sid, start_frame=2, end_frame=9)
+
+    attempts = {"count": 0}
+
+    class FailingStep2LLM:
+        name = "openai_compatible"
+
+        def explain(self, _request):
+            attempts["count"] += 1
+            raise VLMRetryableError("503 Service Unavailable")
+
+    producer = RecordingProducer()
+    worker = VLMWorker(
+        _settings(vlm_max_retries=5, explanation_llm_max_retries=2),
+        traced_engine,
+        store,
+        explanation_provider=FailingStep2LLM(),
+        producer=producer,
+        sleep_fn=lambda _s: None,
+        rng=lambda: 0.0,
+    )
+    emitted = worker.handle_event(_build_clip_event(sid, cid, hid, tar_uris, ev_uris))
+    assert attempts["count"] == 3  # 1 initial + explanation_llm_max_retries=2 (not vlm_max_retries=5)
+    assert emitted.vlm_status == "READY"
+    assert not any(t == _settings().kafka_topic_dlq for t, _k, _v in producer.events)
+
+
+@pytest.mark.parametrize(
+    "failure_exc",
+    [
+        VLMConfigurationError("missing credentials sk-secret-expl-123"),
+        VLMError("invalid json"),
+        VLMRetryableError("503 upstream timeout"),
+    ],
+)
+def test_phase3_step2_failure_preserves_step1_product_ready_and_emits_zero_dlq(
+    traced_engine: Engine,
+    failure_exc: Exception,
+) -> None:
+    VLMWorker = _api("worker", "VLMWorker")
+    sid, _seed_id, hid, cid = _seed_traced_clip(traced_engine)
+    store = MemoryS3()
+    tar_uris, ev_uris, jpeg_by_frame = _populate_clip_artifacts(store, sid, start_frame=2, end_frame=9)
+
+    class AlwaysFailStep2LLM:
+        name = "openai_compatible"
+
+        def explain(self, _request):
+            raise failure_exc
+
+    producer = RecordingProducer()
+    worker = VLMWorker(
+        _settings(
+            vlm_provider="mock",
+            explanation_llm_provider="openai_compatible",
+            explanation_llm_api_key="sk-secret-expl-123",
+            explanation_llm_max_retries=0,
+        ),
+        traced_engine,
+        store,
+        explanation_provider=AlwaysFailStep2LLM(),
+        producer=producer,
+        sleep_fn=lambda _s: None,
+    )
+    emitted = worker.handle_event(_build_clip_event(sid, cid, hid, tar_uris, ev_uris))
+
+    assert emitted.vlm_status == "READY"
+    assert emitted.product_name == "Ao thun cotton"
+    assert emitted.price_text == "99.000d"
+    assert not any(t == _settings().kafka_topic_dlq for t, _k, _v in producer.events)
+    assert any(t == _settings().kafka_topic_clips_ready for t, _k, _v in producer.events)
+
+    prod_key = clip_product_image_key(sid, hid)
+    assert store.objects.get((BUCKET, prod_key)) == jpeg_by_frame[6]
+
+    with traced_engine.connect() as conn:
+        row = conn.execute(
+            text(
+                "SELECT vlm_status, product_name, price_text, product_image_uri, "
+                "best_frame_index, vlm_error, explanation_json FROM clips WHERE id = :cid"
+            ),
+            {"cid": cid},
+        ).one()
+    assert row[0] == "READY"
+    assert row[1] == "Ao thun cotton"
+    assert row[2] == "99.000d"
+    assert row[3] == build_s3_uri(BUCKET, prod_key)
+    assert row[4] == 6
+    assert row[5] is None
+    assert row[6] is None
+
+    trace = _fetch_vlm_enrich_trace(traced_engine, cid)
+    assert trace["status"] == "SUCCEEDED"
+    meta = trace["metadata_json"]
+    assert meta["explanation_status"] == "FAILED"
+    assert meta.get("explanation_error")
+    assert "sk-secret-expl-123" not in str(meta["explanation_error"])
+
+
+def test_phase3_step2_failure_retains_legacy_step1_explanation_when_present(traced_engine: Engine) -> None:
+    VLMWorker = _api("worker", "VLMWorker")
+    HighlightExplanation = import_module("serving.common.stt").HighlightExplanation
+
+    sid, _seed_id, hid, cid = _seed_traced_clip(traced_engine)
+    store = MemoryS3()
+    tar_uris, ev_uris, _jpegs = _populate_clip_artifacts(store, sid, start_frame=2, end_frame=9)
+
+    legacy_expl = HighlightExplanation(
+        highlight_type="price_drop",
+        summary="Legacy Step 1 summary fallback.",
+        special_reason="Legacy Step 1 reason.",
+        confidence=0.81,
+    )
+
+    class LegacyStep1VLM:
+        name = "legacy-vlm"
+
+        def extract_product(self, request):
+            return VLMExtractResponse(
+                provider="legacy-vlm",
+                model="legacy-m",
+                latency_ms=10,
+                product_name="Ao thun cotton",
+                price_text="99.000d",
+                product_confidence=0.9,
+                best_frame_index=request.keyframes[0].frame_index,
+                explanation=legacy_expl,
+            )
+
+    class FailingStep2LLM:
+        name = "openai_compatible"
+
+        def explain(self, _request):
+            raise VLMError("step 2 parse failed")
+
+    worker = VLMWorker(
+        _settings(explanation_llm_max_retries=0),
+        traced_engine,
+        store,
+        provider=LegacyStep1VLM(),
+        explanation_provider=FailingStep2LLM(),
+        producer=RecordingProducer(),
+        sleep_fn=lambda _s: None,
+    )
+    emitted = worker.handle_event(_build_clip_event(sid, cid, hid, tar_uris, ev_uris))
+    assert emitted.vlm_status == "READY"
+
+    with traced_engine.connect() as conn:
+        raw_expl = conn.execute(text("SELECT explanation_json FROM clips WHERE id = :cid"), {"cid": cid}).scalar_one()
+    parsed = json.loads(raw_expl) if isinstance(raw_expl, str) else raw_expl
+    assert parsed["summary"] == "Legacy Step 1 summary fallback."
+
+
+def test_phase3_step1_failure_does_not_invoke_step2(traced_engine: Engine) -> None:
+    VLMWorker = _api("worker", "VLMWorker")
+    sid, _seed_id, hid, cid = _seed_traced_clip(traced_engine)
+    store = MemoryS3()
+    tar_uris, ev_uris, _jpegs = _populate_clip_artifacts(store, sid, start_frame=2, end_frame=9)
+
+    step2_calls = {"count": 0}
+
+    class FailingStep1VLM:
+        name = "fail-vlm"
+
+        def extract_product(self, _request):
+            raise VLMError("step 1 failed")
+
+    class SpyStep2LLM:
+        name = "openai_compatible"
+
+        def explain(self, _request):
+            step2_calls["count"] += 1
+            raise AssertionError("Step 2 must not be called when Step 1 fails")
+
+    producer = RecordingProducer()
+    worker = VLMWorker(
+        _settings(vlm_max_retries=0),
+        traced_engine,
+        store,
+        provider=FailingStep1VLM(),
+        explanation_provider=SpyStep2LLM(),
+        producer=producer,
+        sleep_fn=lambda _s: None,
+    )
+    emitted = worker.handle_event(_build_clip_event(sid, cid, hid, tar_uris, ev_uris))
+    assert emitted.vlm_status == "FAILED"
+    assert step2_calls["count"] == 0
+    assert any(t == _settings().kafka_topic_dlq for t, _k, _v in producer.events)
+
+
+@pytest.mark.parametrize("explanation_enabled", [True, False])
+def test_phase3_main_exit_stack_closes_both_providers(
+    monkeypatch: pytest.MonkeyPatch,
+    explanation_enabled: bool,
+) -> None:
+    worker_mod = import_module("serving.vlm_worker.worker")
+    cfg = _settings(
+        vlm_provider="mock",
+        explanation_llm_provider="mock" if explanation_enabled else "disabled",
+    )
+
+    fake_engine = Mock()
+    fake_store = Mock()
+    step1_provider = Mock(name="step1_provider")
+    step2_provider = Mock(name="step2_provider") if explanation_enabled else None
+    seen_during_run: dict[str, object] = {}
+
+    def _fake_run_forever(self) -> None:
+        seen_during_run["provider"] = self.provider
+        seen_during_run["explanation_provider"] = self.explanation_provider
+        assert step1_provider.close.call_count == 0
+        if step2_provider is not None:
+            assert step2_provider.close.call_count == 0
+
+    monkeypatch.setattr(worker_mod, "get_settings", lambda: cfg)
+    monkeypatch.setattr(worker_mod, "create_db_engine", lambda _cfg: fake_engine)
+    monkeypatch.setattr(worker_mod, "create_s3_client", lambda _cfg, public=False: fake_store)
+    monkeypatch.setattr(worker_mod, "create_vlm_provider", lambda _cfg: step1_provider)
+    monkeypatch.setattr(worker_mod, "create_explanation_provider", lambda _cfg: step2_provider)
+    monkeypatch.setattr(worker_mod.signal, "signal", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(worker_mod.VLMWorker, "run_forever", _fake_run_forever)
+
+    worker_mod.main()
+
+    assert seen_during_run["provider"] is step1_provider
+    assert seen_during_run["explanation_provider"] is step2_provider
+    step1_provider.close.assert_called_once_with()
+    if step2_provider is not None:
+        step2_provider.close.assert_called_once_with()
+    fake_store.close.assert_called_once_with()
+    fake_engine.dispose.assert_called_once_with()
+

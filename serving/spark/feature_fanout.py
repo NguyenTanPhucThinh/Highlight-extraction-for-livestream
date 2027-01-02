@@ -1,17 +1,23 @@
 """Stateless, independently degradable speech and feature extraction workers."""
 
 import logging
+import math
 import os
+import signal
 import socket
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from time import monotonic
 from typing import Any
 
+from pydantic import ValidationError
+
 from serving.common.config import Settings, get_settings
 from serving.common.events import (
     DlqClaimCheckPayload,
+    Frame5sSummary,
     FramesReadyEvent,
     MediaSegmentEvent,
     PipelineDlqEvent,
@@ -269,6 +275,39 @@ class FeatureFanoutWorker:
             s3_client=self.s3_client, sink=self.sink,
         )
 
+    def _emit_empty_final_tombstones(self, event: MediaSegmentEvent) -> FanoutBatchResult:
+        fallback_index = max(0, math.floor(max(0.0, event.actual_end_sec - 1e-6) / self.settings.frame_sec))
+        fallback_frame = Frame5sSummary(
+            frame_index=fallback_index,
+            frame_entry=f"frame_{fallback_index:06d}.jpg",
+        )
+        patched_event = event.model_copy(update={"frames_5s": [fallback_frame]})
+        features_uri = build_s3_uri(self.settings.minio_bucket, features_prefix(patched_event.session_id))
+        metadata = build_segment_metadata(patched_event)
+        common = dict(
+            session_id=patched_event.session_id,
+            segment_index=patched_event.segment_index,
+            is_final_segment=True,
+            frame_indices=[fallback_index],
+            features_uri=features_uri,
+            segment_metadata=metadata,
+            status="DEGRADED",
+            artifact_uri=None,
+            latency_ms=0,
+        )
+        stt_tombstone = FramesReadyEvent(**common, modality="stt", has_text=False)
+        encode_tombstone = FramesReadyEvent(**common, modality="encode", has_image_flags=[False])
+        metrics = [
+            FanoutMetricRecord(patched_event.session_id, patched_event.segment_index, "stt_api", 0, 1, "DEGRADED"),
+            FanoutMetricRecord(
+                patched_event.session_id, patched_event.segment_index, "feature_encode", 0, 1, "DEGRADED",
+            ),
+        ]
+        output = FanoutBatchResult([stt_tombstone, encode_tombstone], [], metrics, [])
+        if self.sink is not None:
+            self.sink.write_fanout_result(output, segment_event=patched_event)
+        return output
+
     def run_once(self, consumer: Any, *, timeout_sec: float = 1.0) -> int:
         """Handle at most one record, committing synchronously after both results."""
         message = consumer.poll(timeout_sec)
@@ -276,23 +315,104 @@ class FeatureFanoutWorker:
             return 0
         if message.error():
             raise RuntimeError("feature fan-out consumer failed")
-        self.handle_event(MediaSegmentEvent.model_validate_json(message.value()))
+        try:
+            event = MediaSegmentEvent.model_validate_json(message.value())
+        except (ValidationError, ValueError) as exc:
+            logger.error("Skipping malformed media segment event: %s", type(exc).__name__)
+            consumer.commit(message=message, asynchronous=False)
+            return 0
+        if not event.frames_5s:
+            if event.is_final_segment:
+                logger.warning(
+                    "Emitting degraded final tombstones for media segment %s:%s with empty frames_5s",
+                    event.session_id,
+                    event.segment_index,
+                )
+                self._emit_empty_final_tombstones(event)
+                consumer.commit(message=message, asynchronous=False)
+                return 1
+            logger.warning(
+                "Skipping media segment %s:%s with empty frames_5s (is_final_segment=%s)",
+                event.session_id,
+                event.segment_index,
+                event.is_final_segment,
+            )
+            consumer.commit(message=message, asynchronous=False)
+            return 0
+        self.handle_event(event)
         consumer.commit(message=message, asynchronous=False)
         return 1
 
 
-def run_feature_fanout_worker(settings: Settings | None = None, *, group_id: str = "feature-fanout") -> None:
-    """Run the stateless worker until interrupted, then release all connections."""
-    settings = settings or get_settings()
+def _run_fanout_loop(settings: Settings, group_id: str, stop_event: threading.Event) -> None:
     worker = FeatureFanoutWorker(settings, group_id=group_id)
     consumer = create_consumer(settings, group_id, [settings.kafka_topic_media_segments])
     try:
-        while True:
+        while not stop_event.is_set():
             worker.run_once(consumer)
     finally:
         consumer.close()
         worker.producer.flush(15)
         worker.model_client.close()
+
+
+def run_feature_fanout_worker(
+    settings: Settings | None = None,
+    *,
+    group_id: str = "feature-fanout",
+    num_workers: int | None = None,
+) -> None:
+    """Run one or more stateless consumer threads until interrupted."""
+    settings = settings or get_settings()
+    if num_workers is None:
+        raw_workers = os.getenv("FANOUT_WORKERS", "2")
+        try:
+            parsed_workers = int(raw_workers)
+        except ValueError:
+            parsed_workers = 2
+        worker_count = max(1, min(6, parsed_workers))
+    else:
+        worker_count = max(1, min(6, int(num_workers)))
+
+    stop_event = threading.Event()
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(signum, lambda *_: stop_event.set())
+        except ValueError:
+            pass
+
+    if worker_count == 1:
+        _run_fanout_loop(settings, group_id, stop_event)
+        return
+
+    threads: list[threading.Thread] = []
+    errors: list[BaseException] = []
+    errors_lock = threading.Lock()
+
+    def _target() -> None:
+        try:
+            _run_fanout_loop(settings, group_id, stop_event)
+        except BaseException as exc:
+            with errors_lock:
+                errors.append(exc)
+            stop_event.set()
+
+    for idx in range(worker_count):
+        thread = threading.Thread(target=_target, name=f"feature-fanout-{idx}", daemon=True)
+        thread.start()
+        threads.append(thread)
+
+    try:
+        while not stop_event.is_set():
+            stop_event.wait(0.5)
+    except KeyboardInterrupt:
+        stop_event.set()
+    finally:
+        stop_event.set()
+        for thread in threads:
+            thread.join(timeout=20)
+    if errors:
+        raise errors[0]
 
 
 if __name__ == "__main__":

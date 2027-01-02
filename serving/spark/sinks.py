@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -13,7 +14,7 @@ from uuid import uuid4
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 from sqlalchemy import Connection, Engine, create_engine, text
 
 from serving.common.config import Settings
@@ -51,6 +52,8 @@ from .interval_decoder import ResolvedSeedDecision, StatefulStepOutput
 
 if TYPE_CHECKING:
     from .feature_fanout import FanoutBatchResult
+
+logger = logging.getLogger(__name__)
 
 _LOCK_SESSION = text("SELECT id FROM sessions WHERE id = :session_id FOR UPDATE")
 _LOCK_SESSION_SQLITE = text("SELECT id FROM sessions WHERE id = :session_id")
@@ -228,10 +231,13 @@ class SparkSinkWriter:
         payload = io.BytesIO()
         pq.write_table(pa.Table.from_pylist([{**metric, "recorded_at": now} for metric in metrics], schema=schema),
                        payload)
-        self.s3_client.put_object(
-            Bucket=self.settings.minio_bucket, Key=analytics_metrics_key(now.date(), f"{uuid4()}.parquet"),
-            Body=payload.getvalue(), ContentType="application/vnd.apache.parquet",
-        )
+        try:
+            self.s3_client.put_object(
+                Bucket=self.settings.minio_bucket, Key=analytics_metrics_key(now.date(), f"{uuid4()}.parquet"),
+                Body=payload.getvalue(), ContentType="application/vnd.apache.parquet",
+            )
+        except (ClientError, BotoCoreError, OSError) as exc:
+            logger.warning("Skipping analytics metric archive due to storage error (%s)", type(exc).__name__)
 
     def _consolidate_transcript(self, session_id: str) -> None:
         bucket = self.settings.minio_bucket
@@ -391,13 +397,18 @@ class SparkSinkWriter:
         checkpoint_lag_payload: Mapping[str, Any] | None = None,
     ) -> None:
         """Persist the Spark stage using the same ten-stage metric contract."""
+        has_work = items_processed > 0
+        if not has_work and checkpoint_lag_payload is None:
+            return
         metric = self._metric_payload({"stage": "spark_microbatch", "duration_ms": duration_ms,
                                        "kafka_lag": kafka_lag, "items_processed": items_processed}, session_id)
         with self.engine.begin() as conn:
-            insert_pipeline_metric(conn, metric)
+            if has_work:
+                insert_pipeline_metric(conn, metric)
             if checkpoint_lag_payload is not None:
                 upsert_system_setting(conn, SPARK_CHECKPOINT_LAG_SETTING_KEY, dict(checkpoint_lag_payload))
-        self._archive_metrics([metric])
+        if has_work:
+            self._archive_metrics([metric])
 
     def publish_dlq(self, event: PipelineDlqEvent) -> None:
         """Publish only the validated claim-check DLQ DTO."""

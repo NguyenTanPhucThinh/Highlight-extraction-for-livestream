@@ -5,13 +5,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import heapq
+import inspect
 import logging
 import os
 import shutil
 import signal
 import subprocess
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
@@ -41,8 +42,24 @@ from .recorder import (
     record_collection_failure,
 )
 from .sync import TimedEvent, normalize_event, segment_event_horizon
-from .tiktok import StreamCandidate, TikTokLiveAdapter, extract_stream_candidates
-from .watcher import ChannelLease, ChannelWatcher, LeaseLost, PostgresChannelStore, PreparedCapture, SessionFence
+from .tiktok import (
+    AgeRestrictedStreamError,
+    DeviceBlockedError,
+    RateLimitBackoffError,
+    StreamCandidate,
+    TikTokLiveAdapter,
+    compute_backoff_sec,
+    extract_stream_candidates,
+)
+from .watcher import (
+    SKIP_REASON_DISABLED,
+    ChannelLease,
+    ChannelWatcher,
+    LeaseLost,
+    PostgresChannelStore,
+    PreparedCapture,
+    SessionFence,
+)
 
 logger = logging.getLogger(__name__)
 _IO_TIMEOUT_SEC = 30
@@ -50,6 +67,47 @@ _SEGMENT_POLL_SEC = 0.05
 _CHAT_GRACE_SEC = 0.5
 _MAX_PENDING_EVENTS = 50_000
 _LIVE_PROTOCOLS = "http,https,tcp,tls,crypto,httpproxy"
+_WS_DEGRADE_FAILURE_THRESHOLD = 2
+_WS_SETTLE_SEC = 1.0
+_WS_TRANSIENT_BASE_SEC = 2.0
+_WS_TRANSIENT_MAX_SEC = 30.0
+_WS_RATE_LIMIT_BASE_SEC = 15.0
+_WS_RATE_LIMIT_MAX_SEC = 120.0
+
+
+@dataclass
+class _WsSupervisorState:
+    ws_lock: asyncio.Lock
+    recorder: RollingSegmentRecorder | None = None
+    degraded: bool = False
+    reason: str | None = None
+
+
+def _persist_ws_status(
+    db_engine: Engine | None,
+    fence: SessionFence,
+    ws_status: str,
+    reason: str | None,
+) -> None:
+    if db_engine is None:
+        return
+    try:
+        with fence.transaction() as connection:
+            connection.execute(
+                text(
+                    "UPDATE sessions SET ws_status = :ws_status, error_message = :error_message, "
+                    "updated_at = NOW() WHERE id = :session_id"
+                ),
+                {
+                    "ws_status": ws_status,
+                    "error_message": reason,
+                    "session_id": fence.session_id,
+                },
+            )
+    except LeaseLost:
+        raise
+    except Exception:
+        logger.warning("Failed to persist %s ws_status for session", ws_status)
 
 
 @dataclass(frozen=True)
@@ -137,7 +195,10 @@ class CollectorWorker:
         """Reload the watchlist and renew leases without blocking on capture."""
         try:
             while not self._stopping.is_set():
-                self.watcher.renew_active_leases(self._signal_lease_lost)
+                self.watcher.renew_active_leases(
+                    self._signal_lease_lost,
+                    on_disabled=self._signal_graceful_stop,
+                )
                 self._sync_requested_stops()
                 active = self.watcher.active_session_ids
                 for channel_id, job in list(self._jobs.items()):
@@ -148,7 +209,15 @@ class CollectorWorker:
                     if error is not None:
                         logger.warning("Live capture stopped: %s", type(error).__name__)
                     if active.get(channel_id) == job.session_id:
-                        self.watcher.handle_channel_disconnect(channel_id, error=error)
+                        skip_reason = None
+                        if error is None and self._store.is_channel_disabled(
+                            channel_id=channel_id,
+                            lease_owner=self.watcher.lease_owner,
+                        ):
+                            skip_reason = SKIP_REASON_DISABLED
+                        self.watcher.handle_channel_disconnect(
+                            channel_id, error=error, skip_reason=skip_reason,
+                        )
                 try:
                     self.watcher.poll_once()
                 except Exception as exc:
@@ -163,6 +232,12 @@ class CollectorWorker:
     def _signal_lease_lost(self, channel_id: str) -> None:
         if job := self._jobs.get(channel_id):
             job.control.lease_lost.set()
+
+    def _signal_graceful_stop(self, channel_id: str) -> bool:
+        if job := self._jobs.get(channel_id):
+            job.control.stop.set()
+            return True
+        return False
 
     async def _probe(self, lease: ChannelLease) -> PreparedCapture | None:
         adapter = TikTokLiveAdapter(
@@ -255,6 +330,187 @@ class CollectorWorker:
                 )
             return await self._drain_capture(process, fence, adapter, room_id, root, control, transport)
 
+    async def _supervise_ws_listener(
+        self,
+        adapter: TikTokLiveAdapter,
+        room_id: str | None,
+        on_event: Callable[[dict[str, Any]], Any],
+        fence: SessionFence,
+        ws_state: _WsSupervisorState,
+    ) -> None:
+        """Supervise the WebSocket listener independently from FFmpeg media capture."""
+        loop = asyncio.get_running_loop()
+        consecutive_failures = 0
+        rate_limit_attempt = 0
+
+        async def _apply_degraded(reason: str) -> None:
+            async with ws_state.ws_lock:
+                ws_state.degraded = True
+                ws_state.reason = reason
+                if ws_state.recorder is not None:
+                    await asyncio.to_thread(ws_state.recorder.mark_ws_degraded, reason)
+                else:
+                    await asyncio.to_thread(_persist_ws_status, self.db_engine, fence, "DEGRADED", reason)
+
+        async def _apply_connected() -> None:
+            async with ws_state.ws_lock:
+                was_degraded = ws_state.degraded
+                ws_state.degraded = False
+                ws_state.reason = None
+                if ws_state.recorder is not None:
+                    if was_degraded or ws_state.recorder.ws_status == "DEGRADED":
+                        await asyncio.to_thread(ws_state.recorder.mark_ws_connected)
+                elif was_degraded:
+                    await asyncio.to_thread(_persist_ws_status, self.db_engine, fence, "CONNECTED", None)
+
+        async def _run_attempt() -> tuple[str, str | None, bool]:
+            attempt_connected = False
+            attempt_live_ended = False
+            attempt_device_blocked_reason: str | None = None
+            recovery_task: asyncio.Task[None] | None = None
+            settle_task: asyncio.Task[None] | None = None
+            listener_task: asyncio.Task[Any] | None = None
+            fatal_error: BaseException | None = None
+
+            def _on_recovery_done(task: asyncio.Task[None]) -> None:
+                nonlocal fatal_error
+                if task.cancelled():
+                    return
+                exc = task.exception()
+                if exc is not None:
+                    fatal_error = exc
+                    if listener_task is not None and not listener_task.done():
+                        listener_task.cancel()
+
+            def _mark_attempt_connected() -> None:
+                nonlocal consecutive_failures, rate_limit_attempt, attempt_connected, recovery_task
+                if attempt_live_ended or attempt_connected:
+                    return
+                attempt_connected = True
+                consecutive_failures = 0
+                rate_limit_attempt = 0
+                if settle_task is not None and not settle_task.done():
+                    settle_task.cancel()
+                if ws_state.degraded or (
+                    ws_state.recorder is not None and ws_state.recorder.ws_status == "DEGRADED"
+                ):
+                    recovery_task = loop.create_task(_apply_connected())
+                    recovery_task.add_done_callback(_on_recovery_done)
+
+            def _wrapped_on_event(event: dict[str, Any]) -> Any:
+                if not attempt_connected:
+                    _mark_attempt_connected()
+                return on_event(event)
+
+            def _on_connect() -> None:
+                _mark_attempt_connected()
+
+            def _on_live_end() -> None:
+                nonlocal attempt_live_ended
+                attempt_live_ended = True
+
+            def _on_device_blocked(reason: str) -> None:
+                nonlocal attempt_device_blocked_reason
+                attempt_device_blocked_reason = reason or "DEVICE_BLOCKED"
+
+            def _on_disconnect() -> None:
+                return None
+
+            optional_callbacks: dict[str, Any] = {
+                "on_device_blocked": _on_device_blocked,
+                "on_disconnect": _on_disconnect,
+                "on_live_end": _on_live_end,
+                "on_connect": _on_connect,
+            }
+            listener_kwargs: dict[str, Any] = {
+                "room_id": room_id,
+                "on_event": _wrapped_on_event,
+            }
+            supports_on_connect = False
+            try:
+                sig = inspect.signature(adapter.run_ws_listener)
+                accepts_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                for name, callback in optional_callbacks.items():
+                    if accepts_var_kw or name in sig.parameters:
+                        listener_kwargs[name] = callback
+                supports_on_connect = accepts_var_kw or "on_connect" in sig.parameters
+            except (TypeError, ValueError):
+                pass
+
+            listener_task = loop.create_task(adapter.run_ws_listener(**listener_kwargs))
+            if not supports_on_connect:
+
+                async def _settle() -> None:
+                    await asyncio.sleep(_WS_SETTLE_SEC)
+                    _mark_attempt_connected()
+
+                settle_task = loop.create_task(_settle())
+
+            try:
+                try:
+                    result = await listener_task
+                finally:
+                    if settle_task is not None and not settle_task.done():
+                        settle_task.cancel()
+                        await asyncio.gather(settle_task, return_exceptions=True)
+                    if recovery_task is not None:
+                        await asyncio.gather(recovery_task, return_exceptions=True)
+                if fatal_error is not None:
+                    raise fatal_error
+                return str(result), attempt_device_blocked_reason, attempt_live_ended
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if fatal_error is not None and (current is None or not current.cancelling()):
+                    raise fatal_error from None
+                if not listener_task.done():
+                    listener_task.cancel()
+                pending_cleanup = [t for t in (listener_task, settle_task, recovery_task) if t is not None]
+                if pending_cleanup:
+                    await asyncio.gather(*pending_cleanup, return_exceptions=True)
+                raise
+
+        async def _backoff_transient(reason: str) -> None:
+            nonlocal consecutive_failures
+            consecutive_failures += 1
+            if consecutive_failures >= _WS_DEGRADE_FAILURE_THRESHOLD:
+                await _apply_degraded(reason)
+            delay = compute_backoff_sec(
+                consecutive_failures,
+                base_sec=_WS_TRANSIENT_BASE_SEC,
+                max_sec=_WS_TRANSIENT_MAX_SEC,
+            )
+            await asyncio.sleep(delay)
+
+        while True:
+            try:
+                result, device_blocked_reason, live_ended = await _run_attempt()
+            except LeaseLost:
+                raise
+            except (DeviceBlockedError, AgeRestrictedStreamError) as exc:
+                await _apply_degraded(str(exc) or type(exc).__name__)
+                return
+            except RateLimitBackoffError as exc:
+                rate_limit_attempt += 1
+                consecutive_failures += 1
+                await _apply_degraded(str(exc) or "RATE_LIMITED")
+                delay = compute_backoff_sec(
+                    rate_limit_attempt,
+                    base_sec=_WS_RATE_LIMIT_BASE_SEC,
+                    max_sec=_WS_RATE_LIMIT_MAX_SEC,
+                )
+                await asyncio.sleep(delay)
+                continue
+            except Exception as exc:
+                await _backoff_transient(str(exc) or type(exc).__name__)
+                continue
+
+            if live_ended or result == "LIVE_ENDED":
+                return
+            if result == "DEGRADED":
+                await _apply_degraded(device_blocked_reason or "DEVICE_BLOCKED")
+                return
+            await _backoff_transient("WS_DISCONNECTED")
+
     async def _drain_capture(
         self,
         process: asyncio.subprocess.Process,
@@ -299,20 +555,26 @@ class CollectorWorker:
             untimed.clear()
             return batch
 
-        websocket = asyncio.create_task(adapter.run_ws_listener(room_id=room_id, on_event=on_event))
+        ws_state = _WsSupervisorState(ws_lock=asyncio.Lock())
+        ws_supervisor = asyncio.create_task(
+            self._supervise_ws_listener(adapter, room_id, on_event, fence, ws_state)
+        )
         recorder = None
         index = 0
         actual_start = 0.0
         probed: ProbeResult | None = None
-        degraded = False
-        ws_handled = False
         intentional_stop = False
         final_sent = False
         deadline = loop.time() + _IO_TIMEOUT_SEC + 2 * self.settings.seg_duration_sec
         try:
             while True:
                 control.check_lease()
-                if transport.error is not None:
+                if control.stop.is_set() and process.returncode is None:
+                    intentional_stop = True
+                if intentional_stop:
+                    transport.suppress_errors = True
+                    await _stop_capture(process)
+                if transport.error is not None and not intentional_stop and not control.stop.is_set():
                     error = MediaError(transport.error)
                     await asyncio.to_thread(
                         record_collection_failure,
@@ -320,45 +582,40 @@ class CollectorWorker:
                         session_id=fence.session_id, segment_index=index, error=error, fence=fence,
                     )
                     raise error
-                if websocket.done() and not ws_handled:
-                    ws_handled = True
-                    if websocket.result() == "DEGRADED":
-                        degraded = True
-                        if recorder is not None:
-                            await asyncio.to_thread(recorder.mark_ws_degraded)
-                    elif process.returncode is None:
-                        intentional_stop = True
-                if control.stop.is_set() and process.returncode is None:
-                    intentional_stop = True
-                if intentional_stop:
-                    await _stop_capture(process)
+                if ws_supervisor.done():
+                    ws_supervisor.result()
                 if started_at is None and first_frame.done():
                     started_at = first_frame.result()
                     while waiting_for_clock:
                         on_event(waiting_for_clock.popleft())
-                    recorder = RollingSegmentRecorder(
-                        session_id=fence.session_id,
-                        source_mode="live",
-                        settings=self.settings,
-                        recording_started_at=started_at,
-                        s3_client=self.s3_client,
-                        kafka_producer=self.kafka_producer,
-                        db_engine=self.db_engine,
-                        work_dir=root / "artifacts",
-                        fence=fence,
-                    )
-                    with fence.transaction() as connection:
-                        connection.execute(
-                            text("UPDATE sessions SET started_at = :started_at WHERE id = :session_id"),
-                            {"session_id": fence.session_id, "started_at": started_at},
+                    async with ws_state.ws_lock:
+                        recorder = RollingSegmentRecorder(
+                            session_id=fence.session_id,
+                            source_mode="live",
+                            settings=self.settings,
+                            recording_started_at=started_at,
+                            s3_client=self.s3_client,
+                            kafka_producer=self.kafka_producer,
+                            db_engine=self.db_engine,
+                            work_dir=root / "artifacts",
+                            fence=fence,
                         )
-                    if degraded:
-                        await asyncio.to_thread(recorder.mark_ws_degraded)
+                        with fence.transaction() as connection:
+                            connection.execute(
+                                text("UPDATE sessions SET started_at = :started_at WHERE id = :session_id"),
+                                {"session_id": fence.session_id, "started_at": started_at},
+                            )
+                        ws_state.recorder = recorder
+                        if ws_state.degraded:
+                            await asyncio.to_thread(recorder.mark_ws_degraded, ws_state.reason)
                 returncode = process.returncode
                 exited = returncode is not None
                 if exited and not progress.done():
                     await progress
-                    if transport.error is not None or (started_at is None and first_frame.done()):
+                    if (
+                        (transport.error is not None and not intentional_stop and not control.stop.is_set())
+                        or (started_at is None and first_frame.done())
+                    ):
                         continue
                 if exited and returncode != 0 and not (intentional_stop and returncode in {-signal.SIGTERM, 255}):
                     if recorder is None:
@@ -380,10 +637,19 @@ class CollectorWorker:
                     end = round(actual_start + probed.duration_sec, 3)
                     horizon = segment_event_horizon(actual_start, end, self.settings.frame_sec, final=is_final)
                     event_deadline = recorder.recording_started_at + timedelta(seconds=horizon + _CHAT_GRACE_SEC)
-                    if not exited and not degraded and datetime.now(UTC) < event_deadline and loop.time() < deadline:
+                    if (
+                        not exited
+                        and not ws_state.degraded
+                        and not ws_supervisor.done()
+                        and datetime.now(UTC) < event_deadline
+                        and loop.time() < deadline
+                    ):
                         await asyncio.sleep(_SEGMENT_POLL_SEC)
                         continue
-                    if transport.error is not None or (not exited and process.returncode is not None):
+                    if (
+                        (transport.error is not None and not intentional_stop and not control.stop.is_set())
+                        or (not exited and process.returncode is not None)
+                    ):
                         continue
                     control.check_lease()
                     artifact = await asyncio.to_thread(
@@ -413,9 +679,10 @@ class CollectorWorker:
                 else:
                     await asyncio.sleep(_SEGMENT_POLL_SEC)
         finally:
+            transport.suppress_errors = True
             await _stop_capture(process)
-            websocket.cancel()
-            await asyncio.gather(websocket, progress, return_exceptions=True)
+            ws_supervisor.cancel()
+            await asyncio.gather(ws_supervisor, progress, return_exceptions=True)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

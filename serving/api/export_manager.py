@@ -125,7 +125,7 @@ class ExportManager:
 
     def _query_eligible_clips(self, request: ExportCreateRequest) -> list[_EligibleClip]:
         dialect = self.db_engine.dialect.name
-        clauses: list[str] = ["cl.cut_status = 'READY'", "cl.clip_minio_uri IS NOT NULL"]
+        clauses: list[str] = ["cl.cut_status = 'READY'", "cl.vlm_status = 'READY'", "cl.clip_minio_uri IS NOT NULL"]
         params: dict[str, Any] = {}
 
         if request.scope == "selected":
@@ -204,6 +204,10 @@ class ExportManager:
                            ORDER BY h.confidence DESC, h.start_sec ASC, h.id ASC
                        ) AS rank
                 FROM highlights h
+                JOIN clips cl_rank ON cl_rank.highlight_id = h.id
+                WHERE cl_rank.cut_status = 'READY'
+                  AND cl_rank.vlm_status = 'READY'
+                  AND cl_rank.clip_minio_uri IS NOT NULL
             )
             SELECT cl.id AS clip_id,
                    cl.highlight_id,
